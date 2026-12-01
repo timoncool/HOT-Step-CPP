@@ -62,6 +62,9 @@ export interface AudioQueueDeps {
   activeEngine: () => string;
   isEngine: (id: string) => boolean;
   now?: () => number;
+  /** Called once each time an item succeeds, whichever attempt it was (a
+   *  Retry included). Errors are logged, never thrown into the queue. */
+  onSucceeded?: (item: AudioIntentItem) => void;
 }
 
 interface Row {
@@ -447,13 +450,18 @@ export class AudioIntentQueue {
     const pending = this.db.prepare(`SELECT * FROM audio_intents WHERE status = 'pending' AND (owner_copy IS NULL OR owner_copy = ?) ORDER BY created_at, rowid`)
       .all(copyId()) as Row[];
     const active = this.deps.activeEngine();
+    // ACE songs that go up in this pass reach the generation queue
+    // milliseconds apart; telling the first how many follow lets it wait for
+    // them and plan them all in one LM pass (backends/ace/lmCoalesce.ts).
+    const wave = active === 'ace'
+      ? Math.min(MAX_IN_FLIGHT - inFlight(), pending.filter(r => r.engine === active).length) : 1;
     for (const r of pending) {
       if (inFlight() >= MAX_IN_FLIGHT) break;
       if (r.engine !== active) {
         this.setWaiting(r.id, `Waiting for the ${r.engine} engine; ${active} is active`);
         continue;
       }
-      const stop = await this.submitOne(r);
+      const stop = await this.submitOne(r, wave);
       if (stop) break;
     }
   }
@@ -465,7 +473,7 @@ export class AudioIntentQueue {
 
   /** Claim, submit, record. Returns true when submission should stop for this
    *  pass (the engine is not taking work, or the queue was paused meanwhile). */
-  private async submitOne(r: Row): Promise<boolean> {
+  private async submitOne(r: Row, wave = 1): Promise<boolean> {
     // The pause check is part of the claim itself: a pause that lands while
     // an earlier submit in this pass is awaiting stops every later claim.
     const claim = this.db.prepare(`UPDATE audio_intents SET status = 'submitting', waiting = NULL, owner_instance = ?, updated_at = ?
@@ -474,7 +482,8 @@ export class AudioIntentQueue {
     if (claim.changes !== 1) return this.paused();
     let result: Awaited<ReturnType<AudioQueueDeps['submit']>>;
     try {
-      result = await this.deps.submit(JSON.parse(r.request), r.user_id);
+      const request = JSON.parse(r.request);
+      result = await this.deps.submit(wave > 1 ? { ...request, lmBatchWave: wave } : request, r.user_id);
     } catch (err) {
       result = { ok: false, status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
     }
@@ -540,9 +549,13 @@ export class AudioIntentQueue {
       // attempt timestamps, never from submission — a job that sat queued
       // for 600s and ran for 1s must read 1s, not 601s.
       const elapsedSeconds = attemptElapsedSeconds(job, t);
-      this.db.prepare(`UPDATE audio_intents SET status = ?, error = ?, result = ?, elapsed_seconds = ?, updated_at = ? WHERE id = ? AND status = 'submitted'`)
+      const done = this.db.prepare(`UPDATE audio_intents SET status = ?, error = ?, result = ?, elapsed_seconds = ?, updated_at = ? WHERE id = ? AND status = 'submitted'`)
         .run(job.status, job.status === 'failed' ? (job.error ?? 'Generation failed') : null,
           job.result === undefined ? null : JSON.stringify(job.result), elapsedSeconds, t, r.id);
+      if (done.changes === 1 && job.status === 'succeeded' && this.deps.onSucceeded) {
+        try { this.deps.onSucceeded(this.get(r.id)); }
+        catch (err) { console.warn(`[AudioQueue] onSucceeded failed for ${r.id}:`, err); }
+      }
     }
   }
 }

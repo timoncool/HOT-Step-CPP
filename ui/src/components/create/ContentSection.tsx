@@ -4,14 +4,18 @@
 import React from 'react';
 import { Music, ChevronDown, ChevronRight, Plug, Drum } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { hasWildcards, expandInPlace, randomWildcardSeed } from '../../utils/wildcardUtils';
-import { Toggle } from '../shared/Toggle';
-import { ParamLabel } from '../shared/ParamLabel';
-import { Fold } from '../shared/Fold';
-import { usePersistedState } from '../../hooks/usePersistedState';
+import { hasWildcards, expandInPlace, randomWildcardSeed } from '@/utils/wildcardUtils';
+import { Toggle } from '@/components/shared/controls/Toggle';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
+import { Fold } from '@/components/shared/controls/Fold';
+import { usePersistedState } from '@/hooks/usePersistedState';
 import { StylePresetSelect } from './StylePresetSelect';
+import { StyleGenreSelect } from './StyleGenreSelect';
 import { useBackendStore } from '../../stores/backendStore';
 import { useCapabilities } from '../../hooks/useCapabilities';
+
+// Prose captions past roughly this length make HeartMuLa sing gibberish (HOTSTEP-766); tag lists stay well under.
+const HEARTMULA_TAG_WORD_LIMIT = 60;
 
 interface ContentSectionProps {
   caption: string;
@@ -68,6 +72,7 @@ export const ContentSection: React.FC<ContentSectionProps> = ({
 }) => {
   const { t } = useTranslation();
   const tagsMode = useBackendStore(s => s.activeBackendId === 'heartmula');
+  const tagWordCount = caption.trim() ? caption.trim().split(/\s+/).length : 0;
   const { capabilities } = useCapabilities();
   const hasMetadata = !!(title || artist || subject);
   const [showMetadata, setShowMetadata] = usePersistedState('hs-create-fold-songInfo', hasMetadata);
@@ -134,6 +139,7 @@ export const ContentSection: React.FC<ContentSectionProps> = ({
             {!yue2Mode && !tagsMode && autoExpandBtn}
             {/* Style presets write an ensemble description straight into the caption. */}
             {!captionReadOnly && <StylePresetSelect caption={caption} onCaptionChange={onCaptionChange} />}
+            {!captionReadOnly && !tagsMode && <StyleGenreSelect caption={caption} onCaptionChange={onCaptionChange} />}
           </div>
         </div>
         <textarea
@@ -149,6 +155,11 @@ export const ContentSection: React.FC<ContentSectionProps> = ({
           onChange={e => onCaptionChange(e.target.value)}
           rows={captionReadOnly ? 8 : 3}
         />
+        {tagsMode && tagWordCount > HEARTMULA_TAG_WORD_LIMIT && (
+          <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+            {t('contentSection.heartmulaTagsLong', 'Long text ({{count}} words). HeartMuLa sings nonsense on prose captions. Use short comma-separated tags (under {{limit}} words).', { count: tagWordCount, limit: HEARTMULA_TAG_WORD_LIMIT })}
+          </p>
+        )}
 
       </div>
 

@@ -41,7 +41,7 @@ const noComponentQuery = {
 }
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  globalIgnores(['dist', 'scripts/skin-fixtures-shells/**']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
@@ -58,12 +58,61 @@ export default defineConfig([
       'no-restricted-syntax': ['error', noFetchQuery],
     },
   },
+  // App code shares contracts only; tests may exercise server implementations.
+  {
+    files: ['**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          regex: '(^|/)server/src/(?!contracts/)',
+          message: 'Import shared contracts from server/src/contracts/ instead of server implementation code.',
+        }],
+      }],
+    },
+  },
+  // Shell skins (docs/dev/skins.md#shell-skins) import their own folder, skin-api, react,
+  // lucide-react and the kit, and nothing else from src/. This block replaces the one above
+  // for these files. It catches the common reaches;
+  // scripts/check-skins.mjs resolves every import path exactly.
+  {
+    files: ['src/shells/**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [
+          {
+            regex: '(^|/)server/src/',
+            message: 'A shell may not import from server/src. Types it needs come through skin-api.',
+          },
+          {
+            regex: '^(?![./])(?!react$)(?!react/jsx-runtime$)(?!react-dom$)(?!react-dom/client$)(?!zustand$)(?!i18next$)(?!react-i18next$)(?!lucide-react$)',
+            message: 'A shell may import only approved packages, its own folder, skin-api and the kit.',
+          },
+          {
+            regex: '(^|/)components/(?!shared/kit/)',
+            message: 'A shell may import only components/shared/kit/. Classic components stay in classic.',
+          },
+        ],
+      }],
+    },
+  },
   // Components read through an options factory. See P8.4 in the TanStack doc.
   {
     files: ['src/components/**/*.{ts,tsx}'],
     ignores: [...componentQueryExemptions, 'src/components/**/*.test.*'],
     rules: {
       'no-restricted-syntax': ['error', noFetchQuery, noComponentQuery],
+    },
+  },
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    ignores: ['src/services/**', 'src/queries/**', '**/*.test.{ts,tsx}', 'src/stores/audioQueueStoreTestFake.ts'],
+    rules: {
+      'no-restricted-globals': ['error', { name: 'fetch', message: 'Use a service in src/services/ for HTTP transport.' }],
+      'no-restricted-properties': ['error', ...['window', 'globalThis', 'self'].map(object => ({
+        object, property: 'fetch', message: 'Use a service in src/services/ for HTTP transport.',
+      }))],
     },
   },
 ])

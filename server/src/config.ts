@@ -234,6 +234,12 @@ export const config = {
     host: process.env.ACESTEPCPP_HOST || '127.0.0.1',
     vaeChunk: parseInt(process.env.ACESTEPCPP_VAE_CHUNK || '1024', 10),
     vaeOverlap: parseInt(process.env.ACESTEPCPP_VAE_OVERLAP || '64', 10),
+    /** Songs per ACE LM pass at most: ace-server's default --max-batch. The
+     *  engine sizes the LM's KV cache per job, so this only bounds the largest
+     *  pass; the card's memory may allow fewer, and a bigger batch runs as
+     *  several passes (backends/ace/lmBatch.ts). An engine from before
+     *  HOTSTEP-1121 defaults to 1 and clamps to it, which still works. */
+    lmMaxBatch: 4,
     /** GPU device selection — maps to CUDA_VISIBLE_DEVICES env var for the engine process */
     cudaVisibleDevices: GPU_SETTING_ALL ?? (process.env.CUDA_VISIBLE_DEVICES || ''),
     /** Multi-GPU opt-in: comma-separated NVIDIA GPU UUIDs, one ace-server per
@@ -441,6 +447,10 @@ export const config = {
   whisper: {
     exe: resolveDataPath(process.env.WHISPER_EXE || '') || path.join(RUNTIME.whisperDir ?? path.join(PROJECT_ROOT, 'tools', 'whisper'), `whisper-cli${BIN_EXT}`),
     modelsDir: resolveDataPath(process.env.WHISPER_MODELS_DIR || '') || path.join(resolveDataPath(process.env.ACESTEPCPP_MODELS || '') || DEFAULT_MODELS, 'whisper'),
+    /** One CLI call's budget. A whole track in one call used to die at 120 s. */
+    timeoutMs: Number(process.env.WHISPER_TIMEOUT_MS) > 0 ? Number(process.env.WHISPER_TIMEOUT_MS) : 600_000,
+    /** Longest activity-gated window. Under the 600 s budget with room to spare. */
+    windowSec: Number(process.env.WHISPER_WINDOW_SEC) > 0 ? Number(process.env.WHISPER_WINDOW_SEC) : 90,
   },
 };
 

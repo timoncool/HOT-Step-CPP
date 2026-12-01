@@ -57,9 +57,9 @@ export interface InstaRenderResult { request: Record<string, unknown>; audioInte
 /** Every Cover step after `cover-open` references its draft document by
  *  id + revision; a stale revision is a 409 naming the current one. */
 export const coverDraftRefSchema = z.object({ documentId: z.string().uuid(), revision: z.number().int().min(1) });
-export const leadSheetSourceSchema = z.enum(['sheetsage2', 'sheetsage2-refined', 'muscriptor', 'yourmt3-chordnet']);
+export const leadSheetSourceSchema = z.enum(['sheetsage2', 'sheetsage2-refined', 'muscriptor', 'dettato', 'yourmt3-chordnet']);
 export type CoverLeadSheetSource = z.infer<typeof leadSheetSourceSchema>;
-export const coverScoreSourceSchema = z.enum(['dataset', 'musicxml', 'sheetsage2', 'muscriptor', 'yourmt3-chordnet']);
+export const coverScoreSourceSchema = z.enum(['dataset', 'musicxml', 'sheetsage2', 'muscriptor', 'dettato', 'yourmt3-chordnet']);
 /** `cover-source` changes the transcriber or audio at a pinned draft revision.
  * A changed choice or audio clears ABC, approval and timing together. Use this
  * kind rather than copying those fields into a generic document update.
@@ -80,13 +80,41 @@ export const coverSourceSchema = coverDraftRefSchema.extend({
  *  caller that already has metadata/analysis for this asset skip Node's
  *  parse + Essentia pass. Creates a `cover-draft` document. */
 export const coverOpenSchema = z.object({
-  assetId: z.string().uuid(),
+  /** The recording to cover. Exactly one of `assetId` and `score`. */
+  assetId: z.string().uuid().optional(),
+  /** A score-only source (an imported MusicXML score, no recording). The draft
+   *  is created already approved, and only the YuE2 `cover-render` and Build
+   *  accept it; every other step answers 400 `Cover draft has no asset id`. */
+  score: z.object({ abc: z.string().trim().min(1).max(500_000) }).optional(),
   leadSheetSource: leadSheetSourceSchema.optional(),
   cached: z.object({
     metadata: z.object({ artist: z.string(), title: z.string(), album: z.string(), duration: z.number().finite().nullable() }),
     analysis: z.object({ bpm: z.number().finite(), key: z.string(), scale: z.string().optional() }),
   }).optional(),
+}).refine(input => (input.assetId === undefined) !== (input.score === undefined),
+  { message: 'Send either assetId or score', path: ['assetId'] });
+
+/** The stems of a finished stem separation, mixed down on the server with
+ *  these per-stem volumes and mutes (what the stem mixer previews). */
+export const coverStemsSchema = z.object({
+  separationId: z.string().min(1),
+  controls: z.array(z.object({
+    index: z.number().int().min(0), volume: z.number().finite().min(0).max(10), muted: z.boolean(),
+  })).min(1).max(64),
 });
+export type CoverStems = z.infer<typeof coverStemsSchema>;
+
+/** POST /api/workflows/jobs { kind: 'cover-stems', input }. Mixes the
+ *  separation's stems down on the server and stores the result as an audio
+ *  asset (the same asset an upload makes), so a draft can be opened on it
+ *  with `cover-open`. Input: `coverStemsSchema`. Result: `{ assetId, audioUrl, filename }`. */
+export interface CoverStemsResult { assetId: string; audioUrl: string; filename: string }
+
+/** POST /api/workflows/jobs { kind: 'cover-build-save', input }. Renders the
+ *  kept takes of a YuE2 Build session once, as an ordinary song (post-processing
+ *  and library save as for any render), from the params the session already
+ *  holds. Result as `cover-render`'s. A session of another user is a 404. */
+export const coverBuildSaveSchema = z.object({ sessionId: z.string().uuid() });
 export interface CoverOpenResult {
   documentId: string; revision: number;
   leadSheetSource?: CoverLeadSheetSource;
@@ -109,7 +137,9 @@ export interface CoverCaptionResult { documentId: string; revision: number; capt
  *  still requires a readable tempo and supported notation.
  *  HeartMuLa renders record leadSheetRenderingPath: native uses raw seconds,
  *  abc uses parsed score seconds, abc-edited regenerates from approved edits. */
-export const coverTranscribeSchema = coverDraftRefSchema.extend({ force: z.boolean().default(false) });
+export const coverTranscribeSchema = coverDraftRefSchema.extend({ force: z.boolean().default(false),
+  /** dettato only: run its evidence repairer. Absent keeps the draft's choice, which defaults to on. */
+  dettatoRepair: z.boolean().optional() });
 export interface CoverLeadSheetResult {
   abc: string; scoreSource: z.infer<typeof coverScoreSourceSchema>; leadSheetSource: CoverLeadSheetSource;
   chordQuality: 'estimated' | 'transcribed' | 'provided';
@@ -168,6 +198,9 @@ export const coverRenderSchema = coverDraftRefSchema.extend({
   instrumental: z.boolean(), lyricsSource: z.string().nullable(),
   scoreSource: coverScoreSourceSchema.nullable(),
   prepare: z.unknown().optional(),
+  /** ACE only (400 otherwise): the recording to cover is this separation's stems
+   *  mixed down on the server, replacing the draft's own audio. A failed mix fails the job. */
+  stems: coverStemsSchema.optional(),
   analysis: z.object({ bpm: z.number().finite(), key: z.string(), scale: z.string().optional() }).nullable().optional(),
   settings: z.record(z.string(), z.unknown()),
   controls: z.object({
@@ -186,6 +219,9 @@ export const coverRenderSchema = coverDraftRefSchema.extend({
     lyricSchedule: z.enum(['off', 'bias', 'mask']).default('off'),
     lmAdapterAr: z.string(), lmAdapterNar: z.string(), pairMode: z.enum(['base', 'pair']),
     yue2Pick: z.record(z.string(), z.union([z.string(), z.number()])),
+    /** YuE2 Follow source: the guide settings as the Cover Studio panel holds them
+     *  (without its on/off). Audio sources only; absent leaves the guide off. */
+    guide: z.record(z.string(), z.unknown()).optional(),
     captionMode: z.string(), captionTracks: z.array(z.object({
       name: z.string(), styled: z.string().optional(), caption: z.string().optional(),
       bpm: z.union([z.string(), z.number()]).optional(),
@@ -205,8 +241,12 @@ export interface HeartmulaCoverRolls {
 export interface CoverDraft {
   assetId: string; sha256: string; sourceLabel?: string;
   analysis?: { bpm: number; key: string; scale?: string } | null;
+  /** A score-only draft (`cover-open { score }`): no asset; only the YuE2 render and Build read it. */
+  scoreOnly?: boolean;
   abc?: string; approvedAbc?: string; scoreSource?: string;
   leadSheetSource?: CoverLeadSheetSource;
+  /** dettato's evidence repairer; absent (older drafts) means on. */
+  dettatoRepair?: boolean;
   leadSheet?: CoverLeadSheetResult;
 }
 export interface CoverRenderResult { request: Record<string, unknown>; audioIntentId: string; audio: unknown }
@@ -266,8 +306,11 @@ const lyricHistorySchema = z.object({ usedSubjects: z.array(z.string()), usedBpm
 const lyricGenerateItem = lyricItemBase.extend({ type: z.literal('generate'), sourceId: z.number().int().positive(), sourceRevision: z.string(), lyricsSetId: z.number().int().positive().optional(), lyricsSetRevision: z.string().optional(), profileData: z.record(z.string(), z.any()).optional(), artistId: z.number().int().positive().optional(), extraInstructions: z.string().optional(), userSubject: z.string().optional(), noThink: z.boolean().optional(), history: lyricHistorySchema.optional() });
 const lyricRefineItem = lyricItemBase.extend({ type: z.literal('refine'), sourceId: z.number().int().positive(), sourceRevision: z.string(), profileId: z.number().int().positive().optional(), profileRevision: z.string().optional(), source: z.record(z.string(), z.any()), profileData: z.record(z.string(), z.any()).optional(), artist: z.string() });
 export const lyricFetchItem = z.object({ type: z.literal('fetch'), artist: z.string().trim().min(1), album: z.string().optional(), maxSongs: z.number().int().min(1).max(200) });
-export const lyricRenderItem = z.object({ type: z.literal('render'), intent: writtenSongIntentSchema, sourceRevision: z.string() });
-const lyricPreflightItem = z.object({ type: z.literal('preflight-error'), error: z.string() });
+// `view`: what a queue row shows for the song (title, artist, album), built
+// at capture. A render's preflight error keeps its intent, so a client can
+// offer Retry, which submits the intent again.
+export const lyricRenderItem = z.object({ type: z.literal('render'), intent: writtenSongIntentSchema, sourceRevision: z.string(), view: z.record(z.string(), z.unknown()).optional() });
+const lyricPreflightItem = z.object({ type: z.literal('preflight-error'), error: z.string(), intent: writtenSongIntentSchema.optional(), view: z.record(z.string(), z.unknown()).optional() });
 // Generate items share one copy of each profile (keyed by profile id) and
 // each artist's history (keyed by artist id). Jobs captured before that
 // carry profileData and history inline on every item.
@@ -285,5 +328,10 @@ export type LyricBatchInput = z.infer<typeof lyricBatchInputSchema>;
  *  `{ artist_id, lyrics_set_id, songs_fetched }` for fetch, `{ audioIntentId,
  *  generationId, jobId }` for render. A `preflight-error` item (a source
  *  that failed to resolve at submit) always reports `error`. */
-export interface LyricBatchResultItem { index: number; status: 'done' | 'error'; value?: unknown; error?: string }
+export interface LyricBatchResultItem {
+  index: number; status: 'done' | 'error'; value?: unknown; error?: string;
+  /** A render that failed before it reached the audio queue, so no queue row
+   *  shows its error. */
+  unqueued?: boolean;
+}
 export interface LyricBatchResult { results: LyricBatchResultItem[] }

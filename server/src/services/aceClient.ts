@@ -8,7 +8,7 @@
 // requests. All fetch calls need generous timeouts to survive these stalls.
 
 import { config } from '../config.js';
-import { engineCrashSeq } from './aceEngineProcess.js';
+import { engineCrashSeq, isEngineSuspended } from './aceEngineProcess.js';
 
 /** Engine base URL, read per call: the worker the caller is bound to
  *  (engineWorkers.runWithWorker), the primary everywhere else. */
@@ -359,6 +359,8 @@ async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
       const code = String(err?.cause?.code ?? err?.code ?? '');
       const refused = code === 'ECONNREFUSED' || code === 'UND_ERR_CONNECT_TIMEOUT';
       const reset = code === 'ECONNRESET' || code === 'UND_ERR_SOCKET';
+      // Engine stopped on purpose (training pause): nothing will answer, so no retry and no warn.
+      if (refused && isEngineSuspended()) throw err;
       if (!(refused || (reset && method === 'GET')) || attempt >= 3) throw err;
       console.warn(`[aceClient] ${method} ${url}: ${code} (attempt ${attempt}/3, retrying)`);
       await new Promise(r => setTimeout(r, 500 * attempt));
@@ -432,6 +434,13 @@ async function acePost(path: string, body?: unknown, contentType = 'application/
   return res;
 }
 
+/** Engines (by URL) that a request with ?keep_loaded=1 went to: each stays
+ *  on EVICT_NEVER for every later job until its own /models/restore-policy
+ *  succeeds. Conservative across an engine restart. */
+const keepLoadedLatched = new Set<string>();
+/** True when the engine this call is scoped to is latched to keep-loaded. */
+export const aceKeepLoadedLatched = (): boolean => keepLoadedLatched.has(base());
+
 export const aceClient = {
   /** GET /health — check if ace-server is alive */
   async health(timeoutMs?: number): Promise<{ status: string }> {
@@ -458,7 +467,7 @@ export const aceClient = {
    *  Returns the engine job id — poll via pollJob until status=done. */
   async warm(request: AceWarmRequest, keepLoaded = true): Promise<string> {
     const params = new URLSearchParams();
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/warm?${qs}` : '/warm';
     const res = await acePost(path, request);
@@ -477,11 +486,13 @@ export const aceClient = {
   /** POST /lm — submit LM generation job, returns job ID.
    *  mode: 'inspire' (Phase 1 only, no codes) | 'format' (reformat, no codes)
    *  keepLoaded: flip store to EVICT_NEVER before LM loads, so the LM stays
-   *  cached for subsequent gens instead of being freed under STRICT. */
-  async submitLm(request: AceRequest, mode?: 'inspire' | 'format', keepLoaded = false): Promise<string> {
-    const body = mode ? { ...request, lm_mode: mode } : request;
+   *  cached for subsequent gens instead of being freed under STRICT.
+   *  An array is a mixed batch: several jobs' songs in one LM pass (generate
+   *  mode only; the engine checks they share the LM settings). */
+  async submitLm(request: AceRequest | AceRequest[], mode?: 'inspire' | 'format', keepLoaded = false): Promise<string> {
+    const body = mode && !Array.isArray(request) ? { ...request, lm_mode: mode } : request;
     const params = new URLSearchParams();
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/lm?${qs}` : '/lm';
     const res = await acePost(path, body);
@@ -494,7 +505,7 @@ export const aceClient = {
   async submitSynth(request: AceRequest | AceRequest[], format: string = 'wav16', keepLoaded = false): Promise<string> {
     const params = new URLSearchParams();
     if (format !== 'mp3') params.set('format', format);
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/synth?${qs}` : '/synth';
     const res = await acePost(path, request);
@@ -518,7 +529,7 @@ export const aceClient = {
   ): Promise<string> {
     const params = new URLSearchParams();
     if (format !== 'mp3') params.set('format', format);
-    if (keepLoaded) params.set('keep_loaded', '1');
+    if (keepLoaded) { params.set('keep_loaded', '1'); keepLoadedLatched.add(base()); }
     const qs = params.toString();
     const path = qs ? `/synth?${qs}` : '/synth';
     const boundary = '----HotStepBoundary' + Date.now();
@@ -1166,13 +1177,16 @@ export const aceClient = {
    *  the engine refused (CLI --keep-loaded), something was still in use, or
    *  the call failed. */
   async restoreEvictPolicy(): Promise<boolean> {
+    // The engine this call is scoped to, read before any await.
+    const engine = base();
     try {
-      const res = await aceFetch(`${base()}/models/restore-policy`, {
+      const res = await aceFetch(`${engine}/models/restore-policy`, {
         method: 'POST',
         signal: AbortSignal.timeout(TIMEOUT_QUICK),
       });
       if (!res.ok) return false;
       const body = await res.json().catch(() => ({})) as { restored?: boolean };
+      if (body.restored === true) keepLoadedLatched.delete(engine);
       return body.restored === true;
     } catch {
       return false;

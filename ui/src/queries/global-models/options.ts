@@ -1,12 +1,12 @@
 import { queryOptions, type QueryClient } from '@tanstack/react-query';
-import { ApiClient } from '../../services/httpClient';
-import { adapterApi, vstApi, type VstPlugin, type VstChainEntry } from '../../services/api';
-import { serverKey, sharedKeys, scopeOf, resourceKey, type ServerKey } from '../keys';
-import { pollWhile } from '../contract';
-import { queryManager } from '../invalidation';
-import type { PluginRegistry } from '../../types/pluginTypes';
-import type { ModelRegistry, AceModels } from '../../types';
-import type { BackendCapabilities, BackendInfo, BackendModelCatalogue } from '../../stores/backendStore';
+import { ApiClient } from '@/services/httpClient';
+import { adapterApi, vstApi, type VstPlugin, type VstChainEntry } from '@/services/api';
+import { serverKey, sharedKeys, scopeOf, resourceKey, type ServerKey } from '@/queries/keys';
+import { pollWhile } from '@/queries/contract';
+import { queryManager } from '@/queries/invalidation';
+import type { PluginRegistry } from '@/types/pluginTypes';
+import type { ModelRegistry, AceModels } from '@/types';
+import type { BackendCapabilities, BackendInfo, BackendModelCatalogue } from '@/stores/backendStore';
 
 export const adapterScanOptions = (folder: string) => queryOptions({
   queryKey: sharedKeys.adapterScan(folder),
@@ -49,9 +49,15 @@ export function localOptions<T>(name: string, path: string, filters = {}) {
 export const pluginsOptions = () => read<PluginRegistry>(sharedKeys.plugins(), '/plugins');
 export const registryOptions = () => localOptions<ModelRegistry>('registry', '/model-manager/registry');
 export const backendsOptions = () => localOptions<{ backends: BackendInfo[]; activeId: string }>('backends', '/backends');
-export const backendModelsOptions = (backend: string) => read<BackendModelCatalogue>(
-  serverKey('global-models/backend-models', { backend }), `/backends/models?backend=${encodeURIComponent(backend)}`,
-);
+export const backendModelsOptions = (backend: string) => queryOptions({
+  ...read<BackendModelCatalogue>(
+    serverKey('global-models/backend-models', { backend }), `/backends/models?backend=${encodeURIComponent(backend)}`,
+  ),
+  // ACE returns an empty catalogue while ace-server starts.
+  refetchInterval: backend === 'ace' && pollWhile<BackendModelCatalogue>(
+    data => !Object.values(data?.buckets ?? {}).some(files => files.length), 3000,
+  ),
+});
 export const capabilitiesOptions = (backend: string) => queryOptions({
   ...read<BackendCapabilities>(sharedKeys.capabilities(backend), `/capabilities?backend=${encodeURIComponent(backend)}`),
   refetchInterval: pollWhile<BackendCapabilities>(data => !data?.up, 10_000),

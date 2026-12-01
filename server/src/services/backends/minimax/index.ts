@@ -16,8 +16,9 @@ import { getSetting, setSetting } from '../../../db/lireekDb.js';
 import { listMm3Planks } from './plank.js';
 import { MM3_HIDDENS_EXT, listMm3Hiddens } from './hiddens.js';
 import { listMm3LmAdapters } from './lmAdapter.js';
-import { mm3Props, mm3PropsCached, mm3SelectModel, mm3Unload } from './client.js';
-import { MM3_DEFAULT_FLOW_HOP, MM3_DEFAULT_STEPS, runMinimaxGeneration } from './generate.js';
+import { mm3Preflight, mm3Props, mm3PropsCached, mm3SelectModel, mm3Unload } from './client.js';
+import { MM3_DEFAULT_FLOW_HOP, MM3_DEFAULT_STEPS, mapMinimaxParams, runMinimaxGeneration } from './generate.js';
+import { preflightFromEngine } from '../../generation/preflight.js';
 import type { Mm3Props, Mm3RoleVariants } from './client.js';
 import type {
   EngineBackend,
@@ -962,6 +963,19 @@ export const minimaxBackend: EngineBackend = {
     return outcomeFromJob(job);
   },
   arbitratesResidencyInEngine: true,
+  /** The body runMinimaxGeneration would send. Auto resolves as it does, but from
+   *  the last-good props: GET /mm3/props waits on a running render's mutex. With
+   *  none yet the renderer is unknown, and under keep-loaded TensorRT budgets 1 GiB
+   *  more, so the answer is too. */
+  async preflight(envelope) {
+    const { req } = mapMinimaxParams(structuredClone(envelope.submission));
+    if (req.dit_backend === 'auto') {
+      const runtime = mm3PropsCached()?.dit_runtime;
+      if (!runtime) return { verdict: 'unknown', detail: 'the MM3 renderer is not known yet; ask again in a moment' };
+      req.dit_backend = runtime.available === true ? 'tensorrt' : 'ggml';
+    }
+    return preflightFromEngine(await mm3Preflight(req));
+  },
   /** Model-residency arbitration (plan §4.4): switching away from MM3 frees
    *  its ~13 GB rather than leaving it parked next to the ACE pipeline.
    *

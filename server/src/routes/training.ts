@@ -37,6 +37,7 @@ import { selectYue2Audio, YUE2_AUDIO_EXTS, yue2SeparationAudioDir } from '../ser
 //   POST   /datasets/:id/rescan                         — pick up added/removed files
 //   DELETE /datasets/:id                                — forget (never touches sourceDir)
 //   POST   /datasets/:id/samples/bulk                   — bulk field set
+//   POST   /datasets/:id/samples/replace-captions       — preview or apply selected caption replacements
 //   PATCH  /datasets/:id/samples/:sampleId              — edit one sample
 //   GET    /datasets/:id/samples/:sampleId/audio        — stream audio (Range aware)
 //   GET    /datasets/:id/samples/:sampleId/mm3          — read <stem>.mm3.txt
@@ -129,8 +130,8 @@ import { requestHeartmulaCheckpoint, type HeartmulaTrainJobOpts } from '../servi
 import {
   availableMm3Bases, MM3_VRAM_MODEL, mm3FlashVramCalibrated, recommendMm3Config,
   MM3_LM_DEFAULTS, MM3_LM_PRESETS, MM3_LM_DEFAULT_PRESET, applyMm3Preset,
-  missingMm3TrainModels, mm3AdapterRunDir, mm3CodesDir, mm3PriorDir,
-  mm3RunName, isMm3TrainPrecision, countMm3Captions, mm3CkptOffloadPlan,
+  defaultMm3TrainBase, missingMm3TrainModels, resolveMm3TrainModels, mm3AdapterRunDir, mm3CodesDir, mm3PriorDir,
+  mm3RunName, isMm3TrainPrecision, countMm3Captions, mm3CkptOffloadPlan, fitMm3WorkerCrop,
   type Mm3BasePrecision, type Mm3TrainPrecision,
 } from '../services/training/mm3Train.js';
 import {
@@ -160,7 +161,7 @@ import {
   YUE2_ALIGN_DEFAULTS, yue2StemsDir,
 } from '../services/training/yue2Align.js';
 import {
-  listYue2SheetSources, missingYue2SheetModels, readYue2AbcStatus, readYue2SheetSource,
+  listYue2SheetSources, missingYue2SheetModels, readYue2AbcStatus, readYue2SheetSource, yue2SheetsDone,
   resolveYue2SheetModel, YUE2_SHEET_DEFAULTS,
 } from '../services/training/yue2Sheet.js';
 import { yue2NoVocalsPath, yue2StemSources, yue2VocalPath } from '../services/training/yue2Stems.js';
@@ -177,16 +178,19 @@ import { listYue2JointPreviews, resolveYue2JointPreview, parseYue2JointPreviewOp
 import { runOnGpuLane } from '../services/generation/gpuLane.js';
 import { evictOtherFamilies } from '../services/generation/residency.js';
 import { listYue2RungScores, scoreYue2Rung, yue2RungScoresCsv, getYue2AlbumScore, scoreYue2Album } from '../services/training/yue2RungScores.js';
-import { calibrateYue2Length, ensureDatasetProfile, noteYue2TrainLog, type Yue2Calibration } from '../services/training/datasetProfile.js';
+import { YUE2_JOINT_FORM_DEFAULTS } from '../contracts/trainingRecipes.js';
+import { calibrateYue2Length, ensureDatasetProfile, estimateYue2DatasetMinutes, noteYue2TrainLog, type Yue2Calibration } from '../services/training/datasetProfile.js';
+import { readGateHistory } from '../services/training/yue2GateHistory.js';
 import { optimisationPath, readOptimisation } from '../services/training/yue2Optimise.js';
 import { planYue2Cleanup, runYue2Cleanup } from '../services/training/yue2Cleanup.js';
 import { listMm3LmAdapters } from '../services/backends/minimax/lmAdapter.js';
 import { listMm3PreviewCandidates } from '../services/training/mm3Preview.js';
 import { writeSidecar } from '../services/training/sidecarIO.js';
+import { CaptionReplaceError, replaceSelectedCaptions } from '../services/training/captionReplace.js';
 import { essentiaAvailable, essentiaTempoProfile } from '../services/training/essentiaClient.js';
 import { parsePipelineLabelOptions } from '../services/training/pipelineLabelOptions.js';
 import { engineQueueDepth, engineUnderstandReady, pickBestLm } from '../services/training/understandClient.js';
-import { buildGpuEnv } from '../services/gpuDevices.js';
+import { buildGpuEnv, selectedGpuMemoryMB } from '../services/gpuDevices.js';
 import * as queue from '../services/training/labelingQueue.js';
 import { listSa3Runs, resolveSa3Run, sa3Readiness, sa3RunById, SA3_RUN_ID, type Sa3Run } from '../services/training/trainSa3Runner.js';
 import { listSa3PreviewRecords, parseSa3PreviewSettings, renderSa3Previews, sa3PreviewAudioPath, SA3_PREVIEW_DEFAULTS } from '../services/training/sa3Preview.js';
@@ -199,7 +203,7 @@ import {
 } from '../services/training/yue2AitkPrepareRunner.js';
 import { isEngineSuspended } from '../services/aceEngineProcess.js';
 import { FIXED_RECIPE_CAPTION_GRAMMAR, fixedRecipeTrigger } from '../services/training/fixedRecipeCaption.js';
-import { legacyYue2DoraError, parseYue2JointStopMode, updateYue2JointParams, applyBaseMatchedRecipe, applyFixedRecipe, resolveYue2JointBase, yue2JointBases, defaultYue2JointBase, defaultYue2JointDevice, yue2ConvRotCheckpoint, planPlannerGateHoldout, PLANNER_GATE_DEFAULTS, yue2GateSongIds, yue2PlannerGatePreview, type Yue2PlannerGate } from '../services/training/yue2JointTrainRunner.js';
+import { legacyYue2DoraError, parseYue2JointStopMode, updateYue2JointParams, applyBaseMatchedRecipe, applyFixedRecipe, resolveYue2JointBase, yue2JointBases, defaultYue2JointBase, defaultYue2JointDevice, yue2ConvRotCheckpoint, planPlannerGateHoldout, PLANNER_GATE_DEFAULTS, yue2GateSongIds, yue2PlannerGatePreview, restoreYue2JointSchedule, isYue2JointContinuation, yue2JointRunIsLive, type ResolvedYue2JointTrainOptions, type Yue2PlannerGate } from '../services/training/yue2JointTrainRunner.js';
 import { jointAdmissionError, takeJointAdmission } from '../services/training/yue2JointAdmission.js';
 import { appendToBatch as appendToYue2Batch, hasActiveBatch, finishScoredLadders, cancelBatch as cancelYue2Batch, batchRunsElsewhere, getBatch as getYue2Batch, listBatches as listYue2Batches, pauseBatch as pauseYue2Batch, resumeBatch as resumeYue2Batch, startBatch as startYue2Batch } from '../services/training/yue2BatchRunner.js';
 import {
@@ -1146,6 +1150,23 @@ async function applySamplePatch(
 
   return reloadSample(ds, sample);
 }
+
+router.post('/datasets/:id/samples/replace-captions', async (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    if (queue.activeJobForDataset(ds.id) || hasActivePipeline() || hasActiveBatch()) {
+      res.status(409).json({ error: 'Wait for the active dataset job or batch to finish.' }); return;
+    }
+    const samples = await buildSamples(ds);
+    if (queue.activeJobForDataset(ds.id) || hasActivePipeline() || hasActiveBatch()) {
+      res.status(409).json({ error: 'Wait for the active dataset job or batch to finish.' }); return;
+    }
+    res.json(replaceSelectedCaptions(ds.sourceDir, samples, req.body || {}));
+  } catch (err: any) {
+    res.status(err instanceof CaptionReplaceError ? err.status : 500).json({ error: err.message });
+  }
+});
 
 router.post('/datasets/:id/samples/bulk', async (req: Request, res: Response) => {
   try {
@@ -2229,20 +2250,22 @@ router.get('/datasets/:id/mm3', async (req: Request, res: Response) => {
       }
     } catch { /* engine down or CPU-only — leave it unknown */ }
 
+    const bases = availableMm3Bases();
+    const defaults = { ...MM3_LM_DEFAULTS, basePrecision: defaultMm3TrainBase(bases) };
     res.json({
       codesDir,
       codes,
       encoder,
       // Reported separately because the two stages need different files: the
-      // codes job wants the encoders, training wants the F16 LM + depth.
+      // codes job wants the encoders, training wants the selected LM + depth.
       codesLaundered,
       missingForCodes: missingMm3TrainModels('codes'),
       missingForLaunder: missingMm3TrainModels('launder'),
-      missingForTrain: missingMm3TrainModels('train', MM3_LM_DEFAULTS.basePrecision, MM3_LM_DEFAULTS),
+      missingForTrain: missingMm3TrainModels('train', defaults.basePrecision, defaults),
       // Only offer bases that are installed — a picker listing a file that is
       // not there just moves the failure to spawn time. Sized at the DEFAULT
       // recipe; the UI re-estimates locally as the user moves rank/frames.
-      bases: availableMm3Bases(),
+      bases,
       // Datasets that could serve as a PRIOR-PRESERVATION corpus: anything with
       // RVQ codes that is not this one. Listed by the server because "has codes"
       // is a filesystem fact the browser cannot see, and offering a dataset
@@ -2284,7 +2307,7 @@ router.get('/datasets/:id/mm3', async (req: Request, res: Response) => {
       // setting the route then has to coerce behind the user's back.
       engineBackend: engineGpuBackend(),
       flashSupported: engineSupportsFlashAttnTraining(),
-      defaults: MM3_LM_DEFAULTS,
+      defaults,
       presets: MM3_LM_PRESETS,
       defaultPreset: MM3_LM_DEFAULT_PRESET,
       // For the preview-song picker (Mm3TrainCard's select, default = auto).
@@ -2436,6 +2459,13 @@ function parseMm3PreviewOptions(raw: unknown): Mm3PreviewOptions | undefined {
   };
 }
 
+function mm3PreviewWarning(preview: Mm3PreviewOptions | undefined): string | undefined {
+  // mm3Preview.ts pins Q8_0 for the checkpoint renders.
+  if (preview && !fs.existsSync(resolveMm3TrainModels('q8_0').lm)) {
+    return 'Previews skipped. MM3 checkpoint previews require mm3-lm-q8_0.gguf.';
+  }
+}
+
 /** Resolve the regularisation corpus off the request body.
  *
  *  Returns {} when prior preservation is off, and THROWS when it is on but the
@@ -2565,6 +2595,13 @@ router.get('/mm3-rung-scores/export', (req: Request, res: Response) => {
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
 
+function mm3TrainCodesError(codesInner: string, launder: boolean): string | null {
+  if (fs.existsSync(codesInner) && fs.readdirSync(codesInner).some(f => f.endsWith('.codes'))) return null;
+  return launder
+    ? 'No laundered codes for this dataset — run the codes export with laundering enabled first'
+    : 'No RVQ codes for this dataset — run the codes export first';
+}
+
 /** POST /datasets/:id/mm3-train-lm */
 router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) => {
   try {
@@ -2572,11 +2609,13 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
     if (!ds) return;
     // Any installed base is trainable since the quant-cpy-kquant patch, so the
     // check is "is this file here", not "is this file f16". Anything unknown
-    // falls back to the default rather than being passed to spawn.
+    // falls back to the recipe base rather than being passed to spawn. A
+    // request without a base uses the same default as the form.
     const installed = availableMm3Bases();
     const askedBase = String((req.body || {}).basePrecision || '');
-    const chosenBase: Mm3BasePrecision =
-      installed.some(b => b.id === askedBase) ? askedBase : MM3_LM_DEFAULTS.basePrecision;
+    const chosenBase: Mm3BasePrecision = askedBase
+      ? (installed.some(b => b.id === askedBase) ? askedBase : MM3_LM_DEFAULTS.basePrecision)
+      : defaultMm3TrainBase(installed);
     const missing = missingMm3TrainModels('train', chosenBase);
     if (missing.length) {
       res.status(400).json({
@@ -2590,14 +2629,10 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
     // caches are separate dirs, so an absent flag trains on exactly the codes
     // it always has.
     const trainLaunder = (req.body || {}).launder === true;
-    const codesDir = mm3CodesDir(ds.slug, trainLaunder);
-    const codesInner = path.join(codesDir, 'codes');
-    const nCodes = fs.existsSync(codesInner)
-      ? fs.readdirSync(codesInner).filter(f => f.endsWith('.codes')).length : 0;
-    if (nCodes === 0) {
-      res.status(400).json({ error: trainLaunder
-        ? 'No laundered codes for this dataset — run the codes export with laundering enabled first'
-        : 'No RVQ codes for this dataset — run the codes export first' });
+    const codesInner = path.join(mm3CodesDir(ds.slug, trainLaunder), 'codes');
+    const codesError = mm3TrainCodesError(codesInner, trainLaunder);
+    if (codesError) {
+      res.status(400).json({ error: codesError });
       return;
     }
 
@@ -2754,10 +2789,12 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
     const maxFramesResolved = num('maxFrames', D.maxFrames, 64, 9000);
     // 'excise' is exempt from the gutting check: shortening the long tracks is the whole point of it, and how
     // many survive is not knowable until the retarget pass has run.
-    if (longTracksResolved === 'exclude') {
-      const known = (await buildSamples(ds)).filter(s => !s.excluded && !s.fileMissing && s.duration > 0);
-      const over  = known.filter(s => s.duration * 25 > maxFramesResolved);
-      if (known.length > 0 && over.length * 2 > known.length) {
+    const known = longTracksResolved === 'exclude'
+      ? (await buildSamples(ds)).filter(s => !s.excluded && !s.fileMissing && s.duration > 0)
+      : [];
+    if (known.length) {
+      const over = known.filter(s => s.duration * 25 > maxFramesResolved);
+      if (over.length * 2 > known.length) {
         res.status(400).json({
           error: `${over.length} of ${known.length} tracks are longer than the ${Math.round(maxFramesResolved / 25)} s window `
                + 'and would be excluded; set longTracks to "crop" or raise maxFrames',
@@ -2810,7 +2847,6 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
                  + 'has no fused attention-training kernel; ace-train would refuse to start)');
       attnBackendResolved = 'exact';
     }
-    void framesWillBeEmitted;
     // Refused, not coerced: a typo silently training at full precision would
     // look like the speed-up simply did not work.
     if (b.trainPrecision !== undefined && b.trainPrecision !== null && !isMm3TrainPrecision(b.trainPrecision)) {
@@ -2844,11 +2880,8 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       return;
     }
 
-    // Fit the card this run trains on without touching the recipe: when the
-    // VRAM model says the run would spill, its activation checkpoints move to
-    // host RAM (--ckpt-offload, bit-identical). A request can force it either
-    // way. The window is the longest track the run keeps, as the engine sizes
-    // its buffers.
+    // Size the job where it is enqueued. Both a worker batch and a directly
+    // dispatched training operation reach this route on the worker itself.
     const rankResolved = num('rank', D.rank, 1, 512);
     const missingForMethod = missingMm3TrainModels('train', basePrecision, {
       rank: rankResolved, adapterType, pissa: pissaResolved, hotPizza: hotPizzaResolved,
@@ -2859,20 +2892,39 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
         + 'Install the missing files from the Model Manager.' });
       return;
     }
-    const keptFrames = longTracksResolved === 'exclude'
-      ? (await buildSamples(ds)).filter(s => !s.excluded && !s.fileMissing && s.duration > 0)
-          .map(s => Math.ceil(s.duration * 25)).filter(f => f <= maxFramesResolved)
-      : [];
-    const offloadPlan = mm3CkptOffloadPlan({
-      basePrecision, rank: rankResolved, optimizer, attn: attnBackendResolved, prefixFrames: prefixFramesResolved,
-      trainPrecision: trainPrecisionResolved, frames: keptFrames.length ? Math.max(...keptFrames) : maxFramesResolved,
-    }, process.platform === 'darwin' ? 0 : await trainingGpuTotalMb());  // unified memory: nothing to move
+    const keptFrames = known.map(s => Math.ceil(s.duration * 25)).filter(f => f <= maxFramesResolved);
+    const recipe = {
+      basePrecision, rank: rankResolved, optimizer, attn: attnBackendResolved,
+      prefixFrames: framesWillBeEmitted ? prefixFramesResolved : 0,
+      trainPrecision: trainPrecisionResolved,
+      frames: keptFrames.length ? Math.max(...keptFrames) : maxFramesResolved,
+    };
+    const isWorker = Boolean(config.workers.acceptToken);
+    // Match the trainer's CUDA device selection on the worker, including when
+    // a previous batch stage has stopped the engine. macOS has unified memory.
+    const gpuTotalMb = process.platform === 'darwin' ? 0
+      : isWorker ? selectedGpuMemoryMB() ?? 0 : await trainingGpuTotalMb();
+    const measuredRecipe = recipe.basePrecision === 'q8_0' && recipe.rank === MM3_LM_DEFAULTS.rank
+      && recipe.optimizer === 'adamw' && recipe.attn === 'flash' && recipe.trainPrecision === 'fastest'
+      && recipe.prefixFrames === 0 && prefixNResolved === 0 && !artistTokenResolved && !reg.regEvery
+      && adapterType === 'lora' && hotPizzaResolved && bool('pissaFrozenF16', D.pissaFrozenF16)
+      && !(['dora', 'hira', 'loha', 'hra'] as const).some(k => bool(k, D[k]));
+    const fittedFrames = isWorker && longTracksResolved !== 'excise'
+      ? fitMm3WorkerCrop(recipe, gpuTotalMb, measuredRecipe, installed)
+      : recipe.frames;
+    const cropped = fittedFrames < recipe.frames;
+    const maxFrames = cropped ? fittedFrames : maxFramesResolved;
+    const workerCropReason = cropped
+      ? `Worker GPU has ${gpuTotalMb} MiB VRAM. Reduced the MM3 window from ${maxFramesResolved} to ${maxFrames} frames to fit. Eligible tracks longer than the new window use crops.`
+      : undefined;
+    const offloadPlan = mm3CkptOffloadPlan({ ...recipe, frames: fittedFrames }, gpuTotalMb, installed);
     const ckptOffload = typeof b.ckptOffload === 'boolean' ? b.ckptOffload : offloadPlan.offload;
     if (offloadPlan.offload) {
       console.log(`[Training] mm3-train-lm ${runName}: predicted ${offloadPlan.peakMb} MB against a ${offloadPlan.budgetMb} MB budget; `
                 + `${ckptOffload ? '' : 'NOT '}moving ~${offloadPlan.offloadedMb} MB of checkpoints to host RAM`);
     }
 
+    const previewWarning = mm3PreviewWarning(previewOpts);
     const job = queue.startMm3TrainLmJob(ds.id, {
       manifest:    ds.datasetJsonPath,
       captionsDir,
@@ -2887,7 +2939,9 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       warmup:      num('warmup', D.warmup, 0, 100000),
       gradAccum:   num('gradAccum', D.gradAccum, 1, 64),
       seed:        num('seed', D.seed, 0, 2 ** 31 - 1),
-      maxFrames:   num('maxFrames', D.maxFrames, 64, 9000),
+      maxFrames,
+      dropOverFrames: cropped && longTracksResolved === 'exclude' ? maxFramesResolved : undefined,
+      workerCropReason,
       cropMode,
       cropStartFrac: num('cropStartFrac', D.cropStartFrac, 0, 1),
       cropEndFrac:   num('cropEndFrac', D.cropEndFrac, 0, 1),
@@ -2912,8 +2966,7 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       evalEvery:   num('evalEvery', D.evalEvery, 0, 100000),
       // Clamped to maxFrames: a larger eval crop than the training crop cannot
       // fit the sequence limit and every eval is silently skipped.
-      evalCrop:    Math.min(num('evalCrop', D.evalCrop, 8, 9000),
-                            num('maxFrames', D.maxFrames, 64, 9000)),
+      evalCrop:    Math.min(num('evalCrop', D.evalCrop, 8, 9000), maxFrames),
       rankDropout: num('rankDropout', D.rankDropout, 0, 0.9),
       captionFile: undefined,
       adapterType,
@@ -2972,14 +3025,15 @@ router.post('/datasets/:id/mm3-train-lm', async (req: Request, res: Response) =>
       targetLossMetric: b.targetLossMetric === 'eval' ? 'eval' : 'train',
       targetLossEpochs: num('targetLossEpochs', D.targetLossEpochs, 1, 10000),
       ...reg,
-      preview:     previewOpts,
+      preview:     previewWarning ? undefined : previewOpts,
     });
-    // attnBackend is echoed because it is the one field this route can silently
-    // CHANGE (the flash + rectangular-mask coercion above). Without it the card
-    // shows a flash VRAM estimate for a run that trained exact.
+    if (previewWarning) queue.pushEvent(job, { type: 'log', level: 'warn', message: previewWarning, ts: Date.now() });
+    // Echo the effective attention backend so the card shows the right VRAM
+    // estimate when the route switches from flash to exact.
     res.json({
       jobId: job.id, kind: job.kind, runName, outDir: mm3AdapterRunDir(runName),
       attnBackend: attnBackendResolved,
+      previewWarning,
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
@@ -3065,7 +3119,7 @@ router.get('/lyrics-sets/:id/mm3-adapters', (req: Request, res: Response) => {
 /** POST /datasets/:id/mm3-resume-lm
  *
  *  Body: { runName, addSteps? | steps?, saveEvery?, stopMode?, targetLoss?,
- *          targetLossMetric?, targetLossEpochs?, preview? }
+ *          targetLossMetric?, targetLossEpochs?, preview?, launder? }
  *
  *  Everything else comes from the run's own manifest, deliberately. A resume
  *  that quietly re-derived rank, optimizer or the held-out split from today's
@@ -3111,11 +3165,21 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
     // manifest: a dataset re-scanned since has a new manifest path, and
     // pointing at the old one would train on a stale song list. A changed song
     // COUNT is refused by the engine outright, which is the check that matters.
+    const launderedDir = mm3CodesDir(ds.slug, true);
+    const trainLaunder = 'launder' in base && typeof base.launder === 'boolean' ? base.launder
+      : base.codesDir ? base.codesDir.split(/[\\/]/).at(-2) === path.basename(launderedDir)
+      : b.launder === true;
+    const codesDir = path.join(trainLaunder ? launderedDir : mm3CodesDir(ds.slug), 'codes');
+    const codesError = trainLaunder ? mm3TrainCodesError(codesDir, true) : null;
+    if (codesError) {
+      res.status(400).json({ error: codesError });
+      return;
+    }
     const opts = {
       ...base,
       manifest:    ds.datasetJsonPath,
       captionsDir: ds.sourceDir,
-      codesDir:    path.join(mm3CodesDir(ds.slug), 'codes'),
+      codesDir,
       outDir:      dir,
       datasetName: ds.name || ds.slug,
     };
@@ -3226,10 +3290,13 @@ router.post('/datasets/:id/mm3-resume-lm', (req: Request, res: Response) => {
     opts.resumeFrom = run.resume.statePath;
     opts.resumeStep = from;
 
+    const previewWarning = mm3PreviewWarning(opts.preview);
+    if (previewWarning) opts.preview = undefined;
     const job = queue.startMm3TrainLmJob(ds.id, opts);
+    if (previewWarning) queue.pushEvent(job, { type: 'log', level: 'warn', message: previewWarning, ts: Date.now() });
     res.json({
       jobId: job.id, kind: job.kind, runName: run.runName, outDir: dir,
-      from, steps: opts.steps, optionsSource: run.optionsSource,
+      from, steps: opts.steps, optionsSource: run.optionsSource, previewWarning,
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
@@ -3703,6 +3770,7 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     const ds = yue2Preflight(req, res);
     if (!ds) return;
     let b = (req.body || {}) as Record<string, unknown>;
+    let continuation: ResolvedYue2JointTrainOptions['continuation'];
     // A continuation decided by a Node operation (yue2JointAdmission.ts):
     // its guard re-checks that decision just before the job is queued.
     const admissionGuard = b.admission === undefined ? undefined : takeJointAdmission(b.admission);
@@ -3729,8 +3797,13 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       // Per-resume flags never carry over from the source run: a planner
       // refinement of a decoder refinement must not inherit its freeze.
       const { freezePlannerNow: _f, reconReset: _r, unfreezePlanner: _u, klCheckpointEvery: _k, refine: _e, refinePlanner: _p, autoRefine: _a, ...inherited } = saved as Record<string, unknown>;
+      const plainResume = b.refine !== true && b.refinePlanner !== true && b.freezePlannerNow !== true;
+      const schedule = plainResume ? restoreYue2JointSchedule(saved, b, run.output) : {};
+      const identity = { jobId: run.jobId, createdAt: run.createdAt };
+      if (plainResume && isYue2JointContinuation({ ...saved, outDir: run.output,
+        resume: selected.optimizerPath, continuation: identity } as ResolvedYue2JointTrainOptions)) continuation = identity;
       b = { ...inherited, trainingMethod: 'aitk', autoPrepare: false,
-        checkpoint: saved.checkpoint, dataset: saved.dataset, output: '',
+        checkpoint: saved.checkpoint, dataset: saved.dataset, output: continuation ? run.output : '',
         resume: selected.optimizerPath,
         // A planner refinement saves at KL rungs only: no routine step saves
         // (saveEvery = the cap, so the only step-cadence save is the last one).
@@ -3769,6 +3842,8 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
         preview: b.preview ?? saved.preview,
         lyricTiming: (saved.alignment as { enabled?: boolean } | undefined)?.enabled === true,
         cursorWeight: (saved.alignment as { cursorWeight?: number } | undefined)?.cursorWeight ?? 0 };
+      b = { ...b, ...schedule };
+      b.resumeRunId = run.jobId;
       if (Number(b.steps) <= step) {
         res.status(400).json({ error: `Set the total step count above checkpoint step ${step}.` });
         return;
@@ -3795,9 +3870,9 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     // Dataset-Calibrated Training (opt-in): a fresh base-matched run that asks
     // for it gets steps and saveEvery sized to the album before the recipe
     // fills in warmup from the step count. Without calibrated: true, nothing here runs.
-    let calibration: Yue2Calibration | undefined;
-    if (b.calibrated === true && method === 'base-matched' && !(typeof b.resumeRunId === 'string' && b.resumeRunId)) {
-      const reqSteps = Number(b.steps), reqEvery = Number(b.saveEvery);
+    let calibration = b.resumeRunId ? b.calibration as Yue2Calibration | undefined : undefined;
+    if (b.calibrated === true && method === 'base-matched' && !b.resumeRunId && !(typeof b.resume === 'string' && b.resume.trim())) {
+      const reqSteps = Number(b.steps), reqEvery = Number(b.saveEvery ?? YUE2_JOINT_FORM_DEFAULTS.saveEvery);
       if (!Number.isInteger(reqSteps) || reqSteps < 1 || !Number.isInteger(reqEvery) || reqEvery < 1) {
         res.status(400).json({ error: 'Dataset-Calibrated Training needs steps and saveEvery to scale.' });
         return;
@@ -3808,8 +3883,12 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
         res.status(400).json({ error: 'Dataset-Calibrated Training could not measure this dataset\'s audio.' });
         return;
       }
-      calibration = calibrateYue2Length(minutes, reqSteps, reqEvery);
+      calibration = calibrateYue2Length(minutes, reqSteps, reqEvery, b.saveEvery != null && b.saveEveryIsDefault !== true);
       b = { ...b, steps: calibration.steps, saveEvery: calibration.saveEvery };
+      if (b.preview && typeof b.preview === 'object') {
+        const preview = b.preview as Record<string, unknown>;
+        if (preview.everySteps === reqEvery) b.preview = { ...preview, everySteps: calibration.saveEvery };
+      }
     }
     if (method === 'base-matched') b = applyBaseMatchedRecipe(b);
     if (method === 'fixed-recipe') b = applyFixedRecipe(b);
@@ -3902,11 +3981,11 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     }
     const previewRequested = !!(b.preview && typeof b.preview === 'object'
       && (b.preview as Record<string, unknown>).enabled === true);
-    if (!outDir || (fs.existsSync(outDir) && !previewRequested)) {
+    if (!outDir || (fs.existsSync(outDir) && !previewRequested && !continuation)) {
       res.status(400).json({ error: `Joint-training output must be a new directory: ${outDir || '(empty)'}` });
       return;
     }
-    if (previewRequested && fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) {
+    if (previewRequested && !continuation && fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) {
       res.status(400).json({ error: `Joint-training preview output directory must be empty: ${outDir}` });
       return;
     }
@@ -4158,6 +4237,7 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
       checkpoint, dataset, outDir, steps, saveEvery, seed, device,
       ...(gpuUuid ? { gpuUuid } : {}),
       ...(resume ? { resume } : {}), datasetSlug: ds.slug,
+      ...(continuation ? { continuation } : {}),
       spawnEnv: gpuEnv,
       trainingMethod: 'aitk', recipeVersion: 'aitk-yue2-2026-09-16',
       preview: preview.enabled && (preview.everySteps > 0 || b.refinePlanner === true || preview.parallel) ? preview : { ...preview, enabled: false },
@@ -4214,6 +4294,13 @@ function yue2ManifestItemIds(file: string): string[] {
     return Array.isArray(items) ? items.map((x: any) => String(x?.id ?? '')).filter(Boolean) : [];
   } catch { return []; }
 }
+
+/** GET /datasets/:id/yue2-joint-calibration-duration */
+router.get('/datasets/:id/yue2-joint-calibration-duration', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(req.params.id as string);
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  res.json({ minutes: await estimateYue2DatasetMinutes(ds.slug, ds.sourceDir) });
+});
 
 /** GET /datasets/:id/yue2-joint-holdout?seed=42
  *
@@ -4329,9 +4416,9 @@ router.get('/datasets/:id/yue2-optimise', (req: Request, res: Response) => {
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
     const prep = yue2AitkPrepareDefaults(ds);
-    let manifest: Record<string, unknown> = {};
-    try { manifest = JSON.parse(fs.readFileSync(prep.options.legacyManifest, 'utf8')); } catch { /* not prepared */ }
-    const stages = { cache: fs.existsSync(prep.options.legacyManifest), codes: manifest.codec_ids_present === true, sheets: manifest.abc_present === true };
+    const codes = readYue2CodecIdsStatus(prep.options.legacyManifest);
+    // Same verdicts as the Prepare cards (tokenize / sheet), so the two pages agree.
+    const stages = { cache: fs.existsSync(prep.options.legacyManifest), codes: !!codes?.present && codes.sourcesWithCodes > 0, sheets: yue2SheetsDone(readYue2AbcStatus(prep.options.legacyManifest)) };
     res.json({ file: optimisationPath(ds.sourceDir), data: readOptimisation(ds.sourceDir), stages, missing: prep.missing });
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
@@ -4461,7 +4548,7 @@ router.get('/datasets/:id/yue2-joint-runs', (req: Request, res: Response) => {
     res.json({
       // A mirrored run's own queue lives on its worker, not this machine's
       // active job — "still refining" tracks the worker's status as mirrored.
-      runs: runs.map(run => ({ ...run, live: activeJoint?.id === run.jobId || (run.status === 'running' && !!run.origin), reviewComplete: yue2ReviewComplete(run.output),
+      runs: runs.map(run => ({ ...run, live: yue2JointRunIsLive(activeJoint, run.jobId) || (run.status === 'running' && !!run.origin), reviewComplete: yue2ReviewComplete(run.output),
         resumeError: typeof run.options.dataset !== 'string' || !fs.existsSync(run.options.dataset)
           ? 'Prepared dataset was cleared or is missing'
           : !run.checkpoints.some(checkpoint => !!checkpoint.optimizerPath)
@@ -4556,7 +4643,7 @@ router.get('/yue2-review', (_req: Request, res: Response) => {
         try { best = bestReviewFact(reviewRungFacts(run, scores, allPreviews)); } catch { /* stays null */ }
         // A mirrored run's own queue lives on its worker, not this machine's
         // `active` job — "still refining" tracks the worker's status as mirrored.
-        const live = active?.id === run.jobId || (run.status === 'running' && !!run.origin);
+        const live = yue2JointRunIsLive(active, run.jobId) || (run.status === 'running' && !!run.origin);
         rows.push({ datasetId: ds.id, datasetSlug: ds.slug, datasetName: ds.name, refineRun: run.jobId, status: run.status, createdAt: run.createdAt,
           origin: run.origin?.worker ?? null,
           live, rungs: rungs.length, previews: previews.length, scored: scored.size,
@@ -4612,6 +4699,17 @@ router.post('/datasets/:id/yue2-cleanup', async (req: Request, res: Response) =>
   } catch (err: any) { res.status(400).json({ error: err?.message || String(err) }); }
 });
 
+/** Held-out readings from the selected run's own logs, including mirrored runs. */
+router.get('/datasets/:id/yue2-joint-runs/:jobId/gate-history', async (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(req.params.id as string);
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    const run = listYue2AitkRuns(ds.id, ds.slug).find(r => r.jobId === req.params.jobId);
+    if (!run) { res.status(404).json({ error: 'Run not found' }); return; }
+    res.json(await readGateHistory(run.output));
+  } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
+});
+
 /** DELETE /datasets/:id/yue2-joint-runs/:jobId — remove a finished run's
  * catalogue entry and its checkpoints from disk. A live run is refused. A
  * mirrored run is tombstoned so the mirror never brings it back, and its
@@ -4637,7 +4735,7 @@ router.patch('/datasets/:id/yue2-joint-runs/:jobId/params', (req: Request, res: 
     const ds = repo.getDataset(req.params.id as string);
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
     const active = queue.activeJobForDataset(ds.id);
-    if (active?.id !== req.params.jobId || active.kind !== 'yue2-joint-train') { res.status(409).json({ error: 'That run is not training on this machine' }); return; }
+    if (!active || !yue2JointRunIsLive(active, String(req.params.jobId))) { res.status(409).json({ error: 'That run is not training on this machine' }); return; }
     const result = updateYue2JointParams(active, req.body ?? {});
     if ('error' in result) { res.status(result.status).json({ error: result.error }); return; }
     res.json(result);
@@ -4897,7 +4995,7 @@ router.get('/datasets/:id/yue2-ar', (req: Request, res: Response) => {
           // this stage existed. A source with abc_error IS coverage (a soft
           // failure the reference itself produces on ~4% of real tracks, per
           // doc 23's survey), not a gap to close.
-          done: !!abc && abc.sources > 0 && (abc.sourcesWithAbc + abc.sourcesWithError) === abc.sources,
+          done: yue2SheetsDone(abc),
           status: abc ?? null,
           missing: missingYue2SheetModels(),
           sheetModelFile: sheetModel ? path.basename(sheetModel) : '',
@@ -5455,7 +5553,7 @@ router.get('/yue2-dataset-captions', async (req: Request, res: Response) => {
  *  one trained adapter was trained on.
  *
  *  Not under /datasets/:id: the caller (Create's caption-source picker, see
- *  ui/src/utils/yue2CaptionSource.ts) holds an adapter path and nothing else —
+ *  ui/src/utils/lyrics/yue2CaptionSource.ts) holds an adapter path and nothing else —
  *  the adapter is engine state on this backend. Joint checkpoint paths resolve
  *  through the durable run index to the exact prepared style strings. Legacy
  *  paths resolve through their run manifest to `yue2_preprocess.json`.

@@ -9,14 +9,14 @@
 // Submits, cancels and other commands stay direct transport calls.
 
 import { queryOptions } from '@tanstack/react-query';
-import { generateApi, songApi } from '../../services/api';
-import { audioQueueApi } from '../../services/audioQueueApi';
-import { apiClient } from '../../services/httpClient';
-import { queryClient } from '../client';
-import { ACTIVE_POLL_MS } from '../contract';
-import { serverKey } from '../keys';
+import { generateApi, songApi } from '@/services/api';
+import { audioQueueApi } from '@/services/audioQueueApi';
+import { apiClient } from '@/services/httpClient';
+import { queryClient } from '@/queries/client';
+import { ACTIVE_POLL_MS } from '@/queries/contract';
+import { serverKey } from '@/queries/keys';
 import { songOptions } from './songs';
-import { workflowOptions } from '../cover-lyrics/workflows';
+import { workflowOptions } from '@/queries/cover-lyrics/workflows';
 
 export const audioQueueItemsOptions = () => queryOptions({
   queryKey: serverKey('shell-queue/audio-queue', { auth: true }),
@@ -112,12 +112,6 @@ export const songIdsOptions = () => queryOptions({
   retry: false,
 });
 
-export const selectedPathOptions = () => queryOptions({
-  queryKey: serverKey('shell-queue/selected-path', { auth: true }),
-  queryFn: ({ signal }) => generateApi.selectedPath({ signal }),
-  retry: false,
-});
-
 /** The server queue's items. `maxAgeMs` 0 always asks the server (joining a
  *  request already in flight); a waiter that only needs "recent" passes the
  *  poll cadence and rides the projection's own reads. */
@@ -139,8 +133,3 @@ export const readSong = (id: string) =>
 
 export const readSongIds = () =>
   queryClient.query({ ...songIdsOptions(), staleTime: 0 });
-
-/** Which submit path the server runs. Asked fresh: Settings can switch it,
- *  and the next submit must follow. */
-export const readSelectedPath = () =>
-  queryClient.query({ ...selectedPathOptions(), staleTime: 0 });

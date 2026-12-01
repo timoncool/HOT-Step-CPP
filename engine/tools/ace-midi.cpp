@@ -21,6 +21,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -35,6 +38,11 @@
 #include "train/yue2-aitk-sha256.h"
 #include "chordnet/tempo.h"
 #include "yourmt3/inference.h"
+#include "dettato/drums.h"
+#include "dettato/grouper.h"
+#include "dettato/repairer.h"
+#include "dettato/transcriber.h"
+#include "soxr.h"
 #include "yyjson.h"
 
 // ---------------------------------------------------------------------------
@@ -1008,6 +1016,7 @@ struct MidiNote {
     int    program;   // DRUM_PROGRAM for drums
     double onset, offset;
     int    pitch;
+    int    velocity = 100;  // MuScriptor never sets one; dettato's are its own
 };
 
 static void sort_notes_vec(std::vector<MidiNote> & notes) {
@@ -1074,6 +1083,7 @@ struct MidiEvent {  // one channel/meta message at an absolute tick
     int    program;   // track key
     int    velocity;  // 1 = on, 0 = off (pre-writer semantics)
     int    pitch;
+    int    vel = 100; // MIDI velocity of an on event
 };
 
 // events sorted like sort_note_events: (time, is_drum, program, velocity, pitch)
@@ -1095,17 +1105,22 @@ struct MidiTiming {
     double                           offset_s      = 0;  // where the recording's 0 s plays
 };
 
-// Serialize notes to a type-1 SMF (480 tpb, velocity 100), matching
+// Serialize notes to a type-1 SMF (480 tpb, each note's velocity, 100 unless it has one), matching
 // note_event2midi: per-program named tracks, channels 0-8,10-15 by first
 // appearance (overflow shares 15), drums on 9 with synthetic offs.
 // Without timing: seconds at 120 bpm, drum offs +0.01 s, tempo only in the
 // meta track (the byte-exact v0.2 layout --validate-midi checks). With it:
 // beats, the tempo map in every track (MuseScore ignores a note-less
 // conductor track), a time signature, drum offs +1/32 beat.
-static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes, const MidiTiming * tm = nullptr) {
+struct MidiPerformance {
+    bool full_velocity = false;
+    std::map<int, int> program_overrides;  // original track program -> output program
+};
+
+static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes, const MidiTiming * tm = nullptr,
+                                       const MidiPerformance & performance = {}) {
     const int    TPB = 480;
     const int    TEMPO = 500000;
-    const int    VEL = 100;
     const double drum_len = tm ? 1.0 / 32 : 0.01;
     const std::vector<std::pair<int, int>> tempo = tm ? tm->tempo : std::vector<std::pair<int, int>>{ { 0, TEMPO } };
 
@@ -1117,7 +1132,7 @@ static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes, const MidiTi
     // note2note_event + drum offsets (writer adds them at time + drum_len)
     std::vector<MidiEvent> evs;
     for (auto & n : notes) {
-        evs.push_back({ n.onset, n.is_drum, n.is_drum ? DRUM_PROGRAM : n.program, 1, n.pitch });
+        evs.push_back({ n.onset, n.is_drum, n.is_drum ? DRUM_PROGRAM : n.program, 1, n.pitch, n.velocity });
         if (!n.is_drum) evs.push_back({ n.offset, false, n.program, 0, n.pitch });
     }
     sort_midi_events(evs);
@@ -1159,7 +1174,8 @@ static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes, const MidiTi
             } else {
                 t.channel = 15;
             }
-            gm_program = key;
+            const auto override = performance.program_overrides.find(key);
+            gm_program = override == performance.program_overrides.end() ? key : override->second;
             const char * inm = instrument_for_program(key);
             if (inm) {
                 name = inm;
@@ -1199,7 +1215,8 @@ static std::vector<uint8_t> write_midi(std::vector<MidiNote> notes, const MidiTi
         put_varlen(t.bytes, (uint32_t) (delta < 0 ? 0 : delta));
         t.bytes.push_back((uint8_t) ((e.velocity > 0 ? 0x90 : 0x80) | t.channel));
         t.bytes.push_back((uint8_t) e.pitch);
-        t.bytes.push_back((uint8_t) (e.velocity > 0 ? VEL : 0));
+        const int velocity = performance.full_velocity ? 127 : std::min(127, std::max(1, e.vel));
+        t.bytes.push_back((uint8_t) (e.velocity > 0 ? velocity : 0));
     }
     for (auto & t : tracks) {
         while (tm && t.tempo_i < tempo.size()) put_tempo(t.bytes, t.last_tick, tempo[t.tempo_i++]);
@@ -1280,7 +1297,7 @@ static void gaps_filled(std::vector<MidiNote> & notes, double max_gap) {
 }
 
 static std::vector<uint8_t> write_midi_grid(std::vector<MidiNote> notes, const BeatGrid * detected,
-                                            const GridExport & o, GridOut * out) {
+                                            const GridExport & o, GridOut * out, const MidiPerformance & performance) {
     validate_notes_fix(notes);
     notes = trim_overlapping(notes);
     std::vector<double> onsets;
@@ -1318,7 +1335,7 @@ static std::vector<uint8_t> write_midi_grid(std::vector<MidiNote> notes, const B
     tm.beats_per_bar = g.beats_per_bar;
     tm.offset_s      = -tl.seconds_at(0.0);
     if (out) *out = { g, tl, tm.offset_s };
-    return write_midi(notes, &tm);
+    return write_midi(notes, &tm, performance);
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,6 +1789,7 @@ static bool write_beats_json(const std::string & path, const BeatTrack & tr, dou
     snprintf(buf, sizeof(buf), "\"beats_per_bar\":%d,", g.beats_per_bar); j += buf;
     snprintf(buf, sizeof(buf), "\"steady\":%s,", g.steady ? "true" : "false"); j += buf;
     snprintf(buf, sizeof(buf), "\"onset_delay\":%.6f,", delay); j += buf;
+    snprintf(buf, sizeof(buf), "\"first_downbeat\":%.9f,", g.first_downbeat); j += buf;
     snprintf(buf, sizeof(buf), "\"subdivision\":%d,", g.subdivision); j += buf;
     snprintf(buf, sizeof(buf), "\"offset_s\":%.6f,", go.offset_s); j += buf;
     snprintf(buf, sizeof(buf), "\"audio_shift_s\":%.6f,", delay - go.offset_s); j += buf;
@@ -1831,12 +1849,12 @@ static void write_abc(const std::vector<MidiNote> & notes, const GridOut & go, d
 // meter), as upstream's best-effort.
 static std::vector<uint8_t> grid_midi(const std::vector<MidiNote> & notes, const BeatTrack & tr, double duration,
                                       const GridExport & opts, const std::string & beats_out,
-                                      const AbcOpts & ao = {}) {
+                                      const AbcOpts & ao = {}, const MidiPerformance & performance = {}) {
     BeatGrid g;
     bool     ok = grid_detect(tr.beats, tr.downbeats, &g);
     if (!ok) fprintf(stderr, "[ace-midi] only %zu beats detected, need %d; writing 120 BPM\n", tr.beats.size(), GRID_MIN_BEATS);
     GridOut go;
-    std::vector<uint8_t> mid = write_midi_grid(notes, ok ? &g : nullptr, opts, &go);
+    std::vector<uint8_t> mid = write_midi_grid(notes, ok ? &g : nullptr, opts, &go, performance);
     if (!beats_out.empty()) write_beats_json(beats_out, tr, duration, go);
     if (!ao.out.empty()) write_abc(notes, go, duration, ao);
     return mid;
@@ -1901,9 +1919,9 @@ static std::string read_text(const std::string & path) {
 // Re-export: the streamed note events (--jsonl output) + beats.json -> MIDI
 // with new export options. No transcription model needed.
 static int run_export(const std::string & events_path, const std::string & beats_in, const std::string & out_path,
-                      const GridExport & opts, const std::string & beats_out, const AbcOpts & ao) {
-    std::string ev = read_text(events_path), bj = read_text(beats_in);
-    if (ev.empty() || bj.empty()) {
+                      const GridExport & opts, const std::string & beats_out, const AbcOpts & ao, const MidiPerformance & performance) {
+    std::string ev = read_text(events_path), bj = beats_in.empty() ? "" : read_text(beats_in);
+    if (ev.empty() || (!beats_in.empty() && bj.empty())) {
         fprintf(stderr, "[ace-midi] cannot read %s or %s\n", events_path.c_str(), beats_in.c_str());
         return 1;
     }
@@ -1945,6 +1963,7 @@ static int run_export(const std::string & events_path, const std::string & beats
             n.program = program_for(inst, &n.is_drum);
             n.pitch   = (int) field(line, "pitch", nullptr);
             n.onset = n.offset = field(line, "time", nullptr);
+            if (const int v = (int) field(line, "velocity", nullptr); v > 0) n.velocity = v;
             open.push_back({ index, n });
         } else if (type == "note_end") {
             for (size_t i = 0; i < open.size(); i++) {
@@ -1962,7 +1981,9 @@ static int run_export(const std::string & events_path, const std::string & beats
     const size_t dp       = bj.find("\"duration\":");
     const double duration = dp == std::string::npos ? 0.0 : atof(bj.c_str() + dp + 11);
 
-    std::vector<uint8_t> mid = grid_midi(notes, tr, duration, opts, beats_out, ao);
+    std::vector<uint8_t> mid = beats_in.empty()
+        ? write_midi(notes, nullptr, performance)
+        : grid_midi(notes, tr, duration, opts, beats_out, ao, performance);
     if (!write_file(out_path, mid.data(), mid.size())) return 1;
     fprintf(stderr, "[ace-midi] exported %s (%zu notes, %zu bytes)\n", out_path.c_str(), notes.size(), mid.size());
     return 0;
@@ -2772,6 +2793,449 @@ static int run_lead_sheet(const std::string & mt3_model, const std::string & cho
 
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// dettato (kobimusic/dettato 2.0.0, Apache-2.0): --dettato-model <dir>, the folder holding upstream's four model
+// folders (dettato, dettato-evidence, dettato-grouper, dettato-drums). Transcriber -> evidence repairer (on unless
+// --dettato-no-repair) -> grouper (instrument tracks) on the 16 kHz audio; the drum model on the source audio
+// (>= 40 kHz). Engine code and notices: src/dettato/.
+// ---------------------------------------------------------------------------
+
+struct DettatoOpts {
+    std::string model, capture, fed;  // capture: write a port capture there; fed: run on an oracle capture's 16 kHz input
+    bool        all_hidden = false;   // fed mode: keep the all-window hidden tap (the repairer's input)
+    bool        skip_gru   = false;   // profiling only
+    bool        repair     = true;    // the evidence repairer (upstream's default); off = slice 1's oracle pipeline
+    int         batch = 8, stem_batch = 1;
+};
+
+static constexpr double DETTATO_MIN_END_S = 0.03;  // pipeline.MIN_END_S
+static constexpr int    DETTATO_STRINGS   = 44;    // dettato's string ensemble program; ours is 48 (string_ensemble)
+
+static void dettato_notes_json(std::string & j, const char * key, const std::vector<dettato::transcriber::Note> & v) {
+    char b[64];
+    j += std::string("\"") + key + "\":{";
+    const char * fields[5] = { "onset", "offset", "pitch", "conf", "slot" };
+    for (int f = 0; f < 5; f++) {
+        j += std::string(f ? "," : "") + "\"" + fields[f] + "\":[";
+        for (size_t i = 0; i < v.size(); i++) {
+            if (f == 0) snprintf(b, sizeof(b), "%.17g", v[i].onset);
+            else if (f == 1) snprintf(b, sizeof(b), "%.17g", v[i].offset);
+            else if (f == 2) snprintf(b, sizeof(b), "%d", v[i].pitch);
+            else if (f == 3) snprintf(b, sizeof(b), "%.9g", (double) v[i].conf);
+            else snprintf(b, sizeof(b), "%d", v[i].slot);
+            j += std::string(i ? "," : "") + b;
+        }
+        j += "]";
+    }
+    j += "}";
+}
+
+// A capture in the oracle's layout (tools/dettato-reference): raw tensors + tensors.json, then result.json.
+struct DettatoCapture {
+    std::string dir, tj = "{";
+    bool        ok = true;
+    explicit DettatoCapture(const std::string & d) : dir(d) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+    }
+    void put(const std::string & name, const void * data, size_t bytes, std::vector<int64_t> shape, const char * dtype, const char * src) {
+        if (!write_file(dir + "/" + name + ".bin", data, bytes)) ok = false;
+        std::string sh;
+        for (size_t i = 0; i < shape.size(); i++) sh += (i ? "," : "") + std::to_string(shape[i]);
+        tj += std::string(tj.size() > 1 ? "," : "") + "\"" + name + "\":{\"file\":\"" + name + ".bin\",\"shape\":[" + sh +
+              "],\"dtype\":\"" + dtype + "\",\"source_dtype\":\"" + src + "\",\"bytes\":" + std::to_string(bytes) + "}";
+    }
+    void transcriber(const dettato::transcriber::RunResult & r) {
+        using namespace dettato::transcriber;
+        for (int h = 0; h < N_HEADS_OUT; h++) {
+            put(std::string("maps.") + HEAD_NAMES[h], r.all.P[h].data(), r.all.P[h].size() * 4, { r.T, N_KEYS }, "<f4", "float32");
+            put(std::string("sub.maps.") + HEAD_NAMES[h], r.sub.P[h].data(), r.sub.P[h].size() * 4, { r.T, N_KEYS }, "<f4", "float32");
+        }
+        if (r.sub.want_hidden) put("sub.tap.hidden", r.sub.hidden.data(), r.sub.hidden.size() * 2, { r.T, N_KEYS, C }, "<f2", "float16");
+        if (r.sub.want_stem) put("sub.tap.stem", r.sub.stem.data(), r.sub.stem.size() * 2, { r.T, N_KEYS, C }, "<f2", "float16");
+        if (r.all.want_hidden) put("repair.hidden", r.all.hidden.data(), r.all.hidden.size() * 2, { r.T, N_KEYS, C }, "<f2", "float16");
+    }
+    void grouper(const dettato::grouper::Features & f, const dettato::grouper::Prediction32 & p) {
+        using namespace dettato::grouper;
+        const int64_t n = f.n, w = (int64_t) p.win_sel.size();
+        put("grouper.meta", f.meta.data(), f.meta.size() * 4, { n, N_META }, "<f4", "float32");
+        put("grouper.feat", f.feat.data(), f.feat.size(), { n, N_TAP, S15 }, "|i1", "int8");
+        put("grouper.fsc", f.fsc.data(), f.fsc.size() * 2, { n, N_TAP }, "<f2", "float16");
+        put("grouper.probs", p.probs.data(), p.probs.size() * 4, { n, K }, "<f4", "float32");
+        put("grouper.emb", p.emb.data(), p.emb.size() * 4, { n, EMB }, "<f4", "float32");
+        put("grouper.h", p.h.data(), p.h.size() * 2, { n, D }, "<f2", "float16");
+        std::vector<float>   t0(p.win_t0.begin(), p.win_t0.end());
+        std::vector<int64_t> cnt(p.win_count.begin(), p.win_count.end()), sel(p.win_sel.begin(), p.win_sel.end());
+        put("grouper.win.t0", t0.data(), t0.size() * 4, { (int64_t) t0.size() }, "<f4", "float64");
+        put("grouper.win.count", cnt.data(), cnt.size() * 8, { (int64_t) cnt.size() }, "<i8", "int64");
+        if (w) {
+            put("grouper.win.sel", sel.data(), sel.size() * 8, { w }, "<i8", "int64");
+            put("grouper.win.emb", p.win_emb.data(), p.win_emb.size() * 2, { w, EMB }, "<f2", "float16");
+            put("grouper.win.probs", p.win_probs.data(), p.win_probs.size() * 2, { w, K }, "<f2", "float16");
+        }
+    }
+    bool finish(const std::string & result) {
+        tj += "}\n";
+        ok &= write_file(dir + "/tensors.json", tj.data(), tj.size());
+        ok &= write_file(dir + "/result.json", result.data(), result.size());
+        return ok;
+    }
+};
+
+// soxr.resample(x, in_rate, out_rate, quality="HQ") as python-soxr 1.0.0 runs it (csoxr_divide_proc): libsoxr from
+// vendor/soxr, float32 in and out, the input in chunks of max(1000, 48000 * in / out) samples, then a flush.
+static std::vector<float> dettato_soxr(const std::vector<float> & x, double in_rate, double out_rate) {
+    if (in_rate == out_rate) return x;
+    soxr_error_t              err = nullptr;
+    const soxr_io_spec_t      io  = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
+    const soxr_quality_spec_t q   = soxr_quality_spec(SOXR_HQ, 0);
+    soxr_t                    s   = soxr_create(in_rate, out_rate, 1, &err, &io, &q, nullptr);
+    if (err) {
+        fprintf(stderr, "[dettato] soxr: %s\n", err);
+        exit(1);
+    }
+    const size_t       ilen = x.size(), olen = (size_t) (ilen * out_rate / in_rate + 1);
+    const size_t       div  = (size_t) std::max(1000., 48000 * in_rate / out_rate);
+    std::vector<float> y(olen, 0.0f);
+    size_t             pos = 0, done = 0;
+    for (size_t i = 0; i < ilen && !err; i += div) {
+        err = soxr_process(s, &x[i], std::min(div, ilen - i), nullptr, &y[pos], olen - pos, &done);
+        pos += done;
+    }
+    if (!err) err = soxr_process(s, nullptr, 0, nullptr, &y[pos], olen - pos, &done);
+    pos += done;
+    soxr_delete(s);
+    if (err) {
+        fprintf(stderr, "[dettato] soxr: %s\n", err);
+        exit(1);
+    }
+    y.resize(pos);
+    return y;
+}
+
+struct DettatoTrack {
+    std::string                                   name;     // upstream's instrument name, spaces for underscores
+    int                                           program;  // upstream's General MIDI program
+    bool                                          is_drum;
+    std::vector<dettato::grouper::TrackNote>      notes;
+};
+
+static int run_dettato(const DettatoOpts & o, const std::string & audio_path, const std::string & out_path, bool jsonl,
+                       const std::string & beat_model, const GridExport & opts, const std::string & beats_out, const AbcOpts & ao,
+                       const MidiPerformance & performance) {
+    using namespace dettato::transcriber;
+    namespace dg = dettato::grouper;
+    namespace dr = dettato::repairer;
+    const double t0 = now_ms();
+    // ---- input: 16 kHz mono, its tuning, the retuned audio the network hears
+    std::vector<float> mono, x16, y;
+    int                sr      = SR;
+    double             seconds = 0;
+    Tuning             tu;
+    BeatTrack          tr;
+    if (!o.fed.empty()) {
+        yyjson_doc * res = yyjson_read_file((o.fed + "/result.json").c_str(), 0, nullptr, nullptr);
+        yyjson_doc * tns = yyjson_read_file((o.fed + "/tensors.json").c_str(), 0, nullptr, nullptr);
+        if (!res || !tns) {
+            fprintf(stderr, "[dettato] %s: no result.json or tensors.json\n", o.fed.c_str());
+            yyjson_doc_free(res);
+            yyjson_doc_free(tns);
+            return 1;
+        }
+        yyjson_val * rr = yyjson_doc_get_root(res), * tn = yyjson_obj_get(rr, "tuning");
+        seconds           = yyjson_get_num(yyjson_obj_get(rr, "seconds"));
+        tu.estimate_cents = yyjson_get_num(yyjson_obj_get(tn, "estimate_cents"));
+        tu.strength       = yyjson_get_num(yyjson_obj_get(tn, "strength"));
+        tu.shift_cents    = yyjson_get_num(yyjson_obj_get(tn, "shift_cents"));
+        tu.ratio          = yyjson_get_num(yyjson_obj_get(tn, "ratio"));
+        std::string missing;
+        x16 = capture_tensor(o.fed, yyjson_doc_get_root(tns), "x16", &missing);
+        y   = tu.shift_cents != 0 ? capture_tensor(o.fed, yyjson_doc_get_root(tns), "x16_retuned", &missing) : x16;
+        yyjson_doc_free(res);
+        yyjson_doc_free(tns);
+        if (!missing.empty() || y.empty()) {
+            fprintf(stderr, "[dettato] %s: unreadable capture input:%s\n", o.fed.c_str(), missing.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[dettato] fed: %s, %zu samples at 16 kHz, tuning from the capture\n", o.fed.c_str(), y.size());
+    } else {
+        mono    = load_audio_mono(audio_path, &sr);
+        seconds = (double) mono.size() / sr;
+        if (!beat_model.empty() && !run_beats(beat_model, mono, sr, &tr)) return 1;
+        x16 = dettato_soxr(mono, sr, SR);
+        tu  = estimate_tuning(x16);
+        y   = tu.shift_cents != 0 ? dettato_soxr(x16, SR, SR / tu.ratio) : x16;
+    }
+    fprintf(stderr, "[dettato] tuning %+.2f cents (strength %.3f)%s\n", tu.estimate_cents, tu.strength,
+            tu.shift_cents != 0 ? ", retuned" : "");
+    const double t1 = now_ms();
+
+    // ---- the transcriber; fed mode stops after it (tools/dettato-reference/check_transcriber.py)
+    const bool  fed = !o.fed.empty(), capture = !o.capture.empty();
+    BackendPair hold = backend_init("Dettato");  // one reference across the stages: the backend registry loads once
+    auto        done = [&](int rc) {
+        backend_release(hold.backend, hold.cpu_backend);
+        return rc;
+    };
+    Model m;
+    m.trunk_batch = o.batch;
+    m.stem_batch  = o.stem_batch;
+    m.skip_gru    = o.skip_gru;
+    if (!load_model(m, o.model + "/dettato")) {
+        free_model(m);
+        return done(1);
+    }
+    const DecodeTh th = m.th;
+    const double   t2 = now_ms();
+    RunResult      r;
+    const Layout   lay   = layout((long long) y.size());
+    const int      n_win = (int) lay.starts.size();
+    const int      group_start = n_win + (o.repair ? 1 : 0), drums_start = group_start + 1;
+    const int      total = fed ? n_win : drums_start + 1;
+    // seconds: the audio the windows have covered so far (the whole song once every window is done);
+    // phase names the next stage; sub tracks work inside the drum pass.
+    auto progress = [&](int completed, const char * phase, double sub = 0.0) {
+        if (jsonl) {
+            const double covered = completed <= 0 ? 0.0 : completed > n_win ? seconds
+                                 : std::min(seconds, (double) (lay.starts[completed - 1] + WIN - PAD) / SR);
+            printf("{\"type\":\"progress\",\"completed\":%d,\"total\":%d,\"seconds\":%.2f,\"phase\":\"%s\",\"sub\":%.2f}\n", completed, total, covered, phase, sub);
+            fflush(stdout);
+        }
+    };
+    // Provisional notes, so MIDI Studio can play while the rest runs: after a trunk batch, every frame before the next
+    // window's first one has all its contributions. Decode that settled stretch and send the notes that start in it, up
+    // to PROV_GUARD frames short of its end (a peak there can still move). Their own event type: events.jsonl, the MIDI
+    // and every later stage never see them.
+    constexpr int PROV_GUARD = 25, PROV_CONTEXT = 50;
+    int  prov_from = 0;  // first frame whose onsets are not sent yet
+    auto provisional = [&](int d) {
+        if (!jsonl || fed) return;
+        const int g = d < n_win ? std::min(r.T, frame_offset(lay.starts[d])) : r.T;
+        const int cut = d < n_win ? g - PROV_GUARD : g;
+        if (cut <= prov_from) return;
+        const int a = std::max(0, prov_from - PROV_CONTEXT);
+        std::vector<float> P[N_HEADS_OUT];
+        for (int h = 0; h < N_HEADS_OUT; h++) {
+            P[h].resize((size_t) (g - a) * N_KEYS);
+            for (int t = a; t < g; t++) {
+                const float w = std::max(r.all.wsum[t], 1e-6f);
+                for (int k = 0; k < N_KEYS; k++) P[h][(size_t) (t - a) * N_KEYS + k] = r.all.P[h][(size_t) t * N_KEYS + k] / w;
+            }
+        }
+        for (const Note & n : decode_notes(P, g - a, th)) {
+            const double on = n.onset + a * FRAME_S;
+            if (on < prov_from * FRAME_S || on >= cut * FRAME_S) continue;
+            printf("{\"type\":\"provisional\",\"pitch\":%d,\"time\":%.6f,\"end\":%.6f,\"velocity\":%d}\n", n.pitch, on * tu.ratio,
+                   (n.offset + a * FRAME_S) * tu.ratio, dettato::transcriber::velocity(n.conf));
+        }
+        prov_from = cut;
+        fflush(stdout);
+    };
+    progress(0, "transcribe");
+    run(m, y, fed ? o.all_hidden : o.repair || o.all_hidden, fed ? capture : true, r, [&](int d, int) {
+        provisional(std::min(d, n_win));
+        if (d < n_win || fed) progress(d, "transcribe");
+        else if (o.repair) progress(d, "repair");
+    });
+    const double            t3    = now_ms();
+    const std::vector<Note> notes = decode_notes(r.all.P, r.T, th);
+    const double            t4    = now_ms();
+    char                    tim[512];
+    snprintf(tim, sizeof(tim),
+             "{\"backend\":\"%s\",\"input_ms\":%.1f,\"load_ms\":%.1f,\"run_ms\":%.1f,\"hcqt_ms\":%.1f,\"stem_ms\":%.1f,"
+             "\"trunk_ms\":%.1f,\"accum_ms\":%.1f,\"decode_ms\":%.1f,\"batch\":%d,\"stem_batch\":%d,\"skip_gru\":%s",
+             ggml_backend_name(m.bp.backend), t1 - t0, t2 - t1, t3 - t2, m.ms_hcqt, m.ms_stem, m.ms_trunk, m.ms_accum, t4 - t3,
+             m.trunk_batch, m.stem_batch, m.skip_gru ? "true" : "false");
+    std::string timing = tim;
+    fprintf(stderr, "[dettato] %d windows, %zu notes, %.1f s audio: %s}\n", r.n_windows, notes.size(), seconds, tim);
+    free_model(m);
+    char        b[1024];
+    std::string res;
+    auto        head_json = [&](const char * input) {
+        snprintf(b, sizeof(b),
+                 "{\"port\":\"ace-midi --dettato-model\",\"input\":\"%s\",\"seconds\":%.17g,\"windows\":%d,\"tuning\":{\"estimate_cents\":%.17g,"
+                 "\"strength\":%.17g,\"shift_cents\":%.17g,\"ratio\":%.17g},",
+                 input, seconds, r.n_windows, tu.estimate_cents, tu.strength, tu.shift_cents, tu.ratio);
+        std::string j = b;
+        dettato_notes_json(j, "transcriber_notes", notes);
+        j += ",";
+        dettato_notes_json(j, "sub_notes", decode_notes(r.sub.P, r.T, th));
+        return j;
+    };
+    if (fed) {
+        int rc = 0;
+        if (capture) {
+            DettatoCapture cap(o.capture);
+            cap.transcriber(r);
+            if (!cap.finish(head_json("fed") + ",\"timing\":" + timing + "}}\n")) rc = 1;
+            else fprintf(stderr, "[dettato] capture written to %s\n", o.capture.c_str());
+        }
+        return done(rc);
+    }
+    std::unique_ptr<DettatoCapture> cap;
+    if (capture) {
+        cap = std::make_unique<DettatoCapture>(o.capture);
+        cap->transcriber(r);
+        cap->put("x16", x16.data(), x16.size() * 4, { (int64_t) x16.size() }, "<f4", "float32");
+        if (tu.shift_cents != 0) cap->put("x16_retuned", y.data(), y.size() * 4, { (int64_t) y.size() }, "<f4", "float32");
+        res = head_json("audio");
+    }
+
+    // ---- the evidence repairer: the transcriber's notes -> repaired notes (y's time axis)
+    const double t4r = now_ms();
+    std::vector<std::array<double, 3>> in;
+    int n_dropped = 0, n_inserted = 0;
+    if (o.repair) {
+        dr::Model rm;
+        if (!dr::load_model(rm, o.model + "/dettato-evidence")) {
+            dr::free_model(rm);
+            return done(1);
+        }
+        const dr::Repaired rep = dr::repair(rm, notes, r.all.P, r.T, r.all.hidden.data());
+        dr::free_model(rm);
+        for (size_t i = 0; i < rep.onset.size(); i++)
+            in.push_back({ rep.onset[i], std::max(rep.offset[i], rep.onset[i] + DETTATO_MIN_END_S), (double) rep.pitch[i] });
+        n_dropped  = rep.dropped;
+        n_inserted = rep.n_inserted;
+    } else {
+        for (const Note & n : notes) in.push_back({ n.onset, std::max(n.offset, n.onset + DETTATO_MIN_END_S), (double) n.pitch });
+    }
+    if (!capture) std::vector<ggml_fp16_t>().swap(r.all.hidden);
+    const double t5 = now_ms();
+    progress(group_start, "group");
+
+    // ---- the grouper: notes -> instrument tracks (times back on the source axis)
+    std::vector<DettatoTrack> tracks;
+    {
+        dg::Model gm;
+        if (!dg::load_model(gm, o.model + "/dettato-grouper")) {
+            dg::free_model(gm);
+            return done(1);
+        }
+        const dg::Features f = dg::gather(r.sub.P, r.T, r.sub.hidden.data(), r.sub.stem.data(), dg::assign_slots(in, decode_notes(r.sub.P, r.T, th)));
+        if (!capture) {
+            std::vector<ggml_fp16_t>().swap(r.sub.hidden);
+            std::vector<ggml_fp16_t>().swap(r.sub.stem);
+        }
+        const dg::Prediction32 p = dg::predict(gm, y, f, [](int, int) {});
+        std::vector<dettato::Note> dn;
+        for (int i = 0; i < f.n; i++)
+            dn.push_back({ f.meta[(size_t) i * dg::N_META], f.meta[(size_t) i * dg::N_META + 1], std::nearbyint(f.meta[(size_t) i * dg::N_META + 2]) });
+        const std::vector<dettato::Group> groups = f.n ? dettato::decode(dg::to_decode(gm, p, f.n), dn, gm.head, gm.opt) : std::vector<dettato::Group>();
+        for (const dg::Track & t : dg::tracks(f, groups, tu.ratio)) {
+            std::string name = gm.names[t.instrument];
+            std::replace(name.begin(), name.end(), '_', ' ');
+            tracks.push_back({ name, gm.programs[t.instrument], false, t.notes });
+        }
+        snprintf(b, sizeof(b), ",\"grouper_ms\":%.1f,\"grouper_backend\":\"%s\",\"grouper_front_ms\":%.1f,\"grouper_lanes_ms\":%.1f,\"grouper_notes_ms\":%.1f",
+                 now_ms() - t5, ggml_backend_name(gm.be), gm.ms_front, gm.ms_lanes, gm.ms_notes);
+        timing += b;
+        if (cap) {
+            cap->grouper(f, p);
+            res += ",\"groups\":[";
+            for (size_t g = 0; g < groups.size(); g++) {
+                res += (g ? ",[" : "[") + std::to_string(groups[g].instrument) + ",[";
+                for (size_t i = 0; i < groups[g].notes.size(); i++) res += (i ? "," : "") + std::to_string(groups[g].notes[i]);
+                res += "]]";
+            }
+            snprintf(b, sizeof(b), "],\"grouper_window_s\":%.17g", gm.window_s);
+            res += b;
+        }
+        dg::free_model(gm);
+    }
+    int grouped = 0;
+    for (auto & t : tracks) grouped += (int) t.notes.size();
+    const double t6 = now_ms();
+    progress(drums_start, "drums");
+
+    // ---- drums, on the source audio (sources under 40 kHz skip the model)
+    std::string drum_info, drum_model;
+    double      router = NAN;
+    if (sr < dettato::drums::min_source_rate) {
+        snprintf(b, sizeof(b), "\"skipped: source recorded at %d Hz (the drum model needs >= %d Hz)\"", sr, dettato::drums::min_source_rate);
+        drum_info = b;
+    } else {
+        try {
+            const dettato::drums::Model dm(std::filesystem::path(o.model) / "dettato-drums");
+            const auto d = dm.transcribe(mono.data(), mono.size(), sr, std::max(1, (int) std::thread::hardware_concurrency()),
+                                         [&](double fraction) { progress(drums_start, "drums", fraction); });
+            DettatoTrack dt{ "Drums", 0, true, {} };
+            for (const auto & h : d.hits) dt.notes.push_back({ h.onset(), h.offset(), h.key, h.midi_velocity() });
+            if (!dt.notes.empty()) tracks.push_back(std::move(dt));
+            if (d.router) router = *d.router;
+            drum_model = dettato::drums::branch_name(d.branch);
+            snprintf(b, sizeof(b), "{\"hits\":%zu,\"router\":%.17g,\"model\":\"%s\"}", d.hits.size(), d.router ? *d.router : 0.0,
+                     dettato::drums::branch_name(d.branch));
+            drum_info = d.router ? b : "null";
+            fprintf(stderr, "[dettato] drums: %zu hits, %s\n", d.hits.size(), d.router ? dettato::drums::branch_name(d.branch) : "audio too short");
+        } catch (const std::exception & e) {
+            fprintf(stderr, "[dettato] drums: %s\n", e.what());
+            return done(1);
+        }
+    }
+    const double t7 = now_ms();
+    snprintf(b, sizeof(b), ",\"repair_ms\":%.1f,\"drums_ms\":%.1f,\"total_ms\":%.1f}", t5 - t4r, t7 - t6, t7 - t0);
+    timing += b;
+    fprintf(stderr, "[dettato] %zu notes -> %s%d dropped, %d inserted -> %d grouped in %zu tracks: %s\n", notes.size(),
+            o.repair ? "" : "(repairer off) ", n_dropped, n_inserted, grouped, tracks.size(), timing.c_str());
+    progress(total, "done");
+
+    int rc = 0;
+    if (cap) {
+        res += ",\"tracks\":[";
+        for (size_t k = 0; k < tracks.size(); k++) {
+            snprintf(b, sizeof(b), "%s{\"name\":\"%s\",\"program\":%d,\"is_drum\":%s,\"notes\":[", k ? "," : "", tracks[k].name.c_str(),
+                     tracks[k].program, tracks[k].is_drum ? "true" : "false");
+            res += b;
+            for (size_t i = 0; i < tracks[k].notes.size(); i++) {
+                const auto & n = tracks[k].notes[i];
+                snprintf(b, sizeof(b), "%s[%.17g,%.17g,%d,%d]", i ? "," : "", n.onset, n.offset, n.pitch, n.velocity);
+                res += b;
+            }
+            res += "]}";
+        }
+        res += "],\"drum_router\":";
+        res += std::isnan(router) ? "null" : (snprintf(b, sizeof(b), "%.17g", router), std::string(b));
+        res += ",\"drum_decode\":";
+        res += std::isnan(router) ? "null" : "{\"model\":\"" + drum_model + "\"}";
+        res += ",\"drum_info\":" + drum_info;
+        snprintf(b, sizeof(b), ",\"info\":{\"notes\":{\"transcribed\":%zu,\"dropped\":%d,\"inserted\":%d,\"grouped\":%d},\"repairer\":\"%s\"}",
+                 notes.size(), n_dropped, n_inserted, grouped, o.repair ? "on" : "bypassed");
+        res += b;
+        res += ",\"timing\":" + timing + "}\n";
+        if (!cap->finish(res)) rc = 1;
+        else fprintf(stderr, "[dettato] capture written to %s\n", o.capture.c_str());
+    }
+
+    // ---- MIDI and events: every track, notes in onset order; drums on the drum channel
+    struct Ev { double on, off; int pitch, velocity, program; bool drum; };
+    std::vector<Ev> evs;
+    for (const auto & t : tracks)
+        for (const auto & n : t.notes)
+            evs.push_back({ n.onset, n.offset, n.pitch, n.velocity, t.is_drum ? DRUM_PROGRAM : (t.program == DETTATO_STRINGS ? 48 : t.program), t.is_drum });
+    std::stable_sort(evs.begin(), evs.end(), [](const Ev & a, const Ev & b) { return a.on < b.on; });
+    std::vector<MidiNote> mid_notes;
+    for (size_t i = 0; i < evs.size(); i++) {
+        const Ev & e = evs[i];
+        mid_notes.push_back({ e.drum, e.program, e.on, e.off, e.pitch, e.velocity });
+        if (jsonl) {
+            printf("{\"type\":\"note_start\",\"index\":%zu,\"pitch\":%d,\"time\":%.6f,\"instrument\":\"%s\",\"velocity\":%d}\n", i, e.pitch,
+                   e.on, instrument_name(e.program).c_str(), e.velocity);
+            printf("{\"type\":\"note_end\",\"index\":%zu,\"time\":%.6f}\n", i, e.off);
+        }
+    }
+    std::vector<uint8_t> mid = beat_model.empty()
+        ? write_midi(mid_notes, nullptr, performance)
+        : grid_midi(mid_notes, tr, seconds, opts, beats_out, ao, performance);
+    if (!write_file(out_path, mid.data(), mid.size())) return done(1);
+    if (jsonl) {
+        printf("{\"type\":\"done\",\"notes\":%zu,\"midi_bytes\":%zu}\n", mid_notes.size(), mid.size());
+        fflush(stdout);
+    }
+    fprintf(stderr, "[ace-midi] wrote %s (%zu notes in %zu tracks, %zu bytes)\n", out_path.c_str(), mid_notes.size(), tracks.size(), mid.size());
+    return done(rc);
+}
+
 /** Release everything load_model() allocated, in reverse order.
  *
  *  Order matters: the scheduler references both backends, and each buffer is
@@ -2802,6 +3266,7 @@ int main(int argc, char ** argv) {
     std::string beat_model, beats_out, export_events, beats_in, track_path, draft_dir;
     int         draft_k = 2;  // upstream default
     GridExport  opts;
+    MidiPerformance performance;
     AbcOpts     abc;
     bool   jsonl  = false;
     bool   is_raw = false;
@@ -2809,6 +3274,7 @@ int main(int argc, char ** argv) {
     std::string chord_model, chord_vocab, chord_audio, chord_validate;
     std::string mt3_model, mt3_validate, mt3_audio, mt3_dump, lead_audio;
     bool        abc_chordnet = false;
+    DettatoOpts dettato;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--self-test-grid")) return grid_self_test();
         else if (!strcmp(argv[i], "--beat-model") && i + 1 < argc) beat_model = argv[++i];
@@ -2822,6 +3288,17 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--bpm") && i + 1 < argc) opts.bpm = atof(argv[++i]);
         else if (!strcmp(argv[i], "--beats-per-bar") && i + 1 < argc) opts.beats_per_bar = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--first-downbeat") && i + 1 < argc) { opts.has_downbeat = true; opts.first_downbeat = atof(argv[++i]); }
+        else if (!strcmp(argv[i], "--full-velocity")) performance.full_velocity = true;
+        else if (!strcmp(argv[i], "--program-override") && i + 1 < argc) {
+            int source, target;
+            char extra;
+            if (sscanf(argv[++i], "%d:%d%c", &source, &target, &extra) != 2 ||
+                source < 0 || source > 127 || target < 0 || target > 127) {
+                fprintf(stderr, "[ace-midi] --program-override needs two GM programs (0-127), source:target\n");
+                return 2;
+            }
+            performance.program_overrides[source] = target;
+        }
         else if (!strcmp(argv[i], "--tempo-map")) opts.tempo_map = 1;
         else if (!strcmp(argv[i], "--fixed-tempo")) opts.tempo_map = 0;
         else if (!strcmp(argv[i], "--beat-scale") && i + 1 < argc) opts.beat_scale = atof(argv[++i]);
@@ -2853,6 +3330,14 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--yourmt3-dump") && i + 1 < argc) mt3_dump = argv[++i];
         else if (!strcmp(argv[i], "--lead-sheet") && i + 1 < argc) lead_audio = argv[++i];
         else if (!strcmp(argv[i], "--abc-chordnet")) abc_chordnet = true;
+        else if (!strcmp(argv[i], "--dettato-model") && i + 1 < argc) dettato.model = argv[++i];
+        else if (!strcmp(argv[i], "--dettato-capture") && i + 1 < argc) dettato.capture = argv[++i];
+        else if (!strcmp(argv[i], "--dettato-fed") && i + 1 < argc) dettato.fed = argv[++i];
+        else if (!strcmp(argv[i], "--dettato-hidden")) dettato.all_hidden = true;
+        else if (!strcmp(argv[i], "--dettato-skip-gru")) dettato.skip_gru = true;
+        else if (!strcmp(argv[i], "--dettato-no-repair")) dettato.repair = false;
+        else if (!strcmp(argv[i], "--dettato-batch") && i + 1 < argc) dettato.batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dettato-stem-batch") && i + 1 < argc) dettato.stem_batch = atoi(argv[++i]);
     }
     {
         const double l2 = opts.beat_scale > 0 ? log2(opts.beat_scale) : 0.5;
@@ -2905,12 +3390,20 @@ int main(int argc, char ** argv) {
         if (out_path == "out.mid") out_path = "chords.json";
         return run_chords(chord_model, chord_vocab, chord_audio, out_path);
     }
-    if (!export_events.empty()) {
-        if (beats_in.empty()) {
-            fprintf(stderr, "[ace-midi] --export needs --beats-in <beats.json>\n");
+    if (!dettato.model.empty()) {
+        if (audio_path.empty() == dettato.fed.empty() || dettato.batch < 1 || dettato.stem_batch < 1) {
+            fprintf(stderr, "[ace-midi] --dettato-model needs --transcribe <audio> or --dettato-fed <capture dir>\n");
             return 2;
         }
-        return run_export(export_events, beats_in, out_path, opts, beats_out, abc);
+        ggml_time_init();
+        return run_dettato(dettato, audio_path, out_path, jsonl, beat_model, opts, beats_out, abc, performance);
+    }
+    if (!export_events.empty()) {
+        if (beats_in.empty() && (!beats_out.empty() || !abc.out.empty())) {
+            fprintf(stderr, "[ace-midi] --beats-out and --abc-out need --beats-in when re-exporting\n");
+            return 2;
+        }
+        return run_export(export_events, beats_in, out_path, opts, beats_out, abc, performance);
     }
     if (model_dir.empty()) {
         fprintf(stderr,
@@ -2932,6 +3425,7 @@ int main(int argc, char ** argv) {
                 "                              tempo, meter and downbeats, write them into the MIDI\n"
                 "    --beats-out <beats.json>  tracked beats + the written grid in audio seconds\n"
                 "    --bpm <x> | --beats-per-bar <n> | --first-downbeat <s>   override the grid\n"
+                "    --full-velocity | --program-override <source:target>   rewrite velocity or a GM program\n"
                 "    --tempo-map | --fixed-tempo   follow the beats / one tempo (default: follow\n"
                 "                              when the beats don't fit one tempo)\n"
                 "    --beat-scale <2|0.5|...>  beats per detected beat\n"
@@ -2943,7 +3437,7 @@ int main(int argc, char ** argv) {
                 "                              estimated key and chords, on the same grid\n"
                 "  ace-midi --track <audio> --beat-model <dir> --beats-out <beats.json>\n"
                 "                              beats and grid only, no transcription model\n"
-                "  ace-midi --export <events.jsonl> --beats-in <beats.json> [options] --out x.mid\n"
+                "  ace-midi --export <events.jsonl> [--beats-in <beats.json>] [options] --out x.mid\n"
                 "                              re-export a transcription, no model needed\n"
                 "  ace-midi --self-test-grid   grid maths on synthetic beats\n"
                 "  ace-midi --chords <audio> --chord-model <gguf> --chord-vocab <tsv> [--out chords.json]\n"
@@ -2960,7 +3454,17 @@ int main(int argc, char ** argv) {
                 "           [--out lead-sheet.json] [--device cpu] [--beat-model <dir> --abc-out <score.abc> [--abc-chordnet]]\n"
                 "                              YourMT3+ notes, program-100 vocal, drums, ChordNet chords and\n"
                 "                              upstream's BPM in raw seconds; the ABC takes program 100 as Vocal,\n"
-                "                              and --abc-chordnet puts ChordNet's labels in place of the estimate\n");
+                "                              and --abc-chordnet puts ChordNet's labels in place of the estimate\n"
+                "  ace-midi --dettato-model <dir> --transcribe <audio> [--out out.mid] [--jsonl] [--device cpu]\n"
+                "           [--beat-model <dir> ...]  dettato: instrument tracks and a drum track (--jsonl note_start\n"
+                "                              lines carry velocity); <dir> holds upstream's dettato, dettato-evidence,\n"
+                "                              dettato-grouper and dettato-drums folders, unmodified\n"
+                "    --dettato-no-repair       skip the evidence repairer (the reference captures' pipeline)\n"
+                "    --dettato-capture <dir>   also write a capture in tools/dettato-reference's layout\n"
+                "    --dettato-fed <capture>   transcriber only, on an oracle capture's 16 kHz input and tuning\n"
+                "    --dettato-hidden          fed: keep the all-window hidden tap (the repairer's input)\n"
+                "    --dettato-batch <n>       windows per trunk graph (default 8); --dettato-stem-batch <n> (default 1)\n"
+                "    --dettato-skip-gru        profiling only: the GRUs become identities (wrong output)\n");
         return 2;
     }
 

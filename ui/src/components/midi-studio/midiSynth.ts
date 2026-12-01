@@ -1,6 +1,10 @@
+import { clamp01 } from '@/utils/format/clamp';
+import { byNumber } from '@/utils/sort';
+import { SoundFontVoice } from './soundFontVoice';
+import { subscribeToSoundFontChanges } from './soundFontPreference';
 // midiSynth.ts — WebAudio playback engine for MIDI Studio
 //
-// Plays transcribed notes with simple per-family synth voices, in sync with
+// Plays transcribed notes through a SoundFont or oscillator voices, in sync with
 // the original audio track (an <audio> element is the master clock), with an
 // equal-power crossfade between the two. Notes can be appended while playing
 // (live transcription streaming): a lookahead scheduler picks them up.
@@ -9,12 +13,16 @@ export interface PlayNote {
   pitch: number;      // MIDI 0-127
   start: number;      // seconds
   duration: number;   // seconds
-  family: string;     // instrument family key ('drums' special-cased)
+  family: string;     // playback track key ('drums' special-cased)
+  velocity?: number;
+  program?: number;
+  voice?: string;
 }
 
 const LOOKAHEAD_S = 0.35;   // schedule window
 const TICK_MS = 120;        // scheduler tick
 const VOICE_GAIN = 0.10;
+const MAX_NOTE_S = 12;
 
 interface FamilyVoice {
   type: OscillatorType;
@@ -46,6 +54,10 @@ export class MidiSynth {
   private midiGain: GainNode;
   private origGain: GainNode;
   private noiseBuf: AudioBuffer;
+  private soundFont: SoundFontVoice | null = null;
+  private bankLoad: AbortController | null = null;
+  private unsubscribeSoundFont: () => void;
+  private lifetime = new AbortController();
   private audioEl: HTMLAudioElement | null = null;
   private mediaSrc: MediaElementAudioSourceNode | null = null;
 
@@ -61,6 +73,9 @@ export class MidiSynth {
 
   constructor() {
     this.ctx = new AudioContext();
+    this.unsubscribeSoundFont = subscribeToSoundFontChanges(() => {
+      if (this.ctx.state === 'running' || this.bankLoad) void this.loadSoundFont();
+    });
     const comp = this.ctx.createDynamicsCompressor();
     comp.threshold.value = -18;
     comp.ratio.value = 6;
@@ -104,11 +119,12 @@ export class MidiSynth {
     this.familyAudible.set(family, audible);
     const g = this.familyGains.get(family);
     if (g) g.gain.setTargetAtTime(audible ? 1 : 0, this.ctx.currentTime, 0.02);
+    this.soundFont?.setFamilyAudible(family, audible);
   }
 
   /** 0 = original only, 1 = MIDI only; equal-power blend in between. */
   setCrossfade(v: number): void {
-    this.crossfade = Math.min(1, Math.max(0, v));
+    this.crossfade = clamp01(v);
     const t = this.ctx.currentTime;
     this.origGain.gain.setTargetAtTime(Math.cos(this.crossfade * Math.PI / 2), t, 0.02);
     this.midiGain.gain.setTargetAtTime(Math.sin(this.crossfade * Math.PI / 2), t, 0.02);
@@ -121,12 +137,13 @@ export class MidiSynth {
     this.notes.push(...notes);
     // note_end events can arrive slightly out of start order — sort from the
     // unscheduled tail only, so already-played history is untouched
-    const tail = this.notes.slice(this.schedIdx).sort((a, b) => a.start - b.start);
+    const tail = this.notes.slice(this.schedIdx).sort(byNumber(x => x.start));
     this.notes = this.notes.slice(0, this.schedIdx).concat(tail);
   }
 
   setAllNotes(notes: PlayNote[]): void {
-    this.notes = [...notes].sort((a, b) => a.start - b.start);
+    this.stopScheduled();
+    this.notes = [...notes].sort(byNumber(x => x.start));
     this.resync();
   }
 
@@ -138,6 +155,9 @@ export class MidiSynth {
     await this.ctx.resume();
     this.resync();
     await this.audioEl.play();
+    if (this.lifetime.signal.aborted) return;
+    if (!this.soundFont && !this.bankLoad) void this.loadSoundFont();
+    this.tick();
     if (this.timer === null) {
       this.timer = window.setInterval(() => this.tick(), TICK_MS);
     }
@@ -157,26 +177,56 @@ export class MidiSynth {
   }
 
   dispose(): void {
+    if (this.lifetime.signal.aborted) return;
+    this.lifetime.abort();
+    this.unsubscribeSoundFont();
     this.pause();
-    try { this.ctx.close(); } catch { /* already closed */ }
+    this.soundFont?.dispose();
+    void this.ctx.close();
   }
 
   // ── internals ──────────────────────────────────────────────────────────
 
-  private resync(): void {
-    const t = this.currentTime;
+  private async loadSoundFont(): Promise<void> {
+    this.bankLoad?.abort();
+    const load = new AbortController();
+    this.bankLoad = load;
+    try {
+      const signal = AbortSignal.any([load.signal, this.lifetime.signal, AbortSignal.timeout(60000)]);
+      const voice = await SoundFontVoice.load(this.ctx, this.midiGain, signal);
+      if (signal.aborted) {
+        voice?.dispose();
+        return;
+      }
+      if (!voice && !this.soundFont) return;
+
+      // Keep the old voice and source clock running until the replacement is ready.
+      this.stopScheduled();
+      this.soundFont?.dispose();
+      this.soundFont = voice;
+      this.resync(this.playing ? MAX_NOTE_S : 0.05);
+      this.tick(true);
+    } catch (error) {
+      if (!load.signal.aborted && !this.lifetime.signal.aborted) console.warn('MIDI Studio SoundFont could not load', error);
+    } finally {
+      if (this.bankLoad === load) this.bankLoad = null;
+    }
+  }
+
+  private resync(lookBehind = 0.05): void {
+    const t = this.currentTime - lookBehind;
     this.schedIdx = 0;
-    // binary search would be nicer; linear is fine at 10k notes on seek only
-    while (this.schedIdx < this.notes.length && this.notes[this.schedIdx].start < t - 0.05) this.schedIdx++;
+    while (this.schedIdx < this.notes.length && this.notes[this.schedIdx].start < t) this.schedIdx++;
   }
 
   private stopScheduled(): void {
     const t = this.ctx.currentTime;
     for (const v of this.active) v.stop(t);
     this.active.clear();
+    this.soundFont?.stop();
   }
 
-  private tick(): void {
+  private tick(resumeHeldNotes = false): void {
     if (!this.audioEl || this.audioEl.paused) return;
     const trackTime = this.audioEl.currentTime;
     const horizon = trackTime + LOOKAHEAD_S;
@@ -184,23 +234,29 @@ export class MidiSynth {
     const ctxBase = this.ctx.currentTime - trackTime;
 
     while (this.schedIdx < this.notes.length && this.notes[this.schedIdx].start < horizon) {
-      const n = this.notes[this.schedIdx++];
-      if (n.start < trackTime - 0.05) continue;  // stale (seek/underrun)
-      const when = ctxBase + n.start;
-      if (n.family === 'drums' || n.family === 'Drums') this.playDrum(n, when);
-      else this.playTone(n, when);
+      const note = this.notes[this.schedIdx++];
+      const elapsed = Math.max(0, trackTime - note.start);
+      const duration = Math.max(0.04, Math.min(note.duration, MAX_NOTE_S));
+      if (resumeHeldNotes ? elapsed >= duration || (elapsed > 0.05 && note.family.toLowerCase() === 'drums') : elapsed > 0.05) continue;
+      const when = Math.max(this.ctx.currentTime, ctxBase + note.start);
+      const remaining = duration - (resumeHeldNotes ? elapsed : 0);
+      if (this.soundFont) {
+        this.soundFont.play(note.family, note.pitch, note.velocity ?? 100, when, remaining,
+          this.familyAudible.get(note.family) !== false, note.program);
+      } else if (note.family.toLowerCase() === 'drums') this.playDrum(note, when);
+      else this.playTone(note, when, remaining);
     }
   }
 
-  private playTone(n: PlayNote, when: number): void {
-    const v = voiceForFamily(n.family);
-    const dur = Math.max(0.04, Math.min(n.duration, 12));
+  private playTone(n: PlayNote, when: number, duration: number): void {
+    const v = voiceForFamily(n.voice ?? n.family);
+    const gain = VOICE_GAIN * (n.velocity ?? 100) / 127;
     const g = this.ctx.createGain();
     g.connect(this.gainForFamily(n.family));
     g.gain.setValueAtTime(0, when);
-    g.gain.linearRampToValueAtTime(VOICE_GAIN, when + v.attack);
-    g.gain.setTargetAtTime(VOICE_GAIN * v.sustain, when + v.attack, 0.08);
-    const end = when + dur;
+    g.gain.linearRampToValueAtTime(gain, when + v.attack);
+    g.gain.setTargetAtTime(gain * v.sustain, when + v.attack, 0.08);
+    const end = when + duration;
     g.gain.setTargetAtTime(0, end, v.release / 3);
 
     const oscs: OscillatorNode[] = [];
@@ -219,11 +275,15 @@ export class MidiSynth {
 
     const voice = { stop: (t: number) => { try { g.gain.cancelScheduledValues(t); g.gain.setTargetAtTime(0, t, 0.01); oscs.forEach(o => o.stop(t + 0.05)); } catch { /* ended */ } } };
     this.active.add(voice);
-    oscs[0].onended = () => this.active.delete(voice);
+    oscs[0].onended = () => {
+      this.active.delete(voice);
+      g.disconnect();
+    };
   }
 
   private playDrum(n: PlayNote, when: number): void {
     const p = n.pitch;
+    const gain = VOICE_GAIN * (n.velocity ?? 100) / 127;
     const g = this.ctx.createGain();
     g.connect(this.gainForFamily(n.family));
 
@@ -233,11 +293,12 @@ export class MidiSynth {
       o.type = 'sine';
       o.frequency.setValueAtTime(120, when);
       o.frequency.exponentialRampToValueAtTime(45, when + 0.09);
-      g.gain.setValueAtTime(VOICE_GAIN * 2.2, when);
+      g.gain.setValueAtTime(gain * 2.2, when);
       g.gain.setTargetAtTime(0, when + 0.02, 0.05);
       o.connect(g);
       o.start(when);
       o.stop(when + 0.3);
+      this.trackDrum(o, g);
       return;
     }
     // snare / hats / percussion: filtered noise burst
@@ -250,11 +311,26 @@ export class MidiSynth {
     filt.frequency.value = isHat ? 7000 : isSnare ? 2200 : 900 + (p % 12) * 220;
     filt.Q.value = isHat ? 0.8 : 1.2;
     const len = isHat ? 0.05 : isSnare ? 0.14 : 0.1;
-    g.gain.setValueAtTime(VOICE_GAIN * (isHat ? 1.0 : 1.7), when);
+    g.gain.setValueAtTime(gain * (isHat ? 1.0 : 1.7), when);
     g.gain.setTargetAtTime(0, when + 0.005, len / 3);
     src.connect(filt);
     filt.connect(g);
     src.start(when);
     src.stop(when + len + 0.1);
+    this.trackDrum(src, g);
+  }
+
+  private trackDrum(source: AudioScheduledSourceNode, gain: GainNode): void {
+    const voice = {
+      stop: (time: number) => {
+        gain.disconnect();
+        source.stop(time);
+      },
+    };
+    this.active.add(voice);
+    source.onended = () => {
+      this.active.delete(voice);
+      gain.disconnect();
+    };
   }
 }

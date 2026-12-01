@@ -70,7 +70,7 @@ All targets are defined in `engine/CMakeLists.txt`.
 | `ace-lm` | `tools/ace-lm.cpp` | ACE-Step 5 Hz LM from the command line: request JSON in, `request0.json`..`requestN-1.json` out |
 | `ace-synth` | `tools/ace-synth.cpp` | ACE-Step text encoder, DiT and VAE from the command line: request JSONs in, MP3 or WAV out |
 | `ace-understand` | `tools/ace-understand.cpp` | Reverse pipeline: audio in, caption, lyrics and metadata out |
-| `ace-caption` | `tools/ace-caption.cpp` | Local captioning with MOSS-Music or Music Flamingo (`--family`, else picked by the files in `--models`): audio in, prose caption, MM3-format caption, YuE2 fields or section-tagged lyrics out. `--hint` (or a third `--src-list` column) is appended to every non-lyrics prompt. Decoding is greedy unless `--temperature` > 0, then nucleus sampling (`--top-p`, `--seed`). Weights come from `tools/convert-moss.py` / `tools/convert-flamingo.py` |
+| `ace-caption` | `tools/ace-caption.cpp` | Local captioning with MOSS-Music or Music Flamingo (`--family`, else picked by the files in `--models`): audio in, prose caption, MM3-format caption, YuE2 fields or section-tagged lyrics out. FLAC and other inputs besides WAV and MP3 require `--ffmpeg <path>`. On single-track failures, the server reports the last 400 characters of stderr. `--hint` (or a third `--src-list` column) is appended to every non-lyrics prompt. Decoding is greedy unless `--temperature` > 0, then nucleus sampling (`--top-p`, `--seed`). Weights come from `tools/convert-moss.py` / `tools/convert-flamingo.py` |
 | `ace-midi` | `tools/ace-midi.cpp` | MuScriptor audio-to-MIDI transcription (`--transcribe`), plus parity modes against a Python oracle. With `--beat-model` it also runs Beat This! (see below). `--chords` runs ChordNet chord recognition on the CPU (see [ace-midi chords](#ace-midi-chords-chordnet)). `--lead-sheet` runs YourMT3+, ChordNet and the BPM estimate for the native lead-sheet source; `--validate-yourmt3` and `--yourmt3-encode` check and time YourMT3+ (see [ace-midi YourMT3+](#ace-midi-yourmt3)) |
 | `ace-train` | `tools/ace-train.cpp` | Training toolchain, one subcommand per job (see [Training subcommands](#training-subcommands)) |
 | `neural-codec` | `tools/neural-codec.cpp` | ACE-Step VAE encode and decode, with optional Q8/Q4 latent compression |
@@ -93,7 +93,7 @@ All targets are defined in `engine/CMakeLists.txt`.
 `-DBUILD_TESTING=ON` adds CTest targets the default build leaves out: `test-monitor-chain`,
 the DoRA fixtures (`dora-common-test`, `dora-runtime-test`, `mm3-dit-dora-test`,
 `sa3-dora-load-test`, `yue2-aitk-dora-test`), the SA3 training gates (`sa3-train-grad-test`
-and an `ace-train sa3-train-check` run) and `yue2-recompose-test`. The two SA3 training
+and an `ace-train sa3-train-check` run), `yue2-recompose-test` and `yue2-semantic-draw-test`. The two SA3 training
 gates exit 77, which CTest counts as skipped, when their fixtures or the base DiT are absent.
 
 `fattn-train-test --backend cpu\|cuda\|vulkan\|metal` (default `cpu`, both arms on CPU) resolves
@@ -133,6 +133,83 @@ The Node server starts `ace-server` with `--models`, `--host` and `--port`, and 
 data folder (`server/src/services/aceEngineProcess.ts`). The app's default port is
 8085; the binary's own default is 8080.
 
+### Dettato drum validation
+
+The native Dettato drum stage in [drums.h](../../engine/src/dettato/drums.h)
+loads the released drum weights and config. It takes mono samples at the
+original source rate and skips sources below 40 kHz. The features are
+computed at 44.1 and 16 kHz. The kit and orchestral models run on the CPU,
+with song-level attention and a per-song router. Drum frame numbers are
+at 50 fps.
+
+The kit network and the three orchestral experts run side by side, each on
+its own GGML CPU backend with a quarter of the threads, and each network's
+512-frame stem tiles run side by side on one-thread backends. No op's
+result depends on its thread count and the experts are summed in their
+fixed order, so the probabilities are bit for bit those of a serial run.
+On a Ryzen 9 9950X3D the drum stage in `ace-midi` takes 4.7 s for a 90 s
+song (16.1 s with the networks run in turn) and 13.5 s for a 260 s song.
+
+Build the standalone dettato-drums-test target and pass a model directory,
+fixture WAV and CPU capture directory from the
+[Dettato reference](../../tools/dettato-reference/README.md).
+
+    dettato-drums-test <model-dir> <fixture.wav> <capture-dir>/cpu [both|fed|audio] [threads]
+
+The default mode checks probabilities from the captured features, then
+repeats the inference from the WAV. Both modes compare the router choice
+and value and match the hits from both branches on key and frame. The
+32 kHz fixture checks the source-rate skip.
+
+### Dettato repairer validation
+
+The evidence repairer in [repairer.h](../../engine/src/dettato/repairer.h)
+edits the transcriber's notes. It drops the notes it judges wrong, moves
+onsets and ends, and adds notes the transcriber missed. Its input is the
+all-window maps and the all-window `hidden` tap. The evidence rows and
+the decode run on the host. The network runs on the ggml CPU backend on
+every platform: it is faster there than on a GPU, and Vulkan's matmuls
+miss the reference by about 1e-3.
+
+Build the standalone dettato-repairer-test target. Pass it the weights
+directory (with `dettato/` and `dettato-evidence/`) and a `cpu-repair`
+capture from the [Dettato reference](../../tools/dettato-reference/README.md).
+
+    dettato-repairer-test <weights-dir> <capture-dir>/cpu-repair
+
+It checks the decoded notes, the sorted input notes and the evidence rows.
+It then checks the network on the captured evidence and the repaired notes,
+from the captured evidence and from the port's own. The gates are under
+`repairer` in `tolerances.json`.
+
+### Dettato grouper validation
+
+The grouper in [grouper.h](../../engine/src/dettato/grouper.h) puts every
+note in an instrument track. It reads 12 numbers per note from the
+transcriber's every-4 s sub-run maps and three 368-number taps quantised to
+int8. Its own front end runs on 25.5 s of audio for each 24 s window. The
+host decode is [grouper-decode.h](../../engine/src/dettato/grouper-decode.h).
+
+Its PCEN filter runs through a float32 FFT, as upstream's does. Where a
+channel's power sits far below its peak, the result is that FFT's rounding
+noise, and the network was trained on it. No FFT reproduces upstream's noise
+(MKL's, on the CPU), so grouping that depends on it differs between any two
+FFTs, upstream's own CPU and CUDA runs included. The network is checked in an
+exact-PCEN mode instead, against
+`tools/dettato-reference/exact_grouper.py`, which runs upstream with the same
+exact filter.
+
+Build the standalone dettato-grouper-test target. Pass it the weights
+directory (with `dettato/` and `dettato-grouper/`) and a fixture folder that
+holds `cpu/` and `cpu-exact/`.
+
+    dettato-grouper-test <weights-dir> <fixture-dir>
+
+It checks the note features against the capture, then the network
+(probabilities and embeddings within 1e-3) and the decode (every note in the
+same track) against `cpu-exact/`. The float32 mode is reported against the
+oracle, not gated.
+
 ### ace-midi speculative decoding
 
 `ace-midi --draft-model <dir> [--speculative-k 1-4]` ports upstream MuScriptor PR #95.
@@ -159,8 +236,8 @@ uninitialised already, and graph build plus allocation is about 6% of a decode s
 `ace-midi --beat-model <dir>` runs Beat This! (`tools/beat-this.h`, a GGML port of
 CPJKU's beat and downbeat tracker, MIT weights `final0` as `model.safetensors`) on the
 source audio at its own rate. `tools/midi-grid.h` then fits upstream MuScriptor v0.4's
-grid to the beats: least-squares tempo, meter from downbeat spacing (written as n/4 when
-90% of bars agree), an onset-delay correction, and a tempo map when the beats do not fit
+grid to the beats: least-squares tempo, meter from downbeat spacing (n/4 when
+90% of bars agree, 4/4 when they disagree), an onset-delay correction, and a tempo map when the beats do not fit
 one tempo within 5% of a beat. The MIDI gets a time signature, `set_tempo` in every track,
 and a whole-bar delay so tick 0 is a bar line. Without `--beat-model` the output is the old
 fixed 120 BPM file, byte for byte (`--validate-midi`).
@@ -173,7 +250,8 @@ fixed 120 BPM file, byte for byte (`--validate-midi`).
 | `--beat-scale <2\|0.5\|…>` | Beats per detected beat, a power of two |
 | `--quantize [--grid N] [--quantize-strength x]` | Snap notes to 1/N beat (default: the measured subdivision) |
 | `--fill-gaps <beats>`, `--trim-leading-bars` | Hold notes over short rests; drop empty leading bars |
-| `--export <events.jsonl> --beats-in <beats.json>` | Re-export a transcription with new options; no MuScriptor model loaded |
+| `--export <events.jsonl> [--beats-in <beats.json>]` | Re-export saved notes without loading a transcription model. Supply tracked beats for grid edits. |
+| `--full-velocity` / `--program-override <source:target>` | Write note-ons at velocity 127 or replace a track's program change. Programs are zero-based. Repeat the program flag for multiple tracks. Both options work for re-export and for Dettato's initial MIDI. |
 | `--abc-out <file> [--abc-ins <program>] [--abc-melody-only]` | Also write a YuE2 two-voice ABC lead sheet (`tools/midi-abc.h`) through SheetSage2's notation stage: voice notes → Vocal, one instrument's top line → Ins, a Krumhansl key estimate and half-bar template chords, notes pre-snapped to the 4-per-beat subbeat grid. Prints a `{"type":"abc",...}` summary line |
 | `--track <audio>` | Beats and grid only (needs `--beat-model` and `--beats-out`) |
 | `--self-test-grid` | Grid maths on synthetic beats with known answers |
@@ -494,6 +572,122 @@ idle dev-stack models resident, two runs: model load 0.4 s; features 0.3 s; pre-
 under 1 ms; BPM 1.0 s; ChordNet 10.1 to 10.3 s (CPU); Beat This! and ABC 0.6 s. That
 totals 28.4 to 28.9 s, against the 300 s Prepare budget.
 
+### ace-midi dettato
+
+`ace-midi --dettato-model <dir>` is a native port of
+[dettato](https://github.com/kobimusic/dettato) 2.0.0 by KobiMusic (Apache-2.0, code and
+weights). `<dir>` holds upstream's four model folders as published, `dettato`,
+`dettato-evidence`, `dettato-grouper` and `dettato-drums`, each with its `config.json` and
+`model.safetensors`, loaded unmodified. It writes instrument-named tracks and a drum
+track. The code is in `engine/src/dettato/`; upstream's `NOTICE` and the licence are
+beside it.
+
+```
+ace-midi --dettato-model <dir> --transcribe <audio> [--out out.mid] [--jsonl] [--device cpu]
+         [--dettato-no-repair]
+ace-midi --dettato-model <dir> --dettato-fed <oracle capture> --dettato-capture <dir>
+```
+
+The stages follow upstream's pipeline: the transcriber, then the evidence repairer, then
+the grouper on the 16 kHz audio, and the drum model on the source audio.
+Audio is read at its own
+rate, averaged to mono and resampled to 16 kHz with libsoxr's HQ setting, as upstream does
+through python-soxr: `engine/vendor/soxr` holds libsoxr 0.1.3-14-ga66f3ee (LGPL-2.1), the
+build python-soxr 1.0.0 bundles, compiled with its options. On the reference fixtures the
+16 kHz input is byte-identical to upstream's. The grouping of a song can hang on single
+rounding steps of that input, so nothing less than the same resampler holds the gates. Upstream's tuning estimate runs on that; a recording at least 10 cents off A440
+with strength 0.12 or more is resampled onto A440 first, by the same soxr call, and every
+note time is mapped back. The network sees 8 s windows every 2 s. Each window's harmonic log-frequency front
+end (two STFTs, 2048 and 512 points) is computed on the host, then two GGML graphs run:
+the stem (three convolutions as im2col plus a matmul) and the trunk (15 lane blocks,
+axial attention across pitch and time, three bidirectional GRUs, two refine blocks and
+the six heads). The window outputs are Hann-weighted and averaged per 20 ms frame in
+upstream's order and precision, and the peak-picking decode gives two voices per key.
+
+At load, BatchNorm folds into the neighbouring convolution except `stem.inorm` and
+`up_norm`, which sit before zero-padded convolutions and stay as a scale and shift.
+PitchMix is a 63-tap depthwise convolution along pitch with the residual folded into the
+centre tap. Each GRU runs as an unrolled graph over the 200 trunk steps with both
+directions in one matmul per step (a block-diagonal `W_hh`); the outputs are written
+with `set_rows`. Every matmul carries `GGML_HINT_STRICT_F32`.
+
+The evidence repairer ([Dettato repairer validation](#dettato-repairer-validation)) then
+drops the notes it judges wrong, moves onsets and ends and adds missed notes, reading the
+all-window maps and `hidden` tap. It is on by default, as upstream ships it;
+`--dettato-no-repair` passes the transcriber's notes straight on, which is the pipeline the
+reference captures used. Every note is then at least 30 ms long.
+
+The grouper ([Dettato grouper validation](#dettato-grouper-validation)) reads the every-4 s
+sub-run's maps and its `hidden` and `stem` taps at each note. It runs its network over
+24 s windows every 12 s and decodes tracks, each named by one of 73 instruments.
+Same-pitch notes within 30 ms in one track become one note, and the velocity is
+upstream's `int(clip(20 + 107 * conf, 1, 127))`. Its graphs run on CUDA when that is the
+compute backend and on the CPU otherwise: Vulkan's matmuls ignore the strict-F32 hint and
+regroup notes. Metal is unmeasured, so it also takes the CPU. The drum model
+([Dettato drum validation](#dettato-drum-validation)) runs on the CPU for sources recorded
+at 40 kHz or more and adds a drum track when it finds hits. Tracks come out largest first,
+with the drums last.
+
+MIDI Studio and Cover Studio run it through `routes/midiStudio.ts`: `--dettato-model` takes the
+shared `<models>/muscriptor` root, so the four registry entries (`muscriptorModel` ids
+`dettato`, `dettato-evidence`, `dettato-grouper`, `dettato-drums`) install beside MuScriptor's
+folders and one `POST /models/dettato/download` fetches all four. The weights are our unmodified
+mirror at `scragnog/dettato` (Hugging Face), with upstream's `NOTICE`. `--jsonl` progress lines carry
+`seconds` (audio done) beside `completed`/`total`; MIDI Studio's live frontier uses it when present
+and falls back to MuScriptor's 5 s chunks. Model card: [dettato-model-card.md](dettato-model-card.md).
+Only CUDA and the CPU were measured; Vulkan runs on NVIDIA cards, and AMD is untested on real hardware.
+
+The MIDI holds one track per instrument and the drums on the drum channel. Programs are
+upstream's General MIDI programs, except the string ensemble: dettato writes 44, which
+becomes 48 (`string_ensemble`). With `--jsonl`, `note_start` lines carry `"instrument"`
+(our instrument names, `program_<n>` for a program without one, `drums`) and `"velocity"`,
+in onset order. Progress counts the transcriber's windows plus one step each for the
+repairer, the grouper and the drums. Before those, after every trunk batch, `--jsonl` sends
+`{"type":"provisional","pitch","time","end","velocity"}` lines: the transcriber's decode of
+the frames every window has already covered, minus the last 0.5 s, which the next batch can
+still change. Times are on the source's clock. They are a preview only: `note_start` and
+`note_end` lines, the MIDI and every later stage are byte-identical to a run without them, and
+MIDI Studio keeps them out of `events.jsonl`. The MIDI normally uses Dettato's note velocities.
+Velocity and program overrides apply in the MIDI writer, after final note events are emitted.
+The tempo, grid, `--export` and ABC options work as for MuScriptor.
+
+`--dettato-capture <dir>` writes, in the layout of `tools/dettato-reference` captures, the
+six maps, the every-4 s sub-run maps, the float16 `hidden` and `stem` taps, both note
+lists, the grouper's note features and predictions, the groups, the tracks and the drum
+router. `compare.py` scores such a capture against the oracle. `--dettato-fed <capture>`
+runs only the transcriber, on that capture's 16 kHz input and tuning, and `--dettato-hidden`
+also keeps the all-window `hidden` tap there.
+`tools/dettato-reference/check_transcriber.py` scores those captures.
+
+Measured 2026-11-25 against the eleven `tools/dettato-reference` fixtures, CPU and CUDA:
+
+- Transcriber, fed and from the WAV: every oracle note matched (F1 1.0), median onset
+  error under 0.001 ms, every offset within 20 ms. Fed maps are within 8.8e-6 of the
+  oracle, maps from the WAV within 6.8e-6. The float16 taps differ by at most two float16
+  steps, on about one element in a million. Vulkan on the 5090 is within 3e-3 on the maps,
+  inside upstream's own CPU/CUDA spread.
+- Grouper note features: bit-identical to the oracle's. Network in exact-PCEN mode: window
+  probabilities within 8e-5 of upstream's exact-PCEN run, and every note in the same
+  track.
+- From the WAV with the repairer off, against the oracle on CUDA: ten fixtures keep 98.5
+  to 100% of notes in the same track, and every large track keeps its name. t1 keeps
+  80.7% (upstream's own CPU/CUDA spread there is 70.7%), the share any FFT but MKL's gives
+  in PCEN. Drums: the same model on every fixture, every hit matched.
+- With the repairer on, against upstream's full pipeline on the jazz trio: 61 notes
+  dropped and 3 inserted, as upstream, every note in the same track.
+
+On the RTX 5090 with nothing else on the card, a 90 s song takes about 21 s. The
+transcriber takes 4.2 s (front end 0.1 s, stem 0.47 s, trunk 3.0 s), the repairer 0.3 s,
+the grouper 0.5 s, and the drums, on the CPU, 15 s. Threads barely help the drums: 18 s
+on 4 threads, 16 s on 32. A 610 s song takes 142 s, 103 s of it drums, and needs 11.7 GB
+of host memory while the three float16 taps are alive (about 10 MB per second of audio).
+Upstream keeps the same three buffers. After the grouper's gather they are freed, and
+the drums then add about 1.1 GB. With `--dettato-skip-gru` (profiling only: the GRUs
+become identities) the transcriber's GRUs measure 10 to 12% of its time. The CPU backend
+takes about 2 minutes for the transcriber and 2.2 s for the grouper. `--dettato-batch`
+(windows per trunk graph, default 8) barely moves the time; the trunk is compute-bound,
+not launch-bound.
+
 ## HeartMuLa
 
 `heartmula/pipeline.h` runs tags and lyrics through the global language model and
@@ -704,6 +898,14 @@ and number of invalid values instead of letting the WAV writer replace them
 with silence. Node preserves the `[Synth-Finite]` diagnostic in the failed
 generation's error through the engine log subscription.
 
+WAV input (reference audio, `/understand`, training preparation) goes through
+`read_wav_buf` in `engine/src/wav.h`. It reads 16, 24 and 32-bit integer PCM
+and 32-bit float, with a classic or `WAVE_FORMAT_EXTENSIBLE` header, mono or
+stereo, at any rate. Anything else (8-bit PCM, 64-bit float) is refused with
+`[WAV] Unsupported: format=… bits=…`. `engine/tests/test-wav-read.cpp`
+(`wav-read-test`, built with `-DBUILD_TESTING=ON`) covers every accepted
+layout and both refusals.
+
 ## How ace-server is organised
 
 One process, one port, one GPU worker thread. `POST /lm`, `/synth`, `/understand`,
@@ -801,7 +1003,9 @@ on every prefill) stages its f32 input as half. The 1.7B LM's SwiGLU output goes
 half's 65504, which would make `down_proj` return inf and fill the KV cache with NaN.
 `qwen3_build_mlp` therefore takes a `down_scale`: `qw3lm_init_backend` sets it to 1/16
 on Metal and to 1 everywhere else, and the MLP scales the `down_proj` input by it and
-divides the output by it again. If a prefill still produces non-finite logits,
+divides the output by it again. The ACE LM trainer's layer (`lm_train_layer`) applies
+the same scale through `g_lm_train_down_scale`, set from the loaded LM. If a prefill
+still produces non-finite logits,
 `pipeline-lm.cpp` logs `[LM] ERROR: prefill logits are not finite`. On the server
 side, a `/lm` result that comes back without audio codes fails the generation with
 "LM planner returned no audio codes" (`services/backends/ace/generate.ts`) instead of
@@ -932,6 +1136,17 @@ style + lyrics (+ optional ABC) -> tokenizer and prompt assembly (yue2-tokenizer
   -> stitch; a track that peaks past full scale is scaled to -0.3 dBFS (yue2_peak_scale)
   -> 16-bit WAV (yue2-pipeline.h, yue2-job.h)
 ```
+
+Each AR stage samples from a window of lm_head rows: the plan from ids 0 to 151848, the
+semantic stage from `MUSIC_END` (151852) through the 32768 codec ids. The window's first id
+is the sampler's base: a drawn row index plus the base is the token id. A ConvRot head,
+and any head under imatrix collection, is never sliced, so its logits cover the whole
+vocabulary from id 0 and its base must be 0. `yue2_ar_set_head()` (`yue2-lm-graph.h`) is the
+only place a stage sets its window, and it enforces that. Before it did (GH #367), ConvRot
+drew codec ids from text-token logits and every semantic draw ran to its cap. A semantic
+draw outside the codec range, which includes the sampler's index-0 fallback for a row with
+no survivors on a full head, ends the stream as `MUSIC_END` (`yue2_semantic_draw_id`,
+checked by `yue2-semantic-draw-test`).
 
 `codec_ids` on a `/yue2/synth` request supplies the composer's codec stream (raw ids,
 0..32767), which is prefilled instead of sampled. With `continue_codec_ids: true` the
@@ -1129,6 +1344,19 @@ the top-64 went from 1.4% unguided to 37%, 83%, 96% and 100% at scales 0.25,
 0.5, 0.75 and 1.0. The idea comes from comfyui_acetricks'
 TokenizerGuideLogitsProcessor; its log-space blend was replaced by the mixture
 because the log-space version barely moved at 0.5.
+
+A tokenizer GGUF that carries `yue2tok.level.band_low`/`band_high`
+(WannabeTokenizer V3, written by `convert-yue2-wannabe.py` from the checkpoint's
+`head.level_band`) levels the 24 kHz mono input inside `yue2_mert_encode()`, so
+`yue2-guide` and `yue2-tokenize` both get it. It ports the reference's
+`fit_level` in `band` mode: gated RMS over 40 ms frames within 40 dB of the
+loudest, one gain to the nearer band edge (none within 0.5 dB), then a limiter
+to 0.98 if the gained signal peaks past it. Both tools print the gain. A file
+without the keys (v9, Wannabe V1/V2) is read unchanged and its codes are
+bit-identical to before. On five 90 s test tracks (gains from -3.5 to +20.9
+dB, two through the limiter) the port's codes matched the reference's fp32 run
+on 98.9% to 99.5% of frames and its shipped bf16 run on about 91%, which is the
+reference's own fp32-to-bf16 agreement.
 
 The post-render cover drift check matches sung lyric blocks to like-labelled
 score sections in order, skipping instrumental tags and listing unmatched sung
@@ -1446,7 +1674,13 @@ MM3 the request's `dit_backend` does.
   `IRefitter`.
   - ACE-Step DiT: selecting an `.onnx` DiT routes through `dit-trt.h`. The engine is
     built on first use and cached next to the ONNX as `.engine`; weights are refit
-    from the ONNX on each load.
+    from the ONNX on each load. The export is `tools/onnx-export/export_dit.py`
+    (bf16_mixed). Its folder needs `config.json` and `silence_latent.pt` beside the
+    `.onnx`. Measured 2026-11-18 on an RTX 4090 (XL, 30 s, 32 steps, CFG): the first
+    engine build took 20 min. DiT sampling took 1.05-1.22 s against 1.83 s on GGML,
+    but load plus refit took 7-9 s per job under default eviction, so a job was
+    slower overall. bf16 activations put one forward pass 5.4% from an fp32
+    reference, where GGML is 0.9%.
   - ACE-Step LM: `lm-trt.h` is used when `lm_full.onnx` sits in the LM's directory.
     The TRT-LLM path (`lm-trtllm.h`) is compiled out unless
     `-DHOT_STEP_TRTLLM_ENABLE=ON`.
@@ -1481,7 +1715,9 @@ for it. What used to run on it:
   `/pp-vae-reencode` returns 400.
 - An ONNX DiT's text and condition encoders run on GGML. The condition encoder loads
   from the safetensors XL DiT folder the FSQ fallback finds; without one the request
-  fails with a message naming the folder.
+  fails with a message naming the folder. The CFG uncond branch's
+  `null_condition_emb` is read from that folder's weights too
+  (`st_read_null_cond`), since the graph holds only the decoder.
 - ONNX VAEs and ONNX text encoders are no longer registered. `/synth` with an `.onnx`
   `vae_model` returns 400. Requests for the removed ACE preview pipeline also return 400.
 
@@ -1670,6 +1906,7 @@ response details are in [the endpoint reference](../../engine/docs/ARCHITECTURE.
 | `POST /mm3/synth`, `GET /mm3/job`, `GET /mm3/take`, `GET /mm3/stream` | MM3 generation, progress, ensemble takes, live audio |
 | `POST /mm3/refine` | MM3 latent refiner on any audio (progress and result through `/job`; see [MM3 latent refiner](#mm3-latent-refiner-audio-in-audio-out)) |
 | `POST /mm3/tokenize-check`, `POST /mm3/imatrix` | MM3 prompt token count, imatrix collection for `quantize` |
+| `POST /mm3/preflight`, `POST /heartmula/preflight` | Dry-run VRAM admission for a synth body: `fits`, `passes`, `refused` or `unknown`, with the bytes. They run on the HTTP thread, never load, and answer `unknown` while the GPU worker runs a job. Behind `POST /api/generate/preflight` ([API contracts](api-contracts.md#vram-preflight)) |
 | `POST /mm3/voc-decode`, `/mm3/dit-forward`, `/mm3/flow-sample`, `/mm3/depth-frame`, `/mm3/cond-encode`, `/mm3/lm-plan`, `/mm3/synth-e2e` | MM3 bring-up and parity endpoints. They run GPU work outside the job queue; do not build features on them |
 | `GET /yue2/props`, `POST /yue2/warm`, `POST /yue2/unload`, `POST /yue2/select-model` | YuE2 status, residency, quant and adapter selection |
 | `POST /yue2/synth` | YuE2 generation (progress and result through `/job`) |

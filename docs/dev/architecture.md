@@ -171,15 +171,15 @@ describe the audit, not the current code.
 | Details MetadataEditorModal, SettingsPanel, DataFolderPanel | Cover upload and restart commands; displayed settings use Query |
 | Global bar SeedManagerDrawer, Yue2LmAdapterDropdown; `stores/{backendStore,globalParamsStore}.ts` | Seed writes, adapter import, model/backend selection and active-model mirror commands; random seed GET chooses a new value explicitly |
 | `components/library/CoverArtPromptModal.tsx` | Prompt-preview POST seeds editable command input; generation POST starts once; job status uses Query |
-| `components/lyric-studio/CuratedProfileModal.tsx` | Streaming profile-build command; completion invalidates source snapshots |
+| `components/lyric-studio/artists/CuratedProfileModal.tsx` | Streaming profile-build command; completion invalidates source snapshots |
 | `hooks/useStreamAudio.ts`, `stores/mm3StreamStore.ts` | Audio/text stream transport, control and stop commands; recording interval is a local clock |
 | `components/shared/StemMixer.tsx`, queue audio fetch in `stores/audioGenQueueStore.ts` | Binary audio transport/decoding, not server metadata snapshots |
 | `stores/discoStore.ts` | Per-track disco sidecar decoded into an audio-reactive playback buffer; media transport |
 | `audio/peaksClient.ts`, player lyric readers, LRC utilities | Shared Query peaks, LRC and word-timing snapshots; utilities supply canonical transports |
-| `components/training-studio/sendAuditionToCustomGen.ts` | Local Query dataset revision read before the explicit draft command |
+| `components/training-studio/lib/sendAuditionToCustomGen.ts` | Local Query dataset revision read before the explicit draft command |
 | `services/sharedEventSource.ts` | Shared EventSource transport with subscription teardown |
 | `components/midi-studio/MidiPlayer.tsx` | Live-note EventSource and 200 ms note-buffer flush timer; terminal notes use Query |
-| `components/midi-studio/midiSynth.ts`, `components/training-studio/TrainingRunStats.tsx`, `utils/heapWatch.ts` | WebAudio scheduling, elapsed-time display and heap sampling intervals; no server reads |
+| `components/midi-studio/midiSynth.ts`, `components/training-studio/charts/TrainingRunStats.tsx`, `utils/audio/heapWatch.ts` | WebAudio scheduling, elapsed-time display and heap sampling intervals; no server reads |
 | `stores/audioGenQueueStore.ts` | Executor only: serialized execution loops and one-second status reuse. The server projection cadence lives in `queries/shell-queue/projection.ts` (1.5 s active, about 10 s idle) |
 | `hooks/usePolling.ts` | Removed, with no surviving network callers |
 
@@ -252,12 +252,12 @@ to shut down first. See [building.md](building.md#engine-rebuild-rules).
 
 1. The UI builds a camelCase parameter object from the Create panel and the global bar
    (`ui/src/stores/globalParamsStore.ts`, `ui/src/types.ts`) and posts it to
-   `POST /api/generate` through `ui/src/services/api.ts`. For Create and written-song
-   requests the client queue (`ui/src/stores/audioGenQueueStore.ts`) first posts the
-   intent to `POST /api/resolve/preview` (`server/src/routes/resolve.ts`), which returns
-   the exact `/api/generate` body with `expectedBackend` set, unless
-   `GENERATION_INTENT_PATH=old`. When the server owns the queue, that body is enqueued on
-   `/api/audio-queue` instead of posted directly. [api-contracts.md](api-contracts.md)
+   `POST /api/generate` through `ui/src/services/api.ts`. For Create the client queue
+   (`ui/src/stores/audioGenQueueStore.ts`) first posts the intent to
+   `POST /api/resolve/preview` (`server/src/routes/resolve.ts`), which returns the exact
+   `/api/generate` body with `expectedBackend` set, and enqueues that body on
+   `/api/audio-queue`. Lyric Studio posts written-song intents to
+   `POST /api/lireek/workflow-renders`, and the server resolves and queues them. [api-contracts.md](api-contracts.md)
    has the shapes.
 2. `server/src/routes/generate.ts` checks that the engine is ready, builds a job envelope
    that names the backend (`services/generation/envelope.ts`), and queues the job. Jobs run
@@ -313,7 +313,7 @@ The server can drive five model families through one interface. The registry is
 Each backend reports a capability manifest (duration limits, whether it has an LM, plugins,
 adapters and so on). The UI reads it from `GET /api/capabilities` and hides controls a
 backend does not support (`ui/src/stores/backendStore.ts`,
-`ui/src/components/shared/BackendCapabilityGate.tsx`). The active backend id is stored in
+`ui/src/components/shared/status/BackendCapabilityGate.tsx`). The active backend id is stored in
 the SQLite `settings` table under `active_backend_id` and switched with
 `POST /api/backends/active`. User-facing detail is in [../user/backends.md](../user/backends.md).
 
@@ -479,6 +479,74 @@ Four upstream files carry `#include` hooks into HOT-Step code (`pipeline-synth-o
 | `server/src/data/` | Runtime data shipped with the app, such as `model-registry.json` and `assistant-knowledge.md`. The release workflow copies this folder whole |
 | `server/src/engineState.ts` | Engine ready flag, boot status message, the no-models flag and the engine's compute device |
 
+## Content-Security-Policy
+
+The UI page carries a Content-Security-Policy. Code in the page (skins included)
+can only run scripts from this server and can only fetch, stream or open sockets
+to this server. It can still load images from any HTTPS host, because Lyric
+Studio artwork is stored as outside URLs (see the table below).
+`server/src/contracts/csp.ts` holds the policy; it sits in `contracts/` because
+the UI build reads it too. Node sends it on every response from `ui/dist` (the
+built page, a deep link, its assets and the service worker; `services/uiDist.ts`).
+The Vite dev server on :3000 sends the dev variant through `server.headers` in
+`ui/vite.config.ts`, and `vite preview` sends the production one. API, `/audio`, `/references` and `/listening`
+responses carry no policy.
+
+Production policy:
+
+```
+default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:;
+media-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none';
+base-uri 'self'; form-action 'self'; report-uri /api/csp-report
+```
+
+MIDI Studio's SpessaSynth Vorbis decoder requires `'wasm-unsafe-eval'` to compile WebAssembly.
+
+The dev variant adds `'unsafe-inline'` to `script-src`, for the React Refresh
+preamble Vite injects. `connect-src 'self'` already covers the HMR socket, since
+a same-origin `ws:` URL matches `'self'`.
+
+Why each exception exists:
+
+| Allowance | Reason |
+|---|---|
+| `style-src 'unsafe-inline'` | React `style` props, Vite's dev CSS and library-injected `<style>` tags |
+| Google Fonts in `style-src` and `font-src` | Inter in `ui/src/index.css` and the `/kit` specimen fonts. Self-hosting them would remove both |
+| `img-src` has no outside host | Artist and album art is stored as outside URLs (Genius, plus any URL a user pastes). The UI loads it through `GET /api/artwork?url=` (`routes/artwork.ts`, `services/artwork/artworkCache.ts`, UI helper `utils/artworkSrc.ts`). The route serves only URLs already stored on an artist or album, or on a Genius host. It fetches https only, refuses private, loopback and link-local addresses (checked on the address it connects to, and on each of up to 3 redirects), accepts raster image types up to 8 MB, and caches under `<data>/cache/artwork`, pruned oldest-first past 256 MB |
+| `blob:` in `img-src`, `media-src`, `worker-src` | Local previews, streamed audio and abcjs MIDI playback |
+
+Two things keep the page inside the policy:
+
+- The theme script that runs before CSS loads is a file, `ui/public/theme-boot.js`,
+  not an inline script. The service worker precaches it.
+- `ui/src/main.tsx` imports `server/src/contracts/zodBrowser.ts` first. It puts
+  zod in jitless mode, because zod otherwise probes `new Function()` when a schema
+  is built, and `script-src` has no `'unsafe-eval'`.
+
+Browsers POST violations to `/api/csp-report` (route in `securityGates.ts`). The
+server prints one `[CSP]` line per distinct violation to its console, up to 500
+lines per process. In the browser, the console shows each refusal as it happens.
+
+To extend the policy, add the source to the right directive in `contracts/csp.ts` with a
+comment saying what needs it, then load the affected pages with the console open.
+`CSP_ENFORCE = false` switches to `Content-Security-Policy-Report-Only`, which
+reports violations without blocking, for trying out a change. Keep `connect-src`
+at `'self'`: it is the directive that stops page code from sending data to other
+origins.
+
+What the policy does not stop, so shell skins still get a code review:
+
+- Page code storing a URL on an artist (or any stored cover field), then requesting
+  it through the artwork route. The server makes that request, so the data leaves
+  from the server, and the route serves the reply on the app origin, so shell code
+  can read it. The route cannot tell a user-pasted URL from a skin-written one.
+  Outside shell skins do not merge until this is accepted or writes of those URL
+  fields need trusted approval. The gate is two things: `check:skins` fails any shell that
+  uses `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource` or `navigator.sendBeacon` (and `skin-api` writes
+  no artwork URL), and a human reviews every shell for what a static scan misses.
+- Navigating away with data in the URL. No CSP directive covers it.
+
 ## UI source layout
 
 | Path | What it is |
@@ -558,13 +626,13 @@ migration. The historical test fake is retained here only to reconcile its row.
 | `App.tsx` | shell-queue | Query library; liveness transport, commands, log stream |
 | `audio/peaksClient.ts` | shell-queue | Query shared `peaks`; invalidated by `forgetPeaks` |
 | `components/assistant/AssistantPanel.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
-| `components/cover-studio/ArtistSettingsPanel.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/cover-studio/CoverArtistGrid.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/cover-studio/source/ArtistSettingsPanel.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/cover-studio/source/CoverArtistGrid.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
 | `components/cover-studio/CoverStudio.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/cover-studio/SourcePanel.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/cover-studio/Yue2Build.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/cover-studio/Yue2CoverPanel.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/cover-studio/Yue2CoverScore.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/cover-studio/source/SourcePanel.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/cover-studio/build/Yue2Build.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/cover-studio/build/Yue2CoverPanel.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/cover-studio/build/Yue2CoverScore.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
 | `components/create/AiGenerateModal.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
 | `components/create/CreatePanel.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
 | `components/create/Mm3ComposeButton.tsx` | shell-queue | Area service/store adapter; Query reads, explicit commands/client state |
@@ -586,24 +654,24 @@ migration. The historical test fake is retained here only to reconcile its row.
 | `components/insta-gen/InstaGenPanel.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/library/CoverArtPromptModal.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
 | `components/library/ImportTracksModal.tsx` | shell-queue | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/lyric-studio/AlbumGrid.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/lyric-studio/AlbumHeader.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/lyric-studio/ArtistGrid.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/lyric-studio/ArtistPageSidebar.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/lyric-studio/ArtistSidebar.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/lyric-studio/CuratedProfileModal.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/albums/AlbumGrid.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/lyric-studio/albums/AlbumHeader.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/lyric-studio/artists/ArtistGrid.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/lyric-studio/artists/ArtistPageSidebar.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/lyric-studio/artists/ArtistSidebar.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/lyric-studio/artists/CuratedProfileModal.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
 | `components/lyric-studio/LyricStudioV2.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/PresetSettingsModal.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/ProfilesTab.tsx` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/lyric-studio/PromptEditor.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/ProviderSelector.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/QueuePanel.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/RecordingsTab.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/RenderAcrossModal.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
-| `components/lyric-studio/SourceLyricsTab.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/lyric-studio/WrittenSongsTab.tsx` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/lyric-studio/playlistStore.ts` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/lyric-studio/useAudioGeneration.ts` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/lyric-studio/write/PresetSettingsModal.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/artists/ProfilesTab.tsx` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/lyric-studio/write/PromptEditor.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/write/ProviderSelector.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/queue/QueuePanel.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/albums/RecordingsTab.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/queue/RenderAcrossModal.tsx` | cover-lyrics | Query consumer; forms/commands/streams stay client-owned |
+| `components/lyric-studio/write/SourceLyricsTab.tsx` | cover-lyrics | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/lyric-studio/albums/WrittenSongsTab.tsx` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
+| `stores/playlistStore.ts` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/lyric-studio/queue/useAudioGeneration.ts` | cover-lyrics | Area service/store adapter; Query reads, explicit commands/client state |
 | `components/midi-studio/MidiPlayer.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/midi-studio/MidiStudio.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/midi-studio/midiSynth.ts` | studios | Client WebAudio scheduling |
@@ -616,13 +684,13 @@ migration. The historical test fake is retained here only to reconcile its row.
 | `components/repaint-studio/RepaintStudio.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/settings/DataFolderPanel.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
 | `components/settings/SettingsPanel.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
-| `components/shared/FileBrowserModal.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
-| `components/shared/LatentImport.tsx` | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/shared/PresetSyncNotices.tsx` | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/shared/overlays/FileBrowserModal.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
+| `components/shared/songs/LatentImport.tsx` | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/shared/feedback/PresetSyncNotices.tsx` | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
 | `components/shared/StemMixer.tsx` | shell-queue | Binary media transport and client mixer |
-| `components/shared/StudioDraftPicker.tsx` | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/shared/UnifiedRecentSongs.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
-| `components/shared/VramIndicator.tsx` | global-models | Query consumer; forms/commands/streams stay client-owned |
+| `components/shared/overlays/StudioDraftPicker.tsx` | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/shared/songs/UnifiedRecentSongs.tsx` | shell-queue | Query consumer; forms/commands/streams stay client-owned |
+| `components/shared/status/VramIndicator.tsx` | global-models | Query consumer; forms/commands/streams stay client-owned |
 | `components/song-builder/SongBuilder.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/song-builder/followSection.ts` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/stem-builder/RecentBuilds.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
@@ -635,51 +703,51 @@ migration. The historical test fake is retained here only to reconcile its row.
 | `components/storm/StormLiveControls.tsx` | studios | Area service/store adapter; Query reads, explicit commands/client state |
 | `components/storm/StormPage.tsx` | studios | Query consumer; forms/commands/streams stay client-owned |
 | `components/terminal/TerminalPanel.tsx` | global-models | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/AuditionCard.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/AuditionPlayer.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/BatchImportWizard.tsx` | training-data | Query shared browse and training-data scan-preview; explicit pipeline command |
-| `components/training-studio/BuildPanel.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/DatasetAssetChips.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/FolderPicker.tsx` | training-data | Query shared browse; obsolete navigation cancelled |
-| `components/training-studio/LabelPanel.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/LmAdapterPicker.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Mm3RunsPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Mm3TrainCard.tsx` | training-runs | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/training-studio/MonitorPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/NewDatasetWizard.tsx` | training-data | Query scan-preview; explicit create command |
-| `components/training-studio/PipelineStageProgress.tsx` | training-data | Query job; selected-worker projection |
-| `components/training-studio/PreprocessOptionsForm.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/PreprocessPanel.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/PreprocessVariantCard.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/RefinePanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/ReviewPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/SampleDrawer.tsx` | training-data | Query caption snapshots seed local edits per visit; save commands update cache |
-| `components/training-studio/SampleGrid.tsx` | training-data | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/training-studio/SampleRow.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/SendToLyricStudio.tsx` | training-data | Query export preview seeds form; explicit export command |
-| `components/training-studio/TrainDitForm.tsx` | training-runs | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/TrainLmForm.tsx` | training-runs | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/TrainPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/TrainingRunStats.tsx` | training-runs | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/TrainingWorkerBar.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/WorkersPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2AitkTrainCard.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2ArTrainCard.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2BatchPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2ClearPreparedCard.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2LadderReview.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2OptimisePanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2OptimizerFields.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/Yue2SplitChart.tsx` | training-data | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/training-studio/Yue2TrainCard.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/Yue2TrainStages.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/sendAuditionToCustomGen.ts` | training-data | Local Query dataset revision read; explicit draft command |
-| `components/training-studio/useMm3Status.ts` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/useYue2ArStatus.ts` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/useYue2Status.ts` | training-runs | Query consumer; forms/commands/streams stay client-owned |
-| `components/training-studio/yue2ChartData.ts` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
-| `components/training-studio/yue2JointCommand.ts` | training-data | Area service/store adapter; Query reads, explicit commands/client state |
-| `components/training-studio/yue2JointPresets.ts` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/cards/AuditionCard.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/runs/AuditionPlayer.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/datasets/BatchImportWizard.tsx` | training-data | Query shared browse and training-data scan-preview; explicit pipeline command |
+| `components/training-studio/panels/BuildPanel.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/datasets/DatasetAssetChips.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/FolderPicker.tsx` | training-data | Query shared browse; obsolete navigation cancelled |
+| `components/training-studio/panels/LabelPanel.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/LmAdapterPicker.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/runs/Mm3RunsPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/cards/Mm3TrainCard.tsx` | training-runs | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/training-studio/runs/MonitorPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/datasets/NewDatasetWizard.tsx` | training-data | Query scan-preview; explicit create command |
+| `components/training-studio/panels/PipelineStageProgress.tsx` | training-data | Query job; selected-worker projection |
+| `components/training-studio/panels/PreprocessOptionsForm.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/PreprocessPanel.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/cards/PreprocessVariantCard.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/RefinePanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/runs/ReviewPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/runs/SampleDrawer.tsx` | training-data | Query caption snapshots seed local edits per visit; save commands update cache |
+| `components/training-studio/runs/SampleGrid.tsx` | training-data | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/training-studio/runs/SampleRow.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/SendToLyricStudio.tsx` | training-data | Query export preview seeds form; explicit export command |
+| `components/training-studio/panels/TrainDitForm.tsx` | training-runs | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/TrainLmForm.tsx` | training-runs | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/TrainPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/charts/TrainingRunStats.tsx` | training-runs | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/panels/TrainingWorkerBar.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/panels/WorkersPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/cards/Yue2AitkTrainCard.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/cards/Yue2ArTrainCard.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/panels/Yue2BatchPanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/cards/Yue2ClearPreparedCard.tsx` | training-data | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/runs/Yue2LadderReview.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/panels/Yue2OptimisePanel.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/panels/Yue2OptimizerFields.tsx` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/charts/Yue2SplitChart.tsx` | training-data | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/training-studio/cards/Yue2TrainCard.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/panels/Yue2TrainStages.tsx` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/lib/sendAuditionToCustomGen.ts` | training-data | Local Query dataset revision read; explicit draft command |
+| `components/training-studio/hooks/useMm3Status.ts` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/hooks/useYue2ArStatus.ts` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/hooks/useYue2Status.ts` | training-runs | Query consumer; forms/commands/streams stay client-owned |
+| `components/training-studio/lib/yue2ChartData.ts` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
+| `components/training-studio/lib/yue2JointCommand.ts` | training-data | Area service/store adapter; Query reads, explicit commands/client state |
+| `components/training-studio/lib/yue2JointPresets.ts` | training-data | Client/types/props or scoped store projection; no independent HTTP read |
 | `context/AuthContext.tsx` | foundation | Query consumer; forms/commands/streams stay client-owned |
 | `hooks/useAssistantActions.ts` | studios | Client/types/props or scoped store projection; no independent HTTP read |
 | `hooks/useCapabilities.ts` | global-models | Query consumer; forms/commands/streams stay client-owned |
@@ -729,13 +797,13 @@ migration. The historical test fake is retained here only to reconcile its row.
 | `stores/streamingStore.ts` | cover-lyrics | Query-backed recovery; stream execution reducer |
 | `stores/trainingStore.ts` | training-data | Query projection and commands; shared preparation detail/job reads |
 | `stores/vstChainStore.ts` | global-models | Query projections/presets and editable command state |
-| `utils/downloadTrack.ts` | shell-queue | Explicit export command and download transport |
-| `utils/heapWatch.ts` | shell-queue | Client heap sampling timer |
-| `utils/lrcUtils.ts` | shell-queue | Canonical transport for shared Query `lrc` |
-| `utils/wordLrcUtils.ts` | shell-queue | Canonical transport for shared Query `lyrics-json` |
-| `utils/yue2CaptionSource.ts` | shell-queue | Query snapshot and captured command assembly |
+| `utils/audio/downloadTrack.ts` | shell-queue | Explicit export command and download transport |
+| `utils/audio/heapWatch.ts` | shell-queue | Client heap sampling timer |
+| `utils/lyrics/lrcUtils.ts` | shell-queue | Canonical transport for shared Query `lrc` |
+| `utils/lyrics/wordLrcUtils.ts` | shell-queue | Canonical transport for shared Query `lyrics-json` |
+| `utils/lyrics/yue2CaptionSource.ts` | shell-queue | Query snapshot and captured command assembly |
 | `components/global-bar/VstChainDropdown.tsx` (added) | global-models | Query consumer; forms/commands/streams stay client-owned |
-| `components/shared/SongActionsMenu.tsx` (added) | shell-queue | Query consumer; forms/commands/streams stay client-owned |
+| `components/shared/songs/SongActionsMenu.tsx` (added) | shell-queue | Query consumer; forms/commands/streams stay client-owned |
 | `queries/cover-lyrics/reads.ts` (added) | cover-lyrics | Query owner/policy; area contract applies |
 | `queries/cover-lyrics/songs.ts` (added) | cover-lyrics | Query owner/policy; area contract applies |
 | `queries/cover-lyrics/workflows.ts` (added) | cover-lyrics | Query owner/policy; area contract applies |
@@ -755,5 +823,5 @@ migration. The historical test fake is retained here only to reconcile its row.
 | `queries/training-runs/hooks.ts` (added) | training-runs | Query owner/policy; area contract applies |
 | `queries/training-runs/queries.ts` (added) | training-runs | Query owner/policy; area contract applies |
 | `stores/playbackStore.ts` (added) | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
-| `utils/mm3CaptionSource.ts` (added) | shell-queue | Query-backed lireek read; client caption assembly |
-| `utils/paramProfiles.ts` (added) | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |
+| `utils/lyrics/mm3CaptionSource.ts` (added) | shell-queue | Query-backed lireek read; client caption assembly |
+| `utils/training/paramProfiles.ts` (added) | shell-queue | Client/types/props or scoped store projection; no independent HTTP read |

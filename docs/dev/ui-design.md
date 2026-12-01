@@ -1,5 +1,9 @@
 # UI design rules
 
+The track menu's **Measure BPM and key** dialog compares saved metadata with
+CPU estimates before its explicit **Replace saved values** action. Analysis
+alone never saves; failed or unavailable estimates cannot clear fields.
+
 Read this before adding or changing any control under `ui/src/`. It exists because the same three
 mistakes kept coming back: a native `<select>` that renders as a grey OS widget with white text, a
 native checkbox where the app uses a toggle everywhere else, and a knob with no explanation. Each
@@ -186,7 +190,7 @@ only what it says it does.
 
 ## Collapsible sections
 
-`Fold` (`ui/src/components/shared/Fold.tsx`) is a titled section that opens and closes from its
+`Fold` (`ui/src/components/shared/controls/Fold.tsx`) is a titled section that opens and closes from its
 header row and remembers that state across page loads in localStorage under `storageKey`.
 `defaultOpen` sets the state on a first visit. Create and Cover Studio use it for their optional
 blocks (drafts, the negative prompt, dataset caption options). Give each fold its own key.
@@ -212,11 +216,93 @@ fixture, including child-dialog keyboard and focus checks.
 ## Error boundaries
 
 A render-time throw no longer blanks the tab. `ErrorBoundary`
-(`ui/src/components/shared/ErrorBoundary.tsx`) wraps the whole app in `main.tsx`, and the studio
+(`ui/src/components/shared/feedback/ErrorBoundary.tsx`) wraps the whole app in `main.tsx`, and the studio
 area in `App.tsx` with `resetKey={activeView}`. A broken studio shows the error with Try again and
 Reload page, the sidebar and player keep working, and switching studio clears it. Wrap a new
 independent region in its own boundary only if one failing part should not take its neighbours
 with it.
+
+## The UI kit and the tint (new, not yet in the app)
+
+The kit is one tintable design system: tokens in `ui/src/index.css` and `ui/tailwind.config.js`,
+components in `ui/src/components/shared/kit/`. It sits beside the existing controls and changes
+nothing in the app yet: the rules above still govern every current page, and the kit's slider,
+toggle and select are separate components (`KitSlider`, `KitToggle`, `Select`), not edits of
+`Slider`, `Toggle` and `StyledSelect`. A later slice moves pages over. Change a kit element once
+and every kit use changes, so never copy its styling to a call site.
+
+To try every element, size, variant and state with a live tint switcher, open
+`http://localhost:3000/kit` (dev only, no sidebar link).
+
+| Element | Import | Notes |
+|---|---|---|
+| `Button`, `IconButton` | `shared/kit/Button` | `size` sm / md / lg; `variant` primary / secondary / ghost / danger. `IconButton` needs `aria-label`. |
+| `Tabs` | `shared/kit/Tabs` | `items`, `value`, `onChange`; the active indicator slides; arrow keys move. |
+| `Panel`, `Card` | `shared/kit/Panel` | `Panel` takes `title`, `actions`, and `collapsible`; `Card` with `onClick` becomes a button. |
+| `StatusLed` | `shared/kit/StatusLed` | `state` idle / ok / warn / error / generating, and a required `label`. Warn shows an icon too. |
+| `SectionPanel`, `Well`, `Module`, `Rail`, `SongItem`, `EmptyState` | `shared/kit/Panels` | The big containers. `SectionPanel`: header strip (`title`, optional `led`, `actions`), body, optional `footer`. `Well`: recessed area for lyrics, waveform, log. `Module`: controls under an engraved `label`; `Rail` (`vertical`) is the divider. `SongItem`: rest, hover, `selected`, `playing`. `EmptyState`: `icon`, `title`, text, `action`. |
+| `KitSlider`, `KitToggle`, `Select` | `shared/kit/...` | Same props as the originals, minus `accent`. Slider fill needs the `kit-range` class, which `KitSlider` sets. |
+
+```tsx
+import { Button } from '../shared/kit/Button';
+
+<Button variant="primary" size="lg">Generate</Button>
+```
+
+### How the tint works
+
+The accent is three RGB-channel variables on `:root`: `--tint`, `--tint-hover` and `--tint-glow`.
+Tailwind exposes them as `tint`, `tint-hover` and `tint-glow` with alpha support, so `bg-tint`,
+`bg-tint/20` and `ring-tint` all work. Set `data-tint="teal"` on any element and everything inside
+re-tints; no other wiring. To add a tint, add a block next to `[data-tint="teal"]` in `index.css`
+with the three variables. Never hard-code the accent hex in a kit component. A portalled panel
+(the `Select` list) sits outside the scope, so it copies the trigger's `data-tint`.
+
+Surfaces (`surface-well`, `-chassis`, `-panel`, `-raised`), text (`ink`, `ink-muted`, `ink-onTint`),
+status (`status-ok`, `-warn`, `-error`), radii (`rounded-ctl` 6px, `rounded-panel` 10px), shadows
+(`shadow-bevel`, `shadow-press`, `shadow-glow`) and motion (`duration-glow` 140ms,
+`duration-press` 70ms) are tokens too. They are additions: the `suno` and `brand` colours and
+`--color-primary` are unchanged. Status colour never stands alone: give it a label, and warn an icon.
+
+### Depth recipe
+
+One recipe in the kit block of `index.css`; every element picks it up, so change a number there, never at a call site.
+
+- Tint fills use `--grad-tint` (light top, `--tint-deep` bottom); the hover and press variants are `--grad-tint-hover` and `--grad-tint-press`. Because a `var()` inside a custom property is substituted where it is declared, these gradients are declared on `:root` and on every `[data-tint]` scope. A new tint needs its `--tint-deep` next to the other three channels.
+- `.kit-raised` (neutral raised: secondary button, select trigger, card), `.kit-fill` (tint fill: primary, toggle on) and `.kit-well` (recessed) set the gradient, the side border and the edge. Neutral surfaces get a 14% white top edge, tint fills 40%; wells get a darker top inner shadow.
+- `.kit-lift` adds the hover (brighter border, 1px ring, outer glow) and the press (darker gradient, inset shadow, 1px drop) over the 140ms token. `data-force="hover"` and `"press"` show those states without a pointer.
+- The numbers live in the `--grad-*`, `--edge-*`, `--drop`, `--press-shadow` and `--well-shadow` tokens on `:root`.
+
+### Font roles
+
+Three tokens on `:root`: `--font-body`, `--font-heading` (panel titles, headings, engraved labels) and `--font-mono` (numeric readouts; `.kit-mono` adds tabular figures). Kit surfaces use them through `.kit-root`, `.kit-heading` and `.kit-mono`; the default is Inter for all three. The test page has a font switcher for six pairings and loads those fonts from Google Fonts on that page only. The final pick should be self-hosted, since the app runs locally and may be offline; it then becomes a one-line change to the three tokens.
+
+### Adding a size or variant
+
+Everything hangs off one base class. For a `Button`, add `.kit-btn-<name>` in the kit block of
+`index.css` (a size sets height, padding and text size; a variant sets colours and, if the glow
+should differ, `--glow`), then add the name to `ButtonSize` or `ButtonVariant` and to its class map
+(`SIZE_CLASS`, `VARIANT_CLASS`) in `kit/Button.tsx`. Keep the full class name in the map: Tailwind
+drops component classes it cannot find whole in the source, so `kit-btn-${size}` would lose its
+styles. Add it to the gallery grid too. Do not fork the base: radius, bevel, border, focus ring,
+hover glow and press live in the depth recipe (`.kit-lift`), not in `.kit-btn`. Motion respects `prefers-reduced-motion`; keep that
+when adding any (the gallery's reduced-motion preview uses the `kit-reduce` class).
+
+### Light mode
+
+The kit follows the app's theme, the `dark` class on `<html>` (`useTheme`). Dark values are the `:root`
+defaults; light values for the kit tokens only sit in one `html:not(.dark)` block in `index.css`
+(surfaces `#e9e7e3` / `#f3f2ef` / `#fbfaf8` / `#dedbd6`, ink `#1b1b1d`, muted `#5e5b57`, a white top edge,
+soft dark shadows, wells darker at the top). Existing app tokens and rules do not change in either theme.
+The surface, ink and status colours are RGB-channel variables (`--k-*`) that Tailwind reads, so
+`bg-surface-panel` and `text-ink` follow the theme with no `dark:` variants. Fills keep the tint
+gradient with `ink-onTint` text. For tint-coloured text or icons use `text-tint-ink` (`--tint-ink`),
+never `text-tint`: amber on a light panel is about 2:1. Light `--tint-ink` values, contrast on
+`#f3f2ef` (panel): amber `#8A5200` 5.7, teal `#0B6B62` 5.7, violet `#5B3FC4` 6.4, rose `#B3173F` 6.0;
+on the darkest well `#dedbd6` all four stay above 4.6. In dark, `--tint-ink` equals the tint. The hover
+glow reads weaker on light, so light hover is a brighter tint border plus a tinted soft shadow; pressed
+still sinks 1px. Any new kit rule with a hard-coded dark shadow or white highlight needs a light twin
+in that block. The test page has a Dark / Light switch.
 
 ## Accent colour
 
@@ -246,6 +332,33 @@ The baseline has been empty (`{}`) since every file was converted in `b6eff9e3`,
 `<select>` or checkbox in a `.tsx` file now fails the check. Replace it with `StyledSelect` or
 `Toggle`; never run `--update-ui-baseline` to make a new one pass. The baseline only ever goes
 down.
+
+## Shells
+
+The app has one classic root and any number of registered shells, picked at boot in
+`ui/src/main.tsx` through `app/shell.ts`: **classic** (`App.tsx`, the layout described above) and the
+shells that `app/shellRegistry.ts` finds in `src/shells/<id>/` (`studio`, a work in progress, and the
+`starter` template). `?ui=<id>` wins and is saved to `hs-shell`; without it the saved value is used; an
+id that is not registered falls back to classic. Settings, General, Interface writes the same key. A
+switch is a full page reload, never a live swap, and only the chosen shell is downloaded.
+
+Classic calls `useAppRuntime` (`ui/src/app/`) itself. Every other shell runs inside `ShellHost`
+(`app/ShellHost.tsx`), which mounts the runtime once, with the providers and the offline, restart and
+update overlays. The runtime owns everything that is not layout: queue resume and projection, live MM3
+takes and the play-bar handover, song-cache patches from window events, the library refetch after a
+reconnect, offline and restart detection, and the `ace-settings` flags a Create render carries. A new
+runtime concern goes there, not into a shell.
+
+Rules:
+
+- **Fence.** A shell (`src/shells/**`) may import only its own folder, `src/skin-api/`, `react`,
+  `lucide-react` and `components/shared/kit/` (`no-restricted-imports` in `ui/eslint.config.js`, and the
+  exact path check in `ui/scripts/check-skins.mjs`). Everything else reaches it through `skin-api`.
+- **CSS.** `index.css` is frozen apart from kit classes. Shell CSS follows the rules in
+  [skins.md](skins.md#shell-css-rules).
+- **Persisted keys.** A shell's own keys use `hs-skin-<id>-` (`useSkinStorage`). The shape of an
+  existing key never changes, because classic reads it too. `hs-shell` holds a JSON string, `"classic"`
+  or a shell id.
 
 ## Verifying a change
 

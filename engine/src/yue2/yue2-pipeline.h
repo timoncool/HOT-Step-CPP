@@ -243,6 +243,16 @@ static constexpr int64_t YUE2_SEM_HEAD_LO  = std::min<int64_t>(YUE2_MUSIC_END, Y
 static constexpr int64_t YUE2_SEM_HEAD_N   = std::max<int64_t>(YUE2_MUSIC_END + 1, YUE2_CODEC_OFFSET + YUE2_CODEC_SIZE) -
                                              YUE2_SEM_HEAD_LO;                                       // 32769
 
+// A semantic draw (row index `rel`, -1 = threshold end) as a token id. Any id
+// outside the codec range ends the stream. That covers a drawn MUSIC_END and
+// the sampler's fallback for a row with no survivors, which is index 0: on the
+// windowed head that is MUSIC_END, on a full head (ConvRot, imatrix; base 0)
+// it is text token 0 and must not become a codec id.
+static inline int64_t yue2_semantic_draw_id(int64_t rel, int64_t base) {
+    const int64_t id = base + rel;
+    return rel < 0 || id < YUE2_CODEC_OFFSET || id >= YUE2_CODEC_OFFSET + YUE2_CODEC_SIZE ? YUE2_MUSIC_END : id;
+}
+
 // The checkpoint's per-stage sampler defaults with the request's overrides
 // (the LM tab) laid over them. Fields the request left at -1 keep the GGUF
 // value, so an untouched tab reproduces the locked defaults exactly.
@@ -348,8 +358,7 @@ static bool yue2_run_plan_stage(Yue2Model & m, const BPETokenizer & tok, const Y
     if (!yue2_ar_kv_cache_alloc(m, capacity, &cache, err, P)) {
         return false;
     }
-    cache.head_lo = YUE2_PLAN_HEAD_LO;
-    cache.head_n  = YUE2_PLAN_HEAD_N;
+    yue2_ar_set_head(cache, m, YUE2_PLAN_HEAD_LO, YUE2_PLAN_HEAD_N);
     const int64_t base = cache.head_lo;
 
     // Prefill every set; a prompt identical to an earlier set's is copied
@@ -868,8 +877,7 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
     if (!compact && !yue2_ar_kv_cache_alloc(m, rows, &cache, err, S)) {
         return false;
     }
-    cache.head_lo = YUE2_SEM_HEAD_LO;
-    cache.head_n  = YUE2_SEM_HEAD_N;
+    yue2_ar_set_head(cache, m, YUE2_SEM_HEAD_LO, YUE2_SEM_HEAD_N);
     const int64_t base = cache.head_lo;
     const int64_t end_rel = YUE2_MUSIC_END - base;
 
@@ -1123,7 +1131,7 @@ static bool yue2_run_semantic_stage(Yue2Model & m, const BPETokenizer & tok, con
             const float   threshold = step >= (int64_t) sp.min_tokens ? req.end_threshold : 0.0f;
             const int64_t rel = yue2_sample_row(row, W, sp, YUE2_MUSIC_END, legal_lo, legal_hi, history[(size_t) b], step,
                                                 legacy_off, base, sg.rng, &surv_ids, &surv_vals, threshold);
-            const int64_t tok_id = rel < 0 ? YUE2_MUSIC_END : base + rel;
+            const int64_t tok_id = yue2_semantic_draw_id(rel, base);
             if (trace) {
                 if (FILE * tf = fopen(end_trace_path, "a")) {
                     if (step == 0) {
@@ -1341,8 +1349,12 @@ static bool yue2_seal_chunks(Yue2Model & m, std::vector<Yue2SongState> & songs, 
 
 // ── Stage 3: NAR (32-step midpoint solve per sealed chunk) ──────────────────
 //
-// The M noise variations of a song solve in one graph (doc 30 #6) unless the
-// ConvRot LM or a Lua solver is in use, which take one variation at a time.
+// The M noise variations of a song solve in one graph (doc 30 #6) except on
+// CUDA, or when the ConvRot LM or a Lua solver is in use: those take one
+// variation at a time. On CUDA one variation already fills the GPU, and the
+// shared graph repeats the AR-prefix K/V M times per layer, so one graph per
+// variation was faster at 2,750 and 5,000 frames on a 4090 and a 5090 (8-15%
+// on the 4090, HOTSTEP-151). Metal and Vulkan stay grouped until measured.
 // Latents come back [song][variation][frames*64].
 static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vector<Yue2SongState> & songs,
                                 Yue2ArKvCache & nar_cache, const std::vector<Yue2ChunkPlan> & plan, int n_var,
@@ -1350,7 +1362,11 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
                                 std::vector<std::vector<std::vector<float>>> * latents_out, std::string * err) {
     const int64_t LD      = (int64_t) m.lm_cfg.latent_dim;
     const bool    plugins = !(req.nar_solver.empty() && req.nar_scheduler.empty());
-    const int     group   = (m.convrot || plugins) ? 1 : n_var;  // variations per graph
+    const bool    cuda    = strncmp(ggml_backend_name(yue2_nar_backend(m)), "CUDA", 4) == 0;
+    const int     group   = (m.convrot || plugins || cuda) ? 1 : n_var;  // variations per graph
+    // The shared graph drew one CADS noise for all its variations; keep that
+    // draw when CUDA splits the graph, so seeded CADS renders don't change.
+    const bool    one_cads = !(m.convrot || plugins);
     const int     B       = (int) songs.size();
 
     // Whole-song noise per (song, variation), drawn once and sliced per chunk.
@@ -1474,7 +1490,8 @@ static bool yue2_run_nar_stage(Yue2Model & m, const Yue2Request & req, std::vect
                 }
                 chunk.plan_w_cosine = pc != req.plugin_params.end() && pc->second == "cosine";
                 chunk.cads_seed     = (uint64_t) yue2_chunk_solver_seed(
-                    (songs[(size_t) cp.song].noise_seed + (uint64_t) j0) ^ 0xCAD5CAD5CAD5CAD5ull, (uint64_t) cp.a);
+                    (songs[(size_t) cp.song].noise_seed + (uint64_t) (one_cads ? 0 : j0)) ^ 0xCAD5CAD5CAD5CAD5ull,
+                    (uint64_t) cp.a);
             }
             std::vector<float> noise_slice;
             noise_slice.reserve((size_t) (M * chunk_len * LD));
@@ -1602,7 +1619,13 @@ static bool yue2_run_vae_stage(Yue2Model & m, const Yue2Request & req, const std
     // decode takes the same time at either size and the F32 activation peak
     // drops by ~1.5 GB. Halo unchanged. Tiled-vs-untiled was already
     // "mathematically equivalent, bitwise unpromised" (yue2-vae-graph.h).
-    const int64_t core = std::min<int64_t>((int64_t) m.vae_cfg.decode_core_frames, 512);
+    // The VAE Chunk Size setting (req.vae_chunk) can lower it further: a
+    // 512-frame tile's ~3.2 GB compute buffer kills the engine on some Vulkan
+    // drivers (#350). The default 1024 leaves 512 in force.
+    int64_t core = std::min<int64_t>((int64_t) m.vae_cfg.decode_core_frames, 512);
+    if (req.vae_chunk > 0) {
+        core = std::min<int64_t>(core, req.vae_chunk);
+    }
     const int64_t halo = (int64_t) m.vae_cfg.decode_halo_frames;
     const int64_t n_tiles = core > 0 ? (total_frames + core - 1) / core : 1;
 

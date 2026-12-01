@@ -205,6 +205,9 @@ static std::deque<std::function<void()>> g_work_queue;
 static std::mutex                        mtx_work;
 static std::condition_variable           cv_work;
 static bool                              g_work_stop = false;
+// True while the worker runs a job. The VRAM preflight routes answer "unknown"
+// then: what is free mid-job says nothing about the next one.
+static std::atomic<bool>                 g_work_busy{ false };
 
 static void work_push(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(mtx_work);
@@ -226,7 +229,9 @@ static void worker_main() {
             fn = std::move(g_work_queue.front());
             g_work_queue.pop_front();
         }
+        g_work_busy = true;
         fn();
+        g_work_busy = false;
     }
 }
 
@@ -273,7 +278,7 @@ static AceSynthParams      g_synth_params;
 static AceUnderstandParams g_und_params;
 
 // limits
-static int  g_max_batch   = 1;
+static int  g_max_batch   = 4;  // LM KV is sized per job, so batch-1 jobs pay nothing for this
 static int  g_mp3_kbps    = 128;
 static bool g_keep_loaded = false;
 // True only when --keep-loaded was on the command line — that co-residency is
@@ -1122,8 +1127,23 @@ static std::string resolve_lm_adapter_path(const std::string & name_or_path) {
     return "";
 }
 
+// The LM's KV size is part of its store key, so under --keep-loaded a job with
+// another batch size would load a second copy beside the resident one. Drop
+// the resident LM first. Workers run one at a time, so a plain static is safe.
+static int g_lm_resident_batch = 1;
+static void lm_fit_resident_kv(int batch) {
+    if (g_keep_loaded && batch != g_lm_resident_batch) {
+        fprintf(stderr, "[Server] LM KV batch %d -> %d, evicting the resident LM\n", g_lm_resident_batch, batch);
+        store_evict_lm(g_store);
+    }
+    g_lm_resident_batch = batch;
+}
+
 // LM worker: generates metadata + lyrics + codes, stores JSON result in job.
-static void lm_worker(std::shared_ptr<Job> job, AceRequest ace_req, int lm_batch_size, int mode) {
+// `more` holds the other requests of a mixed batch (POST /lm with an array);
+// lm_batch_size is then the songs across all of them.
+static void lm_worker(std::shared_ptr<Job> job, AceRequest ace_req, int lm_batch_size, int mode,
+                      std::vector<AceRequest> more = {}) {
     if (job->cancel.load()) {
         job_set_phase(*job, JobPhase::CANCELLED);
         job->status.store(3);
@@ -1141,6 +1161,11 @@ static void lm_worker(std::shared_ptr<Job> job, AceRequest ace_req, int lm_batch
     }
     AceLmParams p = g_lm_params;
     p.model_path  = entry->path.c_str();
+    // KV sized to this job, not to --max-batch: two sets per song (CFG) at
+    // about 1.2 GB each on the 4B LM. A batch-1 job keeps the key and the
+    // VRAM it always had, and still shares its LM with /understand.
+    p.max_batch   = lm_batch_size;
+    lm_fit_resident_kv(lm_batch_size);
 
     // Planner-LM runtime LoRA (local HOT-Step feature)
     std::string lm_adapter_path;
@@ -1187,8 +1212,21 @@ static void lm_worker(std::shared_ptr<Job> job, AceRequest ace_req, int lm_batch
     }
     request_resolve_lm_seed(&ace_req);
     std::vector<AceRequest> out(lm_batch_size);
-    int rc = ace_lm_generate(ctx, &ace_req, lm_batch_size, out.data(), NULL, NULL, server_cancel_job,
+    int                     rc;
+    if (more.empty()) {
+        rc = ace_lm_generate(ctx, &ace_req, lm_batch_size, out.data(), NULL, NULL, server_cancel_job,
                              (void *) &job->cancel, mode);
+    } else {
+        more.insert(more.begin(), ace_req);
+        for (size_t i = 1; i < more.size(); i++) {
+            if (more[i].lm_seed < 0) {
+                more[i].lm_seed = more[i].seed;
+            }
+            request_resolve_lm_seed(&more[i]);
+        }
+        rc = ace_lm_generate_multi(ctx, more.data(), (int) more.size(), out.data(), server_cancel_job,
+                                   (void *) &job->cancel);
+    }
     ace_lm_free(ctx);
 
     if (rc != 0) {
@@ -1223,6 +1261,49 @@ static void lm_worker(std::shared_ptr<Job> job, AceRequest ace_req, int lm_batch
     fprintf(stderr, "[Server] Job %s done (LM, %d results)\n", job->id.c_str(), lm_batch_size);
 }
 
+// POST /lm with a JSON array: requests from several jobs in one LM pass
+// (generate mode only). Each must agree on the LM and its sampling settings
+// and carry no audio_codes; the songs across them (lm_batch_size each) must
+// fit --max-batch. The result is one array, in request order.
+static void handle_lm_mixed(const httplib::Request & req, httplib::Response & res) {
+    std::vector<AceRequest> reqs;
+    if (!request_parse_json_array(req.body.c_str(), &reqs)) {
+        json_error(res, 400, "Invalid JSON");
+        return;
+    }
+    int songs = 0;
+    for (size_t i = 0; i < reqs.size(); i++) {
+        const AceRequest & r = reqs[i];
+        if (r.caption.empty() || !r.audio_codes.empty() || r.lm_mode != LM_MODE_NAME_GENERATE) {
+            json_error(res, 400, "Mixed LM batch: each request needs a caption, no audio_codes and lm_mode generate");
+            return;
+        }
+        if (const char * f = ace_lm_batch_mismatch(&reqs[0], &r)) {
+            json_error(res, 400, (std::string("Mixed LM batch: requests differ in ") + f).c_str());
+            return;
+        }
+        // Check each count before adding it, so no sum can overflow past the cap.
+        int n = r.lm_batch_size < 1 ? 1 : r.lm_batch_size;
+        if (n > g_max_batch - songs) {
+            songs = g_max_batch + 1;
+            break;
+        }
+        songs += n;
+    }
+    if (songs > g_max_batch) {
+        json_error(res, 400, ("Mixed LM batch: the songs exceed --max-batch " + std::to_string(g_max_batch)).c_str());
+        return;
+    }
+
+    auto job = job_create();
+    fprintf(stderr, "[Server] Job %s created (LM, mixed batch of %zu requests, %d songs)%s\n", job->id.c_str(),
+            reqs.size(), songs, g_keep_loaded ? " [keep-loaded]" : "");
+    AceRequest              lead = reqs[0];
+    std::vector<AceRequest> more(reqs.begin() + 1, reqs.end());
+    work_push([job, lead, songs, more]() { lm_worker(job, lead, songs, LM_MODE_GENERATE, more); });
+    res.set_content("{\"id\":\"" + job->id + "\"}", "application/json");
+}
+
 // POST /lm
 // accepts: AceRequest JSON (lm_mode in the body selects the generation mode).
 // returns: JSON {"id":"N"} immediately. result is a JSON array of enriched
@@ -1246,6 +1327,13 @@ static void handle_lm(const httplib::Request & req, httplib::Response & res) {
         g_keep_loaded = true;
         store_set_policy(g_store, EVICT_NEVER);
         fprintf(stderr, "[Server] Co-resident mode activated (from /lm)\n");
+    }
+
+    // An array is a mixed batch: other jobs' songs share this LM pass.
+    size_t first = req.body.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && req.body[first] == '[') {
+        handle_lm_mixed(req, res);
+        return;
     }
 
     // parse request
@@ -1278,6 +1366,7 @@ static void handle_lm(const httplib::Request & req, httplib::Response & res) {
         lm_batch_size = 1;
     }
     if (lm_batch_size > g_max_batch) {
+        fprintf(stderr, "[Server] lm_batch_size %d capped to --max-batch %d\n", lm_batch_size, g_max_batch);
         lm_batch_size = g_max_batch;
     }
 
@@ -2206,6 +2295,7 @@ static void understand_worker(std::shared_ptr<Job> job, AceRequest ace_req, floa
     AceUnderstandParams p = g_und_params;
     p.model_path          = lm_entry->path.c_str();
     p.dit_path            = dit->path.c_str();
+    lm_fit_resident_kv(p.max_batch);
 
     AceUnderstand * ctx = ace_understand_load(g_store, &p);
     if (!ctx) {
@@ -3419,7 +3509,7 @@ int main(int argc, char ** argv) {
     g_und_params.use_fa      = g_lm_params.use_fa;
     g_und_params.use_fsm     = g_lm_params.use_fsm;
     g_und_params.max_seq     = g_lm_params.max_seq;         // must match ace_lm: part of the LM ModelKey
-    g_und_params.max_batch   = g_lm_params.max_batch;       // must match ace_lm: part of the LM ModelKey
+    g_und_params.max_batch   = 1;  // matches a batch-1 /lm job's LM ModelKey (lm_worker sizes KV per job)
     g_und_params.vae_chunk   = g_synth_params.vae_chunk;    // share --vae-chunk with /synth
     g_und_params.vae_overlap = g_synth_params.vae_overlap;  // share --vae-overlap with /synth
     if (have_vae) {
@@ -3578,6 +3668,17 @@ int main(int argc, char ** argv) {
     // HOT-STEP: HeartMuLa backend, /heartmula/* (engine/docs/HEARTMULA_CONTRACT.md).
     // Progress, result and cancel ride the shared /job routes like YuE2.
     heartmula_register_routes(svr, models_dir);
+    // POST /mm3/preflight counts what Node frees before an MM3 render (the other
+    // families' idle weights); those globals only exist from here on.
+    g_mm3_preflight_others = []() -> uint64_t {
+        uint64_t b = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_hm.mtx);
+            b += g_hm.resident_bytes;
+        }
+        std::unique_lock<std::mutex> y(g_yue2_mutex, std::try_to_lock);  // held for a whole YuE2 job
+        return b + (y.owns_lock() ? yue2_vram_bytes(g_yue2) : 0);
+    };
 
     // HOT-STEP: GET /vram — GPU memory usage (CUDA only)
     svr.Get("/vram", [](const httplib::Request &, httplib::Response & res) {

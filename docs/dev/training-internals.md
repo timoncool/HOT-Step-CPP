@@ -126,6 +126,11 @@ shell owns layout and selection; each plug-in owns its parameters and
 serialization, and server validation stays authoritative. This is not a generic
 form engine.
 
+MM3 status and train requests that omit the base use the recipe's Q8_0 LM
+when installed, then fall back to the first installed base in the picker.
+When Q8_0 is missing, the start and resume routes omit automatic previews
+from the queued job and record a warning if previews were requested.
+
 The preview view is shared. `TrainingPreviewPanel.tsx` holds the settings
 block, field, checkpoint card and take rows (presentation only, no server
 state). YuE2's ladder, MM3's ladder and the SA3 card all draw it and keep their
@@ -462,12 +467,14 @@ cursor. The timing weight is configurable and recorded with the run.
 Checkpoint previews select the AR adapter at `preview.arScale`, default 0.6, and the NAR adapter at 1.0. The joint form and batch ladder defaults carry the same AR scale. Manual renders accept `arScale`, falling back to the run's saved preview scale and then 0.6. Baseline previews select no adapters. Previews decode with the VAE picked in YuE2 mode, and every render request names it in `vae_variant`: the engine decodes a `/yue2/synth` request without that field on Standard, whatever select-model or warm made resident.
 
 Checkpoint previews are optional. The route leaves them off when a request omits
-the `preview` block; the joint card sends the parallel ladder block above (one
-300 s take per checkpoint, 12 decoder steps). Without a picked `previewSongId` they
-use the prepared dataset's first sung track, with a fixed default seed of 424242.
-Preview duration is bounded to 8 to 360 seconds (default 90), and
-`previewMaxFrames` (default 2250, at most 9000) caps the semantic frames. Reaching
-that cap is a preview limit, not a natural ending. Preview audio is stored with the run
+the `preview` block. The joint card requests one full-song draft take per
+checkpoint in parallel, with 12 decoder steps and a fixed seed of 424242.
+Without a picked `previewSongId`, the first sung track provides the caption.
+Artist and baseline-only renders supply a lead sheet and use the composer's
+normal limit so a length cap cannot hide runaway takes. Optional baseline and
+control takes render without a supplied sheet and use `previewMaxFrames`
+(default 2250, at most 9000), derived from Comparison preview seconds on the card.
+Preview audio is stored with the run
 and remains playable after reopening it. Native AR and NAR exports from the
 same checkpoint should be selected together; their generation strengths remain
 independent and default to 1/1.
@@ -540,6 +547,24 @@ contains the required weights; Legacy remains available on its supported backend
 
 ### Live interval edits (GH #307, 2026-10-23)
 
+Joint previews reserve `runOnGpuLane` around the complete selection, render,
+unload and restore transaction. Exclusive reservations wait for YuE2 jobs
+that released their generation lease early to drain. Nested preview calls
+reuse the caller's lease.
+
+A plain indexed resume restores the budget and preview cadence from the run
+record. It may extend the budget but cannot silently shrink it. `.params.json`
+contains live pacing overrides, not the full recipe. New live edits also save
+`preview_every`, so a restart can recover that cadence. The next segment carries
+the saved revision to avoid replaying an old absolute `pause_at`.
+
+Only a checkpoint inside the indexed root with matching run identity, dataset
+and valid saved pacing may reuse that root. Resumes add a fresh numbered segment
+after all existing segment names. The catalogue keeps its original run ID and
+creation time; live-job checks and interval edits also accept that ID. Earlier
+checkpoints, preview files and logs remain in place. Refinements and unverified
+manual resumes retain separate output folders.
+
 `PATCH /datasets/:id/yue2-joint-runs/:jobId/params` with `{ saveEvery?, previewEvery? }`
 (whole numbers from 1 to the step cap) calls `updateYue2JointParams`. It changes the job's
 options, so later segments start with the new `--save-every` and preview cadence, and writes
@@ -601,9 +626,16 @@ It is opt-in: the route only acts when a fresh base-matched request sets
 
 With it on, `POST /datasets/:id/yue2-joint-train` calls `ensureDatasetProfile`
 (reuses the saved profile when it covers the same audio files) and
-`calibrateYue2Length(minutes, steps, saveEvery)`: both are scaled by
-`minutes / 45`, clamped to 0.6-2, so the rung count stays the same. This runs
-before `applyBaseMatchedRecipe`, so warmup follows the new step count. The result
+`calibrateYue2Length` scales the update budget by `minutes / 45`, clamped to
+0.6-2. When the request marks `saveEveryIsDefault: true` or omits the interval,
+the same factor scales the checkpoint interval and the budget rounds to a
+checkpoint boundary. An explicitly supplied interval stays as entered.
+Preview pauses that track the checkpoint cadence follow the resulting interval.
+The card estimates the count from the matching dataset profile or audio metadata.
+The server uses the dataset profile for the run. Songs per update is outside this duration rule, so
+the rule can yield different effective epoch counts at different batch sizes.
+
+Calibration runs before `applyBaseMatchedRecipe`, so warmup follows the new step count. The result
 is stored as `calibration` in the run options, is logged at job start, and goes
 into each rung score's settings snapshot (which now also records `method` and
 `gradAccum`). The handler is async for this.
@@ -758,6 +790,20 @@ has at least one `.mm3.txt`, then the push, then `POST /api/training/mm3-batch` 
 worker. A dispatch or a worker batch of the other family is never joined. The pushed
 manifest keeps this machine's absolute `audio_path`s; `pm_resolve_audio` in
 `preprocess-io.h` falls back to the file beside the manifest.
+
+Before a new MM3 LM job is queued, the worker checks the longest training window
+against the GPU selected for the trainer. It can shorten the window and eval
+crop together, keeping the original track exclusion threshold. The run's
+`hotstep-run.json` records the effective options and the reason, which also
+appears in the training log. Resume replays the recorded window.
+
+An MM3 batch records each album's training run name in its snapshot. On resume,
+it checks that run's progress, skips training at the step cap, and calls
+`mm3-resume-lm` at the saved optimizer step when state is available. Older
+snapshots can recover the run name from the interrupted job's trainer log.
+The resume route resolves the current dataset's cache using the code variant
+recorded by the run. For older runs with no variant on record, the request may
+set `launder: true`. A laundered run requires the laundered cache.
 
 MM3 runs need no index: a run is its folder, attributed by `hotstep-run.json`. The worker
 offers `GET /api/training/worker/mm3-mirror` (`workerMm3MirrorManifest`: runs of datasets
@@ -1389,6 +1435,8 @@ the state head + LM slices to the standard V4 GGUF).
 - ggml gap catalogue: `out_prod` F32-only upstream (the central constraint; the HOT-ggml fork's `bf16-out-prod` change, Hook 7, lets ggml-cuda's `OUT_PROD` take a BF16 `src0`), no upstream backward for flash-attn (closed 2026-09-01 by HOT-Step's own `GGML_OP_FLASH_ATTN_TRAIN`/`_BACK` ops — CPU + CUDA, GQA, additive masks, bitwise-deterministic; see `docs/dev/ggml-fork.md`) / `SET_ROWS` (KV cache) / fused swiglu; CE labels are dense one-hot; `CONCAT` has no backward (use `ACC`); rms_norm backward is wrong on **non-contiguous (permuted) inputs** — norm before permute.
 - 4B fits ~12 GB via per-layer checkpoint segments + a transient per-layer F32 window + chunked-CE head (BF16 embedding). Naive path preserved byte-identical for 0.6B/1.7B.
 - `--weights bf16` (experimental): backward surgery rewrites `out_prod(W_f32,gT)` → `mul_mat(cont(transpose(W_bf16)),g)`. **1.256× at 4B** measured; gradient cos ~0.9992 vs F32 (BF16 rounding compounds sub-linearly with depth; partly ggml-cuda's dst-BF16 rounding, only fixable by a vendor patch). When this was measured `engine/ggml` was stock upstream; it is now the HOT-ggml fork, whose changes are listed in [ggml-fork.md](ggml-fork.md).
+- **Metal: the `down_proj` input is scaled by 1/16** (`g_lm_train_down_scale` in `train/lm-graph.h`, taken from the loaded LM's `ffn_down_scale`, so 1 on every other backend and the CUDA graph is unchanged). Metal's matrix-matrix kernel stages the f32 activation as half, and the SwiGLU output passes half's 65504, so without it every Metal `train-lm` run had a NaN loss from the first step, the frozen base included (GH #394). The inference side has had the same fix since HOTSTEP-327; see [engine.md](engine.md).
+- **A non-finite loss stops the run** (both trainers): the first NaN or Inf micro-step loss is a `numerics` fatal before the optimizer step, so a NaN epoch can no longer win the best-epoch test and be exported. The train logs write NaN as `null` instead of failing to serialise.
 - `--batch` intentionally **not built** — measured amortisable overhead below the bar where it matters (4B: 9.3% < 10%); flag exits 2 citing the numbers.
 - CLI defaults (Side-Step parity, from real runs): target loss **4.0** (not 0.4!), GA 2, epochs 75, milestone step 1.0, lr 1e-4, LoRA r16/α32, AdamW. The app's own defaults (the form seed `ACE_LM_FORM_DEFAULTS` in `server/src/contracts/trainingRecipes.ts`, and the `train-lm` route fallbacks the batch pipeline's empty option bag lands on) keep target 4.0, GA 2 and lr 1e-4 but run up to 150 epochs with milestones off; the rest of the app recipe is in the next block.
 - **Staged target chain** (2026-08-29, route default): `targetLoss` is the final target, and the route prepends every rung of the 2.0 → 1.5 ladder that sits above it, one `ace-train` leg per rung chained with `--init-adapter`, so each rung restarts the optimizer state and LR schedule. At the default target 4.0 no rung applies and the run is one leg. `targetLossStages` pins the list; an explicit `initAdapter` (a resume) collapses it to the final target. The form sends `initAdapter: 'latest'` by default: the newest run of that adapter name with weights (never a `-calibrated` bake), or a fresh run when there is none.

@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { midiNotesOptions, midiJobsOptions } from '../../queries/studios/midi';
-import { queryManager } from '../../queries/invalidation';
+import { midiNotesOptions, midiJobsOptions } from '@/queries/studios/midi';
+import { queryManager } from '@/queries/invalidation';
 // MidiPlayer.tsx — live piano roll + synced playback for MIDI Studio
 //
 // Plays the ORIGINAL track (audio element) and the transcribed MIDI (WebAudio
@@ -9,52 +9,70 @@ import { queryManager } from '../../queries/invalidation';
 // notes appear on the roll (and become playable) while transcription is still
 // running; for finished jobs it loads notes.json and offers the same player.
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Radio } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
-  getMidiStreamUrl, channelLabel,
-} from '../../services/midiStudioApi';
+  getMidiStreamUrl, channelLabel, midiPhaseLabel, type MidiChannelInfo,
+} from '@/services/midiStudioApi';
 import { MidiSynth, type PlayNote } from './midiSynth';
-import { QueryError } from '../shared/QueryError';
+import { MidiProgramSelect } from './MidiTrackControls';
+import { QueryError } from '@/components/shared/feedback/QueryError';
+import { formatClock } from '@/utils/format/format';
 
 const PPS = 40;          // px per second
 const ROLL_H = 230;
 const PITCH_MIN = 21, PITCH_MAX = 108;
+/** dettato's transcriber notes, streamed before its instrument tracks exist; the final notes replace them. */
+const PROVISIONAL = 'provisional';
 
 function familyColor(family: string, alpha = 1): string {
+  if (family === PROVISIONAL) return `hsla(270, 15%, 60%, ${alpha})`;
   if (/drum/i.test(family)) return `hsla(0, 70%, 55%, ${alpha})`;
   let h = 0;
   for (let i = 0; i < family.length; i++) h = (h * 31 + family.charCodeAt(i)) % 360;
   return `hsla(${h}, 70%, 55%, ${alpha})`;
 }
 
+const trackKey = (ch: MidiChannelInfo) => ch.isDrums ? 'drums' : 'track-' + (ch.sourceProgram ?? ch.program);
+
 interface Props {
   jobId: string;
   sourceAudioUrl?: string;
   live: boolean;
+  performance?: {
+    busy: boolean;
+    onProgram: (source: number, target: number) => void;
+  };
 }
 
-export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live }) => {
+export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live, performance }) => {
   const { t } = useTranslation();
   const client = useQueryClient();
   const notesQuery = useQuery({ ...midiNotesOptions(jobId), enabled: !live });
+  const parsed = live ? undefined : notesQuery.data;
 
-  // NOTE: parent must mount this component with a key unique per (job, mode)
-  // — notes accumulate for the component's lifetime, no in-place reset.
+  // NOTE: parent must mount this component with a key unique per job. Live
+  // notes accumulate; when live turns false the finished notes (notes.json)
+  // replace them in place, so playback carries on.
   const notesRef = useRef<PlayNote[]>([]);
-  const [noteCount, setNoteCount] = useState(0);      // mirrors notesRef length -> redraw
+  const [liveNoteCount, setNoteCount] = useState(0);
   const [redraw, setRedraw] = useState(0);            // bump from event handlers
   const [isPlaying, setIsPlaying] = useState(false);
   const [crossfade, setCrossfade] = useState(50);
-  const [duration, setDuration] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(0);
   const [curTime, setCurTime] = useState(0);
-  const [frontier, setFrontier] = useState<number | null>(live ? 0 : null);
-  const [chunks, setChunks] = useState<{ done: number; total: number } | null>(null);
+  const [liveFrontier, setFrontier] = useState<number | null>(live ? 0 : null);
+  const [chunks, setChunks] = useState<{ done: number; total: number; phase?: string; sub?: number } | null>(null);
   const [liveDone, setLiveDone] = useState(!live);
-  const [families, setFamilies] = useState<string[]>([]);
+  const [liveFamilies, setFamilies] = useState<string[]>([]);
   const [muted, setMuted] = useState<Set<string>>(new Set());
   const [soloed, setSoloed] = useState<Set<string>>(new Set());
+
+  const families = useMemo(() => parsed ? parsed.channels.map(trackKey) : liveFamilies, [parsed, liveFamilies]);
+  const noteCount = parsed?.noteCount ?? liveNoteCount;
+  const duration = Math.max(audioDuration, parsed?.durationSec ?? 0);
+  const frontier = live ? liveFrontier : null;
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -100,28 +118,47 @@ export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live }) => 
     setNoteCount(notesRef.current.length);
   }, []);
 
+  // the final tracks have started to arrive: the provisional ones go, playback carries on
+  const dropProvisional = useCallback(() => {
+    notesRef.current = notesRef.current.filter(n => n.family !== PROVISIONAL);
+    synthRef.current?.setAllNotes(notesRef.current);
+    setFamilies(prev => prev.filter(f => f !== PROVISIONAL));
+    setNoteCount(notesRef.current.length);
+    setRedraw(r => r + 1);
+  }, []);
+
   // ── data source: SSE (live) or notes.json (finished) ──
   useEffect(() => {
     if (live) {
-      const open = new Map<number, { pitch: number; time: number; instrument: string }>();
+      const open = new Map<number, { pitch: number; time: number; instrument: string; velocity?: number }>();
       const es = new EventSource(getMidiStreamUrl(jobId));
       const batch: PlayNote[] = [];
+      let provisional = false;
       const flush = () => { if (batch.length) { addNotes(batch.splice(0)); } };
       const flushTimer = window.setInterval(flush, 200);
       es.onmessage = (msg) => {
         try {
           const ev = JSON.parse(msg.data);
-          if (ev.type === 'note_start') {
-            open.set(ev.index, { pitch: ev.pitch, time: ev.time, instrument: ev.instrument });
+          if (ev.type === 'provisional') {
+            provisional = true;
+            batch.push({ pitch: ev.pitch, start: ev.time, duration: Math.max(0.03, ev.end - ev.time), family: PROVISIONAL, velocity: ev.velocity });
+          } else if (ev.type === 'note_start') {
+            if (provisional) {
+              flush();
+              dropProvisional();
+              provisional = false;
+            }
+            open.set(ev.index, { pitch: ev.pitch, time: ev.time, instrument: ev.instrument, velocity: ev.velocity });
           } else if (ev.type === 'note_end') {
             const st = open.get(ev.index);
             if (st) {
               open.delete(ev.index);
-              batch.push({ pitch: st.pitch, start: st.time, duration: Math.max(0.03, ev.time - st.time), family: st.instrument });
+              batch.push({ pitch: st.pitch, start: st.time, duration: Math.max(0.03, ev.time - st.time), family: st.instrument, velocity: st.velocity });
             }
           } else if (ev.type === 'progress') {
-            setChunks({ done: ev.completed, total: ev.total });
-            setFrontier(ev.completed * 5.0);
+            setChunks({ done: ev.completed, total: ev.total, phase: ev.phase, sub: ev.sub });
+            // dettato reports audio seconds; MuScriptor's chunks are 5 s each
+            setFrontier(typeof ev.seconds === 'number' ? ev.seconds : ev.completed * 5.0);
           } else if (ev.type === 'status') {
             void queryManager.invalidate(client, midiJobsOptions().queryKey);
             void queryManager.invalidate(client, midiNotesOptions(jobId).queryKey);
@@ -142,22 +179,21 @@ export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live }) => 
 
   // ── audio element wiring (original track = master clock) ──
   useEffect(() => {
-    const parsed = notesQuery.data;
-    if (live || !parsed) return;
-    const label = new Map(parsed.channels.map(ch => [ch.channel, channelLabel(ch)]));
-    const notes = parsed.notes.map(n => ({ pitch: n.pitch, start: n.start, duration: n.duration,
-      family: label.get(n.channel) || `ch${n.channel}` }));
-    notesRef.current = [];
-    synthRef.current?.setAllNotes([]);
-    setFamilies([]);
-    addNotes(notes);
-    setDuration(d => Math.max(d, parsed.durationSec));
-  }, [notesQuery.data, live, addNotes]);
+    if (!parsed) return;
+    const channels = new Map(parsed.channels.map(ch => [ch.channel, ch]));
+    const notes = parsed.notes.map(n => {
+      const ch = channels.get(n.channel);
+      return { pitch: n.pitch, start: n.start, duration: n.duration, velocity: n.velocity,
+        program: ch?.program, voice: ch && channelLabel(ch), family: ch ? trackKey(ch) : `ch${n.channel}` };
+    });
+    notesRef.current = notes;
+    synthRef.current?.setAllNotes(notes);
+  }, [parsed]);
 
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !sourceAudioUrl) return;
-    const onMeta = () => setDuration(d => Math.max(d, el.duration || 0));
+    const onMeta = () => setAudioDuration(el.duration || 0);
     const onEnd = () => setIsPlaying(false);
     el.addEventListener('loadedmetadata', onMeta);
     el.addEventListener('ended', onEnd);
@@ -294,7 +330,8 @@ export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live }) => 
     return () => cancelAnimationFrame(rafRef.current);
   }, [isPlaying, draw]);
 
-  const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  const fmt = (s: number) => formatClock(s);
+  const tracks = parsed?.channels ?? [];
 
   return (
     <div className="mt-3">
@@ -336,7 +373,7 @@ export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live }) => 
         {live && !liveDone && chunks && (
           <span className="flex items-center gap-1.5 text-[11px] text-purple-500 dark:text-purple-400">
             <Radio size={11} className="animate-pulse" />
-            {t('midiStudio.player.liveChunk', { done: chunks.done, total: chunks.total })}
+            {midiPhaseLabel(t, chunks.phase, chunks.sub) ?? t('midiStudio.player.liveChunk', { done: chunks.done, total: chunks.total })}
           </span>
         )}
         <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
@@ -346,22 +383,30 @@ export const MidiPlayer: React.FC<Props> = ({ jobId, sourceAudioUrl, live }) => 
 
       {/* legend + per-track mute/solo (affects the MIDI side only) */}
       {families.length > 0 && (
-        <div className="flex flex-wrap gap-x-2 gap-y-1 mb-1.5">
+        <div className="flex flex-col gap-1 mb-2">
           {families.map(f => {
+            const track = tracks.find(ch => trackKey(ch) === f);
             const isMuted = muted.has(f);
             const isSolo = soloed.has(f);
             const audible = soloed.size > 0 ? isSolo : !isMuted;
             return (
               <span
                 key={f}
-                className={`flex items-center gap-1.5 text-[11px] rounded-md px-1.5 py-0.5 border transition-colors ${
+                className={`flex flex-wrap items-center gap-2 text-[11px] rounded-md px-2 py-1 border transition-colors ${
                   isSolo
                     ? 'border-purple-500/60 bg-purple-500/10 text-zinc-800 dark:text-zinc-200'
                     : 'border-transparent text-zinc-600 dark:text-zinc-400'
                 } ${audible ? '' : 'opacity-45'}`}
               >
                 <span className="w-2.5 h-2.5 rounded-sm inline-block flex-shrink-0" style={{ backgroundColor: familyColor(f) }} />
-                <span className={isMuted && soloed.size === 0 ? 'line-through' : ''}>{f.replace(/_/g, ' ')}</span>
+                <span className={isMuted && soloed.size === 0 ? 'line-through' : ''}>
+                  {track ? channelLabel(track) : f === PROVISIONAL ? t('midiStudio.player.provisional') : f.replace(/_/g, ' ')}
+                </span>
+                {track && <span className="text-zinc-400 dark:text-zinc-500">{t('midiStudio.player.noteCount', { count: track.noteCount })}</span>}
+                {track && !track.isDrums && performance && track.program <= 127 && (
+                  <MidiProgramSelect value={track.program} disabled={performance.busy}
+                    onChange={program => performance.onProgram(track.sourceProgram ?? track.program, program)} />
+                )}
                 <button
                   onClick={() => toggleMute(f)}
                   title={t('midiStudio.player.mute')}

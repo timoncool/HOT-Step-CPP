@@ -27,9 +27,11 @@ Track length under six minutes. The recipe trains every track as one whole seque
 
 How many tracks: the app warns below 10. Between 10 and 20 tracks, size showed no reliable effect on the result. Hold-out evaluation is skipped below 6 songs.
 
+Install a planner LM and `mm3-depth-f16.gguf`. Training Studio defaults to Q8_0 when installed and offers the other installed bases. If BF16 is your only planner LM, you can train on it without installing Q8_0. If you request checkpoint previews without Q8_0, training continues with a warning in the job log and saves the checkpoints for later audition.
+
 ### Cover-laundered codes for dense mixes
 
-If the vocal sits buried in a dense mix, tick "Cover-launder the codes (dense mixes)" on the Codes card. It renders each track back through the model before encoding, which puts the vocal where the codes can carry it. The result goes to a separate cache, and the train form then offers "Train on cover-laundered codes". It runs at about 1.4 times real time per track, once per dataset, and needs the rec7 encoder model installed. On one dense-mix album the laundered adapter won an A/B on every axis. It is unmeasured on sparse or acoustic material, so do not use it by default.
+If the vocal sits buried in a dense mix, tick "Cover-launder the codes (dense mixes)" on the Codes card. It renders each track back through the model before encoding, which puts the vocal where the codes can carry it. The result goes to a separate cache, and the train form then offers "Train on cover-laundered codes". It runs at about 1.4 times real time per track, once per dataset, and needs the rec7 encoder and Q8_0 LM installed. On one dense-mix album the laundered adapter won an A/B on every axis. It is unmeasured on sparse or acoustic material, so do not use it by default.
 
 ## Recommended settings
 
@@ -79,7 +81,9 @@ Measured on an RTX 5090 at rank 128: whole-song training peaks at about 29 GB an
 
 The form estimates the peak for your card and tells you whether it fits, is tight, or is over. Close to the limit, Windows spills into shared memory and steps take several times longer. On a 24 GB card, the levers are a lower rank or turning the acoustic loss off, and neither has been heard under the whole-song recipe. The app's own floor is roughly 11 GB at the smallest usable settings.
 
-When a run would not fit the card it trains on, the trainer keeps the recipe and moves the per-layer activation checkpoints into system RAM instead (`--ckpt-offload on`), about 4.5 GB for a 290 s track. The trained weights are the same; each step copies those checkpoints over PCIe twice. The app decides this when training starts, from the same estimate and the card's own size, so it works the same on a training worker; the training log names it.
+When a run would not fit the card it trains on, the trainer keeps the recipe and moves the per-layer activation checkpoints into system RAM instead (`--ckpt-offload on`), about 4.5 GB for a 290 s track. The trained weights are the same; each step copies those checkpoints over PCIe twice. The app decides this when training starts, from the same estimate and the card's own size,. The training log names it.
+
+A training worker first checks the window against its own GPU. If the window is too long, it can shorten it and crop eligible tracks that exceed the new window. The original exclusion threshold still applies. The measured limit for the default Fast recipe on a 24 GiB worker is 3000 frames (120 s). The training log and run record show the chosen window and why it changed. Continuing an existing run reuses its recorded window.
 
 Measured with the Fast recipe at rank 128 on an album whose longest track is 290 s. On an RTX 5090, 6 steps with and without it gave the same losses to every printed digit, 7 GB less memory and 3.7 % more time. On an RTX 4090 (24 GB) the run used 22.2 GB and averaged 5.4 s per step; without it the same album filled the card, spilled into shared memory and took 40 to 90 s per step. The memory model puts a track near the 360 s limit at about 1 GB more, which the 4090 had free; that case is not measured.
 

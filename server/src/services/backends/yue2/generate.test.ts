@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { releaseYue2RenderLane, jobCover, mapYue2Params, planYue2Jobs, waitYue2PlanJob, Yue2PlanStuckError, yue2PlanMode, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
+import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, waitYue2PlanJob, Yue2PlanStuckError, yue2MovesMelody, yue2PlanMode, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
+import { classifyYue2Score } from './scoreHealth.js';
 import { yue2Seed, yue2SeedPlus } from './client.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import type { Yue2PersistedSelection } from './index.js';
@@ -18,6 +19,13 @@ function fakeJob(envelopeOptions: Record<string, unknown> | undefined, params: R
     params,
   } as unknown as GenerationJob;
 }
+
+test('cover melody provenance reaches score health from the captured envelope', () => {
+  const captured = jobCover(fakeJob({ yue2Cover: { sourceId: 'source', melodyFromInstrument: true }, yue2Abc: 'X:1' }, {}));
+  const health = classifyYue2Score('X:1\nM:4/4\nL:1/4\nK:C\nV: Vocal\nC4|');
+  assert.match(coverScoreHealth(health, captured?.cover).reason, /melody from the instrument part/);
+  assert.strictEqual(coverScoreHealth(health, { sourceId: 'source' }), health);
+});
 
 test('jobCover reads the ABC from the envelope, not from job.params', () => {
   const job = fakeJob(
@@ -621,4 +629,15 @@ test('review: a non-success cancel response must be named in the stuck-planner e
   });
   const ac = new AbortController(); ac.abort();
   await assert.rejects(waitYue2PlanJob('p1', { ...fast, signal: ac.signal }), /cancel request failed.*500/);
+});
+
+// #401: an LM adapter learned its instrumentals with the melody on Vocal.
+test('instrumental melody moves to Ins only without an adapter unless forced', () => {
+  assert.equal(yue2MovesMelody({}, false), true);
+  assert.equal(yue2MovesMelody({}, true), false);
+  assert.equal(yue2MovesMelody({ yue2InstrumentalMelody: 'move' }, true), true);
+  assert.equal(yue2MovesMelody({ yue2InstrumentalMelody: 'keep' }, false), false);
+  assert.equal(yue2MovesMelody({ yue2InstrumentalMode: 'resting' }, true), true);   // Cover Studio's instrumentalise
+  assert.match(mapYue2Params({ caption: 'folk', yue2Abc: abc }, pick).req.abc!, /V: Vocal\nZ\|/);
+  assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: abc, yue2InstrumentalMelody: 'keep' }, pick).req.abc, abc);
 });

@@ -1,4 +1,5 @@
 import { apiClient, type ReadOptions } from './httpClient';
+import type { TFunction } from 'i18next';
 // midiStudioApi.ts — API client for MIDI Studio (audio → MIDI transcription)
 //
 // Communicates with Node server /api/midi-studio endpoints, which run the
@@ -11,6 +12,15 @@ const P = '/midi-studio';
 // ── Types ────────────────────────────────────────────────────────────────
 
 export type MuscriptorModel = 'small' | 'medium' | 'large';
+/** What MIDI Studio can transcribe with: a MuScriptor size, or dettato (four folders, one download). */
+export type MidiModel = MuscriptorModel | 'dettato';
+/** dettato's four weight folders; its repairer is needed only while the Evidence repairer switch is on. */
+export const DETTATO_PARTS = ['dettato', 'dettato-evidence', 'dettato-grouper', 'dettato-drums'] as const;
+export type DettatoPart = typeof DETTATO_PARTS[number];
+/** The status key holding each part's own state. 'dettato' itself is the total of all four. */
+export const DETTATO_PART_STATUS_KEY: Record<DettatoPart, string> = {
+  dettato: 'dettato-transcriber', 'dettato-evidence': 'dettato-evidence', 'dettato-grouper': 'dettato-grouper', 'dettato-drums': 'dettato-drums',
+};
 
 export interface ModelState {
   downloaded: boolean;
@@ -25,17 +35,25 @@ export interface ModelState {
 /** Beat This! weights: tempo, time signature and bar lines for the MIDI */
 export const BEAT_MODEL = 'beat-this';
 
+/** dettato can transcribe when the folders this run reads are there: the repairer's only while its switch is on. */
+export function dettatoReady(models: Record<string, { downloaded: boolean } | undefined> | undefined, repair: boolean): boolean {
+  return DETTATO_PARTS.every(p => (!repair && p === 'dettato-evidence') || !!models?.[DETTATO_PART_STATUS_KEY[p]]?.downloaded);
+}
+
 export interface MidiStudioStatus {
   /** ace-midi engine binary present next to ace-server */
   engineAvailable: boolean;
   hfTokenSet: boolean;
-  models: Record<MuscriptorModel | typeof BEAT_MODEL, ModelState>;
+  models: Record<string, ModelState>;
 }
 
 export interface MidiJobProgress {
   status: 'queued' | 'transcribing' | 'done' | 'failed' | 'cancelled';
   chunksDone?: number;
   chunksTotal?: number;
+  /** dettato's stage: transcribe, repair, group, drums or done */
+  phase?: string;
+  sub?: number;
   noteCount?: number;
   error?: string;
   gated?: boolean;
@@ -49,7 +67,7 @@ export interface MidiJobSummary {
   /** URL of the original audio (for synced playback in the player) */
   sourceAudioUrl?: string;
   songId?: string;
-  model: MuscriptorModel;
+  model: MidiModel;
   noteCount: number;
   durationSec: number;
   createdAt: string;
@@ -61,8 +79,21 @@ export interface MidiJobSummary {
   /** chunk progress — present on in-flight jobs */
   chunksDone?: number;
   chunksTotal?: number;
+  phase?: string;
+  /** progress inside the current step, 0 to 1 */
+  sub?: number;
   /** options the MIDI was last re-exported with */
   exportOptions?: MidiExportOptions;
+}
+
+/** Both the live player and the polled job list display the engine's current phase. */
+export function midiPhaseLabel(t: TFunction, phase?: string, sub?: number): string | undefined {
+  switch (phase) {
+    case 'repair': return t('midiStudio.statusRepairing');
+    case 'group': return t('midiStudio.statusGrouping');
+    case 'drums': return sub == null ? t('midiStudio.statusDrums')
+      : t('midiStudio.drumProgress', { percent: Math.round(sub * 100) });
+  }
 }
 
 /**
@@ -89,6 +120,7 @@ export interface MidiNote {
 export interface MidiChannelInfo {
   channel: number;
   program: number;
+  sourceProgram?: number;
   isDrums: boolean;
   noteCount: number;
 }
@@ -96,11 +128,12 @@ export interface MidiChannelInfo {
 /** The grid a tempo-aware MIDI was written on; times are seconds of the audio. */
 export interface MidiGrid {
   bpm: number;
-  /** 0 when the meter was unclear and no time signature was written */
+  /** 0 for older exports without a time signature or when beat tracking failed */
   beatsPerBar: number;
   /** false: the MIDI follows the performance with a tempo map */
   steady: boolean;
   onsetDelay: number;
+  firstDownbeat?: number;
   subdivision: number;
   audioShift: number;
   beats: number[];
@@ -119,6 +152,8 @@ export interface MidiExportOptions {
   strength?: number;
   fillGaps?: number;
   trimLeadingBars?: boolean;
+  fullVelocity?: boolean;
+  programOverrides?: Record<number, number>;
 }
 
 export interface ParsedMidi {
@@ -134,9 +169,12 @@ export interface TranscribeParams {
   sourceAudioUrl: string;
   sourceFileName: string;
   songId?: string;
-  model: MuscriptorModel;
+  model: MidiModel;
   /** speculative decoding (large only; the server defaults it on) */
   speculative?: boolean;
+  /** dettato only: run the evidence repairer (the server defaults it on) */
+  repair?: boolean;
+  electricGuitarProgram?: number;
 }
 
 // ── API Functions ────────────────────────────────────────────────────────
@@ -154,7 +192,7 @@ export async function saveHfToken(token: string): Promise<void> {
 
 /** Begin downloading a model's gated weights. Poll getMidiStatus() for progress.
  *  Silent: MidiStudio renders failures itself (its inline error line). */
-export async function startModelDownload(model: MuscriptorModel | typeof BEAT_MODEL): Promise<void> {
+export async function startModelDownload(model: MidiModel | typeof BEAT_MODEL): Promise<void> {
   await apiClient.post(`${P}/models/${model}/download`, undefined, { silent: true });
 }
 

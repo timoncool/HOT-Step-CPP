@@ -539,6 +539,10 @@ link_ggml_backends(quantize)
 add_executable(neural-codec tools/neural-codec.cpp)
 link_ggml_backends(neural-codec)
 
+add_executable(dettato-grouper-decode-test tools/dettato-grouper-decode-test.cpp)
+target_include_directories(dettato-grouper-decode-test PRIVATE src)
+target_link_libraries(dettato-grouper-decode-test PRIVATE yyjson)
+
 # sa3-ggml-test: parity tests for the StableStep GGML SA3 modules vs goldens
 add_executable(sa3-ggml-test tools/sa3-ggml-test.cpp)
 target_link_libraries(sa3-ggml-test PRIVATE yyjson)
@@ -821,10 +825,44 @@ link_ggml_backends(bs-roformer-test)
 add_executable(mdx23c-test tools/mdx23c-test.cpp)
 link_ggml_backends(mdx23c-test)
 
+# dettato-drums-test: validate the drum stage against the Python oracle.
+add_executable(dettato-drums-test tools/dettato-drums-test.cpp)
+target_link_libraries(dettato-drums-test PRIVATE yyjson)
+link_ggml_backends(dettato-drums-test)
+
+# dettato-repairer-test: validate the evidence repairer against the Python oracle's repairer captures.
+add_executable(dettato-repairer-test tools/dettato-repairer-test.cpp)
+target_link_libraries(dettato-repairer-test PRIVATE yyjson)
+link_ggml_backends(dettato-repairer-test)
+
+# dettato-grouper-test: validate the grouper (features, network, decode) against the oracle and its exact-PCEN reference.
+add_executable(dettato-grouper-test tools/dettato-grouper-test.cpp)
+target_include_directories(dettato-grouper-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/pocketfft)
+target_link_libraries(dettato-grouper-test PRIVATE yyjson)
+link_ggml_backends(dettato-grouper-test)
+
 # ace-midi: MuScriptor audio->MIDI transcription (GGML port, in development —
 # docs/plans/muscriptor-cpp-port.md). Standalone tool, no acestep-core needed.
+# libsoxr 0.1.3-14-ga66f3ee (LGPL-2.1, vendor/soxr): the resampler upstream dettato reads its 16 kHz audio through
+# (python-soxr 1.0.0), built with python-soxr's options; HQ only needs the float32 engines (soxr-config.h).
+set(SOXR_SRC soxr data-io dbesi0 filter fft4g64 cr cr32 fft4g32 cr32s pffft32s util32s)
+list(TRANSFORM SOXR_SRC PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/vendor/soxr/src/)
+list(TRANSFORM SOXR_SRC APPEND .c)
+add_library(soxr STATIC ${SOXR_SRC})
+target_include_directories(soxr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/soxr/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/soxr)
+target_compile_definitions(soxr PRIVATE SOXR_LIB $<$<C_COMPILER_ID:MSVC>:_USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS>)
+set_target_properties(soxr PROPERTIES C_STANDARD 99 C_EXTENSIONS ON)
+if(MSVC)
+    target_compile_options(soxr PRIVATE /W0)
+else()
+    target_compile_options(soxr PRIVATE -w)
+    target_link_libraries(soxr PRIVATE m)
+endif()
+
 add_executable(ace-midi tools/ace-midi.cpp)
 link_ggml_backends(ace-midi)
+target_include_directories(ace-midi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/pocketfft)  # dettato grouper's PCEN
+target_link_libraries(ace-midi PRIVATE soxr)  # dettato's 16 kHz input
 # --abc-out renders through SheetSage2's notation headers, whose event code uses yyjson
 target_link_libraries(ace-midi PRIVATE yyjson)
 
@@ -1039,6 +1077,10 @@ if(BUILD_TESTING)
     add_executable(test-monitor-chain tests/test-monitor-chain.cpp)
     add_test(NAME monitor-chain COMMAND test-monitor-chain)
 
+    # wav.h reader: PCM 16/24/32 and float32, classic and EXTENSIBLE headers.
+    add_executable(wav-read-test tests/test-wav-read.cpp)
+    add_test(NAME wav-read COMMAND wav-read-test)
+
     add_executable(yue2-lyrics-instrumental-test tests/test-yue2-lyrics-instrumental.cpp)
     add_test(NAME yue2-lyrics-instrumental COMMAND yue2-lyrics-instrumental-test)
 
@@ -1100,6 +1142,13 @@ if(BUILD_TESTING)
     target_link_libraries(yue2-recompose-test PRIVATE yyjson luajit)
     link_ggml_backends(yue2-recompose-test)
     add_test(NAME yue2-recompose COMMAND yue2-recompose-test)
+
+    # A semantic draw outside the codec range ends the stream (#367). No GPU, no models.
+    add_executable(yue2-semantic-draw-test tools/yue2-semantic-draw-test.cpp)
+    target_include_directories(yue2-semantic-draw-test PRIVATE src)
+    target_link_libraries(yue2-semantic-draw-test PRIVATE yyjson luajit)
+    link_ggml_backends(yue2-semantic-draw-test)
+    add_test(NAME yue2-semantic-draw COMMAND yue2-semantic-draw-test)
 
     # plan_continue: request parse, section stop rule, tokenizer prefix
     # property. No GPU, no model; the tokenizer part needs YUE2_TOKENIZER_DIR

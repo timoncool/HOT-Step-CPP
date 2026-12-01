@@ -21,6 +21,69 @@
   --color-primary-hover: #db2777;
   --color-primary-light: #f472b6;
 
+  /* Stock pink / rose as RGB channels, read by tailwind.config.js so a skin can retint every
+     pink-* and rose-* utility. These defaults equal Tailwind's own values. */
+  --pink-50: 253 242 248;
+  --pink-100: 252 231 243;
+  --pink-200: 251 207 232;
+  --pink-300: 249 168 212;
+  --pink-400: 244 114 182;
+  --pink-500: 236 72 153;
+  --pink-600: 219 39 119;
+  --pink-700: 190 24 93;
+  --pink-800: 157 23 77;
+  --pink-900: 131 24 67;
+  --pink-950: 80 7 36;
+  --rose-50: 255 241 242;
+  --rose-100: 255 228 230;
+  --rose-200: 254 205 211;
+  --rose-300: 253 164 175;
+  --rose-400: 251 113 133;
+  --rose-500: 244 63 94;
+  --rose-600: 225 29 72;
+  --rose-700: 190 18 60;
+  --rose-800: 159 18 57;
+  --rose-900: 136 19 55;
+  --rose-950: 76 5 25;
+  /* Stock zinc, white and black the same way: every classic surface, border and text colour.
+     purple and violet are classic's second accent, the far end of its gradients. */
+  --zinc-50: 250 250 250;
+  --zinc-100: 244 244 245;
+  --zinc-200: 228 228 231;
+  --zinc-300: 212 212 216;
+  --zinc-400: 161 161 170;
+  --zinc-500: 113 113 122;
+  --zinc-600: 82 82 91;
+  --zinc-700: 63 63 70;
+  --zinc-800: 39 39 42;
+  --zinc-900: 24 24 27;
+  --zinc-950: 9 9 11;
+  --purple-50: 250 245 255;
+  --purple-100: 243 232 255;
+  --purple-200: 233 213 255;
+  --purple-300: 216 180 254;
+  --purple-400: 192 132 252;
+  --purple-500: 168 85 247;
+  --purple-600: 147 51 234;
+  --purple-700: 126 34 206;
+  --purple-800: 107 33 168;
+  --purple-900: 88 28 135;
+  --purple-950: 59 7 100;
+  --violet-50: 245 243 255;
+  --violet-100: 237 233 254;
+  --violet-200: 221 214 254;
+  --violet-300: 196 181 253;
+  --violet-400: 167 139 250;
+  --violet-500: 139 92 246;
+  --violet-600: 124 58 237;
+  --violet-700: 109 40 217;
+  --violet-800: 91 33 182;
+  --violet-900: 76 29 149;
+  --violet-950: 46 16 101;
+  --white: 255 255 255;
+  --black: 0 0 0;
+  --suno-panel: 18 18 20;
+
   /* Backgrounds — dark mode */
   --bg-primary-dark: #09090b;
   --bg-secondary-dark: #121214;
@@ -39,11 +102,174 @@
   --create-panel-width: 490px;
   --right-sidebar-width: 360px;
 
+  /* UI kit tint: RGB channels so Tailwind can add alpha (bg-tint/20).
+     Re-tint a subtree with data-tint="<name>"; nothing else to wire. */
+  --tint: 245 166 35;
+  --tint-hover: 255 190 85;
+  --tint-glow: 255 197 109;
+  --tint-deep: 201 131 26;
+  /* Tint as text or icon colour: the tint itself in dark, a darker ink in light. */
+  --tint-ink: 245 166 35;
+
+  /* Kit surface, ink and status colours as RGB channels (Tailwind adds alpha). */
+  --k-well: 13 13 15;
+  --k-chassis: 17 17 19;
+  --k-panel: 25 25 28;
+  --k-raised: 35 35 38;
+  --k-ink: 238 234 229;
+  --k-muted: 166 161 155;
+  --k-on-tint: 17 17 19;
+  --k-ok: 74 222 128;
+  --k-warn: 96 165 250;
+  --k-error: 251 113 133;
+  --k-error-fill: 251 113 133; /* danger fills and rings */
+  --k-error-hover: 253 164 175;
+  --k-error-glow: 254 205 211;
+  --k-shade: 0 0 0; /* shadow and engraving channel */
+  --k-hi: 255 255 255; /* highlight channel: top edges, glints */
+
+  /* Depth recipe (docs/dev/ui-design.md): gradients, edges, wells. */
+  --grad-raised: linear-gradient(180deg, #2d2d31 0%, #232326 55%, #1c1c1f 100%);
+  --grad-raised-press: linear-gradient(180deg, #19191c 0%, #202023 100%);
+  --grad-panel: linear-gradient(180deg, #1d1d20 0%, #17171a 100%);
+  --grad-well: linear-gradient(180deg, #08080a 0%, #0e0e10 100%);
+  --edge-side: rgb(255 255 255 / 0.07);
+  --edge-neutral: inset 0 1px 0 rgb(255 255 255 / 0.14);
+  --edge-tint: inset 0 1px 0 rgb(255 255 255 / 0.4);
+  --drop: 0 2px 4px rgb(0 0 0 / 0.35);
+  --press-shadow: inset 0 2px 5px rgb(0 0 0 / 0.6);
+  --well-shadow: inset 0 3px 6px rgb(0 0 0 / 0.65), inset 0 1px 0 rgb(0 0 0 / 0.5), 0 1px 0 rgb(255 255 255 / 0.04);
+
+  /* Kit font roles; the test page swaps them live. Final pick: self-host. */
+  --font-body: "Inter", sans-serif;
+  --font-heading: "Inter", sans-serif;
+  --font-mono: "Inter", sans-serif;
+
   /* Transitions */
   --transition-fast: 150ms ease;
   --transition-normal: 200ms ease;
   --transition-slow: 300ms ease;
 }
+
+/* The tint gradients must resolve where the tint is set, so they are declared
+   on :root and on every [data-tint] scope (a var() in a custom property is
+   substituted at the element that declares it). */
+:root,
+[data-tint] {
+  --grad-tint: linear-gradient(180deg, rgb(var(--tint-hover)) 0%, rgb(var(--tint)) 55%, rgb(var(--tint-deep)) 100%);
+  --grad-tint-hover: linear-gradient(180deg, rgb(var(--tint-glow)) 0%, rgb(var(--tint-hover)) 55%, rgb(var(--tint)) 100%);
+  --grad-tint-press: linear-gradient(180deg, rgb(var(--tint-deep)) 0%, rgb(var(--tint)) 100%);
+}
+[data-tint="teal"] {
+  --tint-ink: 45 212 191;
+  --tint: 45 212 191;
+  --tint-hover: 94 234 212;
+  --tint-glow: 153 246 228;
+  --tint-deep: 20 150 138;
+}
+[data-tint="violet"] {
+  --tint-ink: 167 139 250;
+  --tint: 167 139 250;
+  --tint-hover: 196 181 253;
+  --tint-glow: 221 214 254;
+  --tint-deep: 124 95 224;
+}
+[data-tint="rose"] {
+  --tint-ink: 251 113 133;
+  --tint: 251 113 133;
+  --tint-hover: 253 164 175;
+  --tint-glow: 254 205 211;
+  --tint-deep: 225 70 100;
+}
+
+/* ========================================
+   UI kit, light mode. Kit tokens only: the app's own tokens and rules are
+   untouched. Same recipe as dark, inverted: light matte panels, a white top
+   edge, soft dark shadows, wells darker at the top. The theme is the `dark`
+   class on <html> (useTheme), so the dark values above stay the default.
+   ======================================== */
+html:not(.dark) {
+  --tint-ink: 138 82 0;
+  --k-well: 222 219 214;
+  --k-chassis: 233 231 227;
+  --k-panel: 243 242 239;
+  --k-raised: 251 250 248;
+  --k-ink: 27 27 29;
+  --k-muted: 94 91 87;
+  --k-ok: 22 101 52;
+  --k-warn: 29 78 216;
+  --k-error: 190 18 60;
+  --k-error-fill: 225 70 100;
+  --grad-raised: linear-gradient(180deg, #fbfaf8 0%, #f5f3f0 55%, #ebe9e5 100%);
+  --grad-raised-press: linear-gradient(180deg, #e2dfda 0%, #eae8e4 100%);
+  --grad-panel: linear-gradient(180deg, #f6f5f2 0%, #efede9 100%);
+  --grad-well: linear-gradient(180deg, #d3d0ca 0%, #dedbd6 100%);
+  --edge-side: rgb(0 0 0 / 0.13);
+  --edge-neutral: inset 0 1px 0 rgb(255 255 255 / 0.8);
+  --edge-tint: inset 0 1px 0 rgb(255 255 255 / 0.55);
+  --drop: 0 1px 1px rgb(0 0 0 / 0.1), 0 2px 5px rgb(0 0 0 / 0.12);
+  --press-shadow: inset 0 2px 4px rgb(0 0 0 / 0.22);
+  --well-shadow: inset 0 3px 5px rgb(0 0 0 / 0.2), inset 0 1px 0 rgb(0 0 0 / 0.12), 0 1px 0 rgb(255 255 255 / 0.75);
+}
+html:not(.dark) [data-tint="teal"] { --tint-ink: 11 107 98; }
+html:not(.dark) [data-tint="violet"] { --tint-ink: 91 63 196; }
+html:not(.dark) [data-tint="rose"] { --tint-ink: 179 23 63; }
+
+/* Light hover: a glow reads weaker on light, so a brighter tint border plus a
+   soft tinted drop shadow instead. Pressed still sinks 1px with an inset shadow. */
+html:not(.dark) .kit-lift:hover:not(:disabled),
+html:not(.dark) .kit-lift[data-force="hover"] {
+  border-color: rgb(var(--tint) / 0.95);
+  box-shadow: var(--edge-neutral), 0 0 0 1px rgb(var(--tint) / 0.5), 0 3px 10px rgb(var(--tint) / 0.4);
+}
+html:not(.dark) .kit-fill.kit-lift:hover:not(:disabled),
+html:not(.dark) .kit-fill.kit-lift[data-force="hover"] {
+  border-color: rgb(var(--tint-deep) / 0.9);
+  box-shadow: var(--edge-tint), 0 0 0 1px rgb(var(--tint) / 0.55), 0 3px 10px rgb(var(--tint) / 0.45);
+}
+html:not(.dark) .kit-lift:active:not(:disabled),
+html:not(.dark) .kit-lift[data-force="press"] { box-shadow: var(--press-shadow); }
+html:not(.dark) .kit-btn-primary { text-shadow: 0 1px 0 rgb(var(--k-hi) / 0.3); }
+html:not(.dark) .kit-btn-ghost:hover:not(:disabled) { background: rgb(var(--k-shade) / 0.05); }
+html:not(.dark) .kit-btn-ghost:active:not(:disabled) { background: rgb(var(--k-shade) / 0.1); }
+html:not(.dark) .kit-btn-danger {
+  background: linear-gradient(180deg, rgb(var(--k-error-fill) / 0.2), rgb(var(--k-error-fill) / 0.08));
+  border-color: rgb(var(--k-error) / 0.4);
+}
+html:not(.dark) .kit-btn-danger:hover:not(:disabled),
+html:not(.dark) .kit-btn-danger[data-force="hover"] {
+  background: linear-gradient(180deg, rgb(var(--k-error-fill) / 0.3), rgb(var(--k-error-fill) / 0.14));
+  border-color: rgb(var(--k-error) / 0.85);
+  box-shadow: var(--edge-neutral), 0 0 0 1px rgb(var(--k-error) / 0.4), 0 3px 10px rgb(var(--k-error) / 0.3);
+}
+html:not(.dark) .kit-btn-danger:active:not(:disabled),
+html:not(.dark) .kit-btn-danger[data-force="press"] { background: linear-gradient(180deg, rgb(var(--k-error-fill) / 0.1), rgb(var(--k-error-fill) / 0.22)); }
+html:not(.dark) .kit-panel-header,
+html:not(.dark) .kit-section-head { border-bottom-color: rgb(var(--k-shade) / 0.14); box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.8), 0 1px 0 rgb(var(--k-hi) / 0.6); }
+html:not(.dark) .kit-section { box-shadow: var(--edge-neutral), 0 1px 2px rgb(var(--k-shade) / 0.1), 0 4px 12px rgb(var(--k-shade) / 0.1); }
+html:not(.dark) .kit-section-title { text-shadow: 0 1px 0 rgb(var(--k-hi) / 0.8); }
+html:not(.dark) .kit-section-foot { background: linear-gradient(180deg, rgb(var(--k-shade) / 0.04), rgb(var(--k-shade) / 0.08)); border-top-color: rgb(var(--k-shade) / 0.1); box-shadow: inset 0 1px 0 rgb(var(--k-shade) / 0.1); }
+html:not(.dark) .kit-module { background: linear-gradient(180deg, rgb(var(--k-hi) / 0.5), rgb(var(--k-shade) / 0.03)); border-color: rgb(var(--k-shade) / 0.12); box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.8), 0 1px 0 rgb(var(--k-hi) / 0.6); }
+html:not(.dark) .kit-module-label { text-shadow: 0 1px 0 rgb(var(--k-hi) / 0.8); }
+html:not(.dark) .kit-rail-h { border-top-color: rgb(var(--k-shade) / 0.14); border-bottom-color: rgb(var(--k-hi) / 0.75); }
+html:not(.dark) .kit-rail-v { border-left-color: rgb(var(--k-shade) / 0.14); border-right-color: rgb(var(--k-hi) / 0.75); }
+html:not(.dark) .kit-item:hover,
+html:not(.dark) .kit-item[data-force="hover"] { border-color: rgb(var(--tint) / 0.8); box-shadow: var(--edge-neutral), 0 0 0 1px rgb(var(--tint) / 0.4), 0 3px 8px rgb(var(--tint) / 0.3); }
+html:not(.dark) .kit-item[aria-current="true"] { box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.6); }
+html:not(.dark) .kit-item[data-playing="true"] .kit-item-title { color: rgb(var(--tint-ink)); }
+html:not(.dark) .kit-thumb { box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.5), 0 1px 3px rgb(var(--k-shade) / 0.25); }
+html:not(.dark) .kit-fill,
+html:not(.dark) .kit-tab-indicator { border-color: rgb(var(--k-shade) / 0.2); }
+html:not(.dark) .kit-tab-indicator { box-shadow: var(--edge-tint), var(--drop), 0 0 8px rgb(var(--tint) / 0.25); }
+html:not(.dark) .kit-led { box-shadow: 0 0 4px currentColor; }
+html:not(.dark) .kit-led-track { box-shadow: inset 0 1px 2px rgb(var(--k-shade) / 0.25); }
+html:not(.dark) .kit-led-track::after { box-shadow: 0 0 6px rgb(var(--tint) / 0.6); }
+html:not(.dark) input[type="range"].kit-range { border-color: rgb(var(--k-shade) / 0.13); }
+html:not(.dark) input[type="range"].kit-range::-webkit-slider-thumb,
+html:not(.dark) input[type="range"].kit-range::-moz-range-thumb { box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.8), 0 1px 3px rgb(var(--k-shade) / 0.3); }
+html:not(.dark) input[type="range"].kit-range:hover::-webkit-slider-thumb,
+html:not(.dark) input[type="range"].kit-range:focus-visible::-webkit-slider-thumb { box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.8), 0 0 0 1px rgb(var(--tint) / 0.5), 0 2px 8px rgb(var(--tint) / 0.45); }
+html:not(.dark) input[type="range"].kit-range:active::-webkit-slider-thumb { box-shadow: inset 0 2px 4px rgb(var(--k-shade) / 0.25); }
 
 /* ========================================
    Base Styles
@@ -79,21 +305,21 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #3f3f46;
+  background: rgb(var(--zinc-700));
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #52525b;
+  background: rgb(var(--zinc-600));
 }
 
 /* Light-mode scrollbar */
 :root:not(.dark) ::-webkit-scrollbar-thumb {
-  background: #d4d4d8;
+  background: rgb(var(--zinc-300));
 }
 
 :root:not(.dark) ::-webkit-scrollbar-thumb:hover {
-  background: #a1a1aa;
+  background: rgb(var(--zinc-400));
 }
 
 /* ========================================
@@ -121,7 +347,7 @@ select:disabled {
 }
 
 select:hover:not(:disabled) {
-  border-color: #ec4899;
+  border-color: rgb(var(--pink-500));
 }
 
 /* ========================================
@@ -279,7 +505,7 @@ input[type="range"] {
   -webkit-appearance: none;
   width: 100%;
   height: 4px;
-  background: #27272a;
+  background: rgb(var(--zinc-800));
   border-radius: 2px;
   outline: none;
 }
@@ -289,25 +515,266 @@ input[type="range"]::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: #ec4899;
+  background: rgb(var(--pink-500));
   cursor: pointer;
-  border: 2px solid #09090b;
-  box-shadow: 0 0 8px rgba(236, 72, 153, 0.3);
+  border: 2px solid rgb(var(--zinc-950));
+  box-shadow: 0 0 8px rgb(var(--pink-500) / 0.3);
 }
 
 input[type="range"]::-webkit-slider-thumb:hover {
-  background: #db2777;
-  box-shadow: 0 0 16px rgba(236, 72, 153, 0.4);
+  background: rgb(var(--pink-600));
+  box-shadow: 0 0 16px rgb(var(--pink-500) / 0.4);
 }
 
 /* Light-mode range slider */
 :root:not(.dark) input[type="range"] {
-  background: #e4e4e7;
+  background: rgb(var(--zinc-200));
 }
 
 :root:not(.dark) input[type="range"]::-webkit-slider-thumb {
-  border-color: #ffffff;
+  border-color: rgb(var(--white));
 }
+
+/* ========================================
+   Range Slider — UI kit (opt-in: class kit-range, existing sliders untouched) (tint)
+   Slider.tsx sets --pct (fill, 0-100%); a bare range input shows an empty track.
+   ======================================== */
+
+input[type="range"].kit-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  background: var(--grad-tint) 0 0 / var(--pct, 0%) 100% no-repeat, var(--grad-well);
+  border: 1px solid rgb(var(--k-hi) / 0.07);
+  border-radius: 3px;
+  box-shadow: var(--well-shadow);
+  outline: none;
+}
+
+input[type="range"].kit-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  cursor: pointer;
+  background: linear-gradient(theme('colors.surface.raised'), theme('colors.surface.panel'));
+  border: 1px solid rgb(var(--tint) / 0.7);
+  box-shadow: theme('boxShadow.bevel');
+  transition: box-shadow 140ms ease;
+}
+
+input[type="range"].kit-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  cursor: pointer;
+  background: linear-gradient(theme('colors.surface.raised'), theme('colors.surface.panel'));
+  border: 1px solid rgb(var(--tint) / 0.7);
+  box-shadow: theme('boxShadow.bevel');
+}
+
+input[type="range"].kit-range:hover::-webkit-slider-thumb,
+input[type="range"].kit-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: theme('boxShadow.bevel'), 0 0 12px rgb(var(--tint-glow) / 0.24);
+}
+
+input[type="range"].kit-range:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid rgb(var(--tint));
+  outline-offset: 2px;
+}
+
+input[type="range"].kit-range:focus-visible::-moz-range-thumb {
+  outline: 2px solid rgb(var(--tint));
+  outline-offset: 2px;
+}
+
+input[type="range"].kit-range:active::-webkit-slider-thumb {
+  box-shadow: theme('boxShadow.press');
+}
+
+input[type="range"].kit-range:disabled::-webkit-slider-thumb {
+  cursor: not-allowed;
+}
+
+/* ========================================
+   UI kit components (ui/src/components/shared/kit; docs/dev/ui-design.md)
+   Every colour comes from the tint variables or the surface/ink/status
+   tokens, so [data-tint] re-colours the lot. Depth is one recipe, here:
+   gradients (light top, dark bottom), a bright 1px top edge, a real glow
+   on hover, wells darker at the top. Never restyle depth per component.
+   ======================================== */
+
+@layer components {
+  /* Shared keyboard focus ring: one recipe for every kit control. */
+  .kit-focus:focus-visible,
+  .kit-focus[data-force="focus"] {
+    outline: 2px solid rgb(var(--tint));
+    outline-offset: 2px;
+  }
+
+  /* --- Fonts: three roles, set once per page (tokens in :root) --- */
+  .kit-root { font-family: var(--font-body); }
+  .kit-heading { font-family: var(--font-heading); }
+  .kit-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  /* --- Depth recipe --------------------------------------------------
+     .kit-raised  neutral raised surface (secondary button, select, card)
+     .kit-fill    tint fill (primary, toggle on)
+     .kit-well    recessed area (inputs, lyrics, log)
+     .kit-lift    hover glow and press, on top of raised or fill. */
+  .kit-raised {
+    background: var(--grad-raised);
+    border: 1px solid var(--edge-side);
+    box-shadow: var(--edge-neutral), var(--drop);
+  }
+  .kit-fill {
+    background: var(--grad-tint);
+    border: 1px solid rgb(var(--k-shade) / 0.28);
+    box-shadow: var(--edge-tint), var(--drop);
+  }
+  .kit-well {
+    background: var(--grad-well);
+    border: 1px solid var(--edge-side);
+    box-shadow: var(--well-shadow);
+  }
+  .kit-lift {
+    transition: box-shadow 140ms ease, background 140ms ease, border-color 140ms ease, color 140ms ease, transform 70ms ease;
+  }
+  /* Hover: brighter border, a ring, an outer glow. */
+  .kit-lift:hover:not(:disabled),
+  .kit-lift[data-force="hover"] {
+    border-color: rgb(var(--tint-hover) / 0.8);
+    box-shadow: var(--edge-neutral), 0 0 0 1px rgb(var(--tint) / 0.55), 0 0 14px 2px rgb(var(--tint-glow) / 0.35);
+  }
+  .kit-fill.kit-lift:hover:not(:disabled),
+  .kit-fill.kit-lift[data-force="hover"] {
+    background: var(--grad-tint-hover);
+    border-color: rgb(var(--tint-glow) / 0.9);
+    box-shadow: var(--edge-tint), 0 0 0 1px rgb(var(--tint) / 0.55), 0 0 14px 2px rgb(var(--tint-glow) / 0.35);
+  }
+  /* Pressed: gradient darkens, inset shadow, 1px drop. */
+  .kit-lift:active:not(:disabled),
+  .kit-lift[data-force="press"] {
+    transform: translateY(1px);
+    background: var(--grad-raised-press);
+    box-shadow: var(--press-shadow);
+  }
+  .kit-fill.kit-lift:active:not(:disabled),
+  .kit-fill.kit-lift[data-force="press"] {
+    background: var(--grad-tint-press);
+  }
+
+  /* --- Button: one base; size and variant ride on top --- */
+  .kit-btn {
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-ctl font-medium;
+  }
+  .kit-btn:disabled {
+    @apply cursor-not-allowed opacity-40;
+  }
+  .kit-btn-sm { @apply h-7 px-2.5 text-xs; }
+  .kit-btn-md { @apply h-9 px-4 text-sm; }
+  .kit-btn-lg { @apply h-12 px-6 text-base font-semibold tracking-wide; }
+  /* Square: IconButton and any iconOnly Button. */
+  .kit-btn-icon.kit-btn-sm { @apply w-7 px-0; }
+  .kit-btn-icon.kit-btn-md { @apply w-9 px-0; }
+  .kit-btn-icon.kit-btn-lg { @apply w-12 px-0; }
+
+  .kit-btn-primary { @apply text-ink-onTint; text-shadow: 0 1px 0 rgb(var(--k-hi) / 0.25); }
+  .kit-btn-secondary { @apply text-ink; }
+  .kit-btn-ghost { @apply border border-transparent bg-transparent text-ink-muted shadow-none; }
+  .kit-btn-ghost:hover:not(:disabled) { @apply text-ink; background-color: rgb(var(--k-hi) / 0.05); background-image: none; border-color: transparent; box-shadow: none; }
+  .kit-btn-ghost:active:not(:disabled) { background: rgb(var(--k-shade) / 0.25); box-shadow: none; }
+  .kit-btn-danger {
+    @apply text-status-error;
+    background: linear-gradient(180deg, rgb(var(--k-error-fill) / 0.28), rgb(var(--k-error-fill) / 0.12));
+    border-color: rgb(var(--k-error-fill) / 0.4);
+  }
+  .kit-btn-danger:hover:not(:disabled),
+  .kit-btn-danger[data-force="hover"] {
+    background: linear-gradient(180deg, rgb(var(--k-error-fill) / 0.38), rgb(var(--k-error-fill) / 0.2));
+    border-color: rgb(var(--k-error-hover) / 0.8);
+    box-shadow: var(--edge-neutral), 0 0 0 1px rgb(var(--k-error-fill) / 0.5), 0 0 14px 2px rgb(var(--k-error-glow) / 0.3);
+  }
+  .kit-btn-danger:active:not(:disabled),
+  .kit-btn-danger[data-force="press"] { background: linear-gradient(180deg, rgb(var(--k-error-fill) / 0.1), rgb(var(--k-error-fill) / 0.22)); }
+
+  /* --- Panel / Card --- */
+  .kit-panel { @apply overflow-hidden rounded-panel; background: var(--grad-panel); border: 1px solid var(--edge-side); box-shadow: var(--edge-neutral), var(--drop); }
+  .kit-panel-header { @apply flex items-center justify-between gap-2 px-3 py-2 text-xs font-semibold uppercase tracking-wider text-ink-muted; font-family: var(--font-heading); background: var(--grad-raised); border-bottom: 1px solid rgb(var(--k-shade) / 0.45); box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.1), 0 1px 0 rgb(var(--k-hi) / 0.04); }
+  .kit-card { @apply rounded-panel p-3 text-left; }
+  .kit-card-interactive { @apply cursor-pointer; }
+
+  /* --- Section panel: chassis-level container --- */
+  .kit-section { @apply flex min-h-0 flex-col overflow-hidden rounded-panel; background: var(--grad-panel); border: 1px solid var(--edge-side); box-shadow: var(--edge-neutral), 0 4px 10px rgb(var(--k-shade) / 0.4); }
+  .kit-section-head { @apply flex shrink-0 items-center gap-3 px-4 py-3; background: var(--grad-raised); border-bottom: 1px solid rgb(var(--k-shade) / 0.5); box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.12), 0 1px 0 rgb(var(--k-hi) / 0.04); }
+  .kit-section-title { @apply text-[17px] font-semibold text-ink; font-family: var(--font-heading); text-shadow: 0 1px 0 rgb(var(--k-shade) / 0.6); }
+  .kit-section-body { @apply min-h-0 flex-1 p-4; }
+  .kit-section-foot { @apply flex shrink-0 items-center justify-between gap-3 px-4 py-2.5 text-xs text-ink-muted; background: linear-gradient(180deg, rgb(var(--k-shade) / 0.18), rgb(var(--k-shade) / 0.32)); border-top: 1px solid rgb(var(--k-hi) / 0.06); box-shadow: inset 0 1px 0 rgb(var(--k-shade) / 0.5); }
+
+  /* --- Well: recessed area, darker at the top --- */
+  .kit-well-block { @apply rounded-ctl p-3 text-sm text-ink; }
+
+  /* --- Control module: engraved label, divider rails --- */
+  .kit-module { @apply rounded-panel; background: linear-gradient(180deg, rgb(var(--k-hi) / 0.025), rgb(var(--k-shade) / 0.12)); border: 1px solid rgb(var(--k-shade) / 0.4); box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.07), 0 1px 0 rgb(var(--k-hi) / 0.04); }
+  .kit-module-label { @apply px-3 pt-2 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-muted; font-family: var(--font-heading); text-shadow: 0 1px 0 rgb(var(--k-hi) / 0.07), 0 -1px 0 rgb(var(--k-shade) / 0.7); }
+  .kit-rail-h { height: 0; border-top: 1px solid rgb(var(--k-shade) / 0.55); border-bottom: 1px solid rgb(var(--k-hi) / 0.05); }
+  .kit-rail-v { width: 0; align-self: stretch; border-left: 1px solid rgb(var(--k-shade) / 0.55); border-right: 1px solid rgb(var(--k-hi) / 0.05); }
+
+  /* --- List item / song card: rest, hover, selected, playing --- */
+  .kit-item { @apply flex w-full cursor-pointer items-center gap-3 rounded-ctl px-2.5 py-2 text-left text-ink; background: transparent; border: 1px solid transparent; transition: box-shadow 140ms ease, background 140ms ease, border-color 140ms ease; }
+  .kit-item:hover,
+  .kit-item[data-force="hover"] { background: var(--grad-raised); border-color: rgb(var(--tint-hover) / 0.55); box-shadow: var(--edge-neutral), 0 0 0 1px rgb(var(--tint) / 0.35), 0 0 12px 1px rgb(var(--tint-glow) / 0.25); }
+  .kit-item[aria-current="true"] { background: linear-gradient(180deg, rgb(var(--tint) / 0.22), rgb(var(--tint-deep) / 0.12)); border-color: rgb(var(--tint) / 0.6); box-shadow: inset 0 1px 0 rgb(var(--tint-glow) / 0.3); }
+  .kit-item[data-playing="true"] .kit-item-title { color: rgb(var(--tint-hover)); }
+  .kit-item:active { transform: translateY(1px); }
+  .kit-thumb { @apply flex h-10 w-10 shrink-0 items-center justify-center rounded-ctl text-ink-onTint; box-shadow: inset 0 1px 0 rgb(var(--k-hi) / 0.35), 0 1px 3px rgb(var(--k-shade) / 0.5); }
+
+  /* --- Tabs: the indicator slides under the active tab --- */
+  .kit-tabs { @apply relative inline-flex gap-1 rounded-ctl p-1; background: var(--grad-well); border: 1px solid var(--edge-side); box-shadow: var(--well-shadow); }
+  .kit-tab { @apply relative z-10 h-8 rounded-ctl px-3 text-sm font-medium text-ink-muted; transition: color 140ms ease; }
+  .kit-tab:hover { @apply text-ink; }
+  .kit-tab[aria-selected="true"] { @apply text-ink-onTint; }
+  .kit-tab-indicator {
+    @apply pointer-events-none absolute top-1 h-8 rounded-ctl;
+    background: var(--grad-tint);
+    border: 1px solid rgb(var(--k-shade) / 0.28);
+    box-shadow: var(--edge-tint), 0 2px 4px rgb(var(--k-shade) / 0.35), 0 0 10px rgb(var(--tint-glow) / 0.2);
+    transition: transform 200ms cubic-bezier(0.3, 0.7, 0.2, 1), width 200ms cubic-bezier(0.3, 0.7, 0.2, 1);
+  }
+
+  /* --- StatusLed --- */
+  .kit-led { @apply inline-block h-2.5 w-2.5 shrink-0 rounded-full; background: radial-gradient(circle at 50% 30%, rgb(var(--k-hi) / 0.55), transparent 55%), currentColor; box-shadow: 0 0 6px currentColor; }
+  .kit-led-idle { @apply text-ink-muted/50; box-shadow: none; }
+  .kit-led-ok { @apply text-status-ok; }
+  .kit-led-error { @apply text-status-error; }
+  /* Generating: a lit segment travels along a short track. */
+  .kit-led-track { @apply relative inline-block h-2 w-8 shrink-0 overflow-hidden rounded-full bg-surface-well; box-shadow: inset 0 1px 2px rgb(var(--k-shade) / 0.6); }
+  .kit-led-track::after {
+    content: '';
+    @apply absolute top-0 h-full w-3 rounded-full;
+    background: var(--grad-tint);
+    box-shadow: 0 0 8px rgb(var(--tint-glow) / 0.6);
+    left: 25%;
+    animation: kit-led-travel 1.2s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes kit-led-travel {
+  from { left: 0; }
+  to { left: calc(100% - 0.75rem); }
+}
+
+/* Reduced motion: no travel, no slide, no press movement; state still reads. */
+@media (prefers-reduced-motion: reduce) {
+  .kit-led-track::after { animation: none; }
+  .kit-lift, .kit-item, .kit-tab, .kit-tab-indicator { transition: none !important; }
+  .kit-lift:active:not(:disabled), .kit-item:active { transform: none; }
+}
+/* Gallery preview of the same rules (class kit-reduce on an ancestor). */
+.kit-reduce .kit-led-track::after { animation: none; }
+.kit-reduce .kit-lift, .kit-reduce .kit-item, .kit-reduce .kit-tab, .kit-reduce .kit-tab-indicator { transition: none !important; }
+.kit-reduce .kit-lift:active:not(:disabled), .kit-reduce .kit-item:active { transform: none; }
 
 /* ========================================
    Spinner
@@ -329,10 +796,10 @@ input[type="range"]::-webkit-slider-thumb:hover {
    injected at runtime after this file.
    ======================================== */
 html.dark {
-  --toastify-color-light: #18181b;
-  --toastify-text-color-light: #e4e4e7;
-  --toastify-spinner-color: #a1a1aa;
-  --toastify-spinner-color-empty-area: #3f3f46;
+  --toastify-color-light: rgb(var(--zinc-900));
+  --toastify-text-color-light: rgb(var(--zinc-200));
+  --toastify-spinner-color: rgb(var(--zinc-400));
+  --toastify-spinner-color-empty-area: rgb(var(--zinc-700));
   --toastify-toast-shadow: 0px 4px 16px rgba(0, 0, 0, 0.5);
 }
 html.dark .Toastify__toast-theme--light {
@@ -439,8 +906,8 @@ html.dark .Toastify__close-button--light {
   color: rgba(255, 255, 255, 0.9);
 }
 .lyrics-word--active {
-  color: #ec4899;
-  text-shadow: 0 0 20px rgba(236, 72, 153, 0.6), 0 0 40px rgba(236, 72, 153, 0.3);
+  color: rgb(var(--pink-500));
+  text-shadow: 0 0 20px rgb(var(--pink-500) / 0.6), 0 0 40px rgb(var(--pink-500) / 0.3);
   font-weight: 800;
 }
 .lyrics-word--future {

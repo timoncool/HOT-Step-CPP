@@ -6,34 +6,35 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { toast } from 'react-toastify';
 import { Zap, ListPlus, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { usePersistedState } from '../../hooks/usePersistedState';
-import { useGlobalParams, useGlobalParamsStore } from '../../context/GlobalParamsContext';
-import { useAuth } from '../../context/AuthContext';
-import { generateApi } from '../../services/api';
+import { usePersistedState } from '@/hooks/usePersistedState';
+import { useGlobalParamsStore } from '@/context/GlobalParamsContext';
+import { useAuth } from '@/context/AuthContext';
+import { generateApi } from '@/services/api';
 import { Yue2ScorePreviewModal, type Yue2ScorePreviewData } from './Yue2ScorePreviewModal';
 import { ContentSection } from './ContentSection';
 import { Yue2Continuation } from './Yue2Continuation';
 import type { Yue2Continuation as ContinuationSection } from '../../../../server/src/contracts/yue2Continuation';
-import { Fold } from '../shared/Fold';
+import { Fold } from '@/components/shared/controls/Fold';
 import { MetadataSection } from './MetadataSection';
-import { LatentImport } from '../shared/LatentImport';
-import { CoverArtSubjectSection } from '../shared/CoverArtSubjectSection';
+import { LatentImport } from '@/components/shared/songs/LatentImport';
+import { CoverArtSubjectSection } from '@/components/shared/songs/CoverArtSubjectSection';
 import { AiGenerateModal, type AiGenerateResult } from './AiGenerateModal';
 import { Mm3ComposeButton } from './Mm3ComposeButton';
 import { TrainingDraftBar } from './TrainingDraftBar';
-import { applyCreateDraft, createContentParams, createYue2Replay, liveBackendRefusal } from './createContent';
-import { useStudioDraftMirror } from '../../services/studioDraftMirror';
-import { StudioDraftPicker } from '../shared/StudioDraftPicker';
-import { useBackendStore } from '../../stores/backendStore';
-import { setBackendParamFor } from '../../stores/globalParamsStore';
-import { expandWildcards, hasWildcards, randomWildcardSeed } from '../../utils/wildcardUtils';
+import { applyCreateDraft, createContentParams, createYue2AdapterSelection, createYue2Replay, liveBackendRefusal, missingYue2AdapterFolder } from './createContent';
+import { useStudioDraftMirror } from '@/services/studioDraftMirror';
+import { StudioDraftPicker } from '@/components/shared/overlays/StudioDraftPicker';
+import { useBackendStore } from '@/stores/backendStore';
+import { setBackendParamFor } from '@/stores/globalParamsStore';
+import { expandWildcards, hasWildcards, randomWildcardSeed } from '@/utils/wildcardUtils';
 import {
   MM3_CAPTION_SOURCES_KEY, clearMm3CaptionSources, pickNearestBpmTrack,
   readMm3CaptionSources, resolveMm3Caption,
   type Mm3CaptionSourcesHandoff,
-} from '../../utils/mm3CaptionSource';
+} from '@/utils/lyrics/mm3CaptionSource';
 import {
   YUE2_BACKEND_ID, YUE2_CAPTION_DATASET_KEY, YUE2_CAPTION_SOURCES_KEY,
   ensureYue2CaptionSource, pickNearestBpmTrack as pickNearestYue2Track,
@@ -42,18 +43,20 @@ import {
   writeYue2CaptionSelection, yue2CaptionAdapterPath,
   yue2TrackBpm,
   type Yue2CaptionSelection, type Yue2SourceTrack,
-} from '../../utils/yue2CaptionSource';
-import { type TrainingDatasetSummary } from '../../services/trainingApi';
-import { useTrainingStore } from '../../stores/trainingStore';
+} from '@/utils/lyrics/yue2CaptionSource';
+import { type TrainingDatasetSummary } from '@/services/trainingApi';
+import { useTrainingStore } from '@/stores/trainingStore';
 // training-data's worker-scoped dataset list, read through its options so
 // Create and Training Studio share one cache entry per worker.
-import { trainingQueries } from '../../queries/training-data/queries';
-import { extractCaptionTags } from '../../utils/captionTags';
-import { StyledSelect } from '../shared/StyledSelect';
-import { ParamLabel } from '../shared/ParamLabel';
-import { writePersistedState } from '../../hooks/usePersistedState';
-import type { GenerationParams, Song } from '../../types';
+import { trainingQueries } from '@/queries/training-data/queries';
+import { extractCaptionTags } from '@/utils/lyrics/captionTags';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
+import { ParamLabel } from '@/components/shared/controls/ParamLabel';
+import { writePersistedState } from '@/hooks/usePersistedState';
+import type { GenerationParams, Song } from '@/types';
 import type { CreateIntent } from '../../../../server/src/contracts/resolution';
+import { errorMessage } from '@/utils/format/errorMessage';
+import { writeJson } from '@/utils/storage/storageJson';
 
 const NO_DATASETS: TrainingDatasetSummary[] = [];
 
@@ -135,7 +138,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     const next: Mm3CaptionSourcesHandoff = value === 'auto' || value === 'custom'
       ? { ...mm3Sources, mode: value, selectedTitle: undefined }
       : { ...mm3Sources, mode: 'track', selectedTitle: value.slice('track:'.length) };
-    try { localStorage.setItem(MM3_CAPTION_SOURCES_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+    try { writeJson(MM3_CAPTION_SOURCES_KEY, next); } catch { /* ignore */ }
     setMm3Sources(next);
     // Switching to Custom hands the box back with the song's own caption in it —
     // otherwise it would be left holding the dataset track's.
@@ -151,7 +154,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // Keyed by training DATASET id, not by adapter path: a run folder can be
   // moved by hand and the cleanup job can sweep a run's prepared cache, and
   // neither has anything to do with the dataset the captions actually belong
-  // to (see utils/yue2CaptionSource.ts header). `hs-yue2CaptionDataset` is the
+  // to (see utils/lyrics/yue2CaptionSource.ts header). `hs-yue2CaptionDataset` is the
   // dataset in force here — set by a Send-to-Create handoff or by the Dataset
   // dropdown below — and when it is empty this falls back to whatever dataset
   // the engine's resident adapter was trained on, without writing that guess
@@ -334,7 +337,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   }, []);
 
   // Global params context — for reuse data
-  const gp = useGlobalParams();
+  // Actions are stable; only the two seed values need live subscriptions.
+  const gp = useGlobalParamsStore.getState();
+  const gpRandomSeed = useGlobalParamsStore(s => s.randomSeed);
+  const gpSeed = useGlobalParamsStore(s => s.seed);
 
   // ── YuE2 score preview ──
   // The "Preview the score first" toggle is a YuE2 backend extension, so it
@@ -376,13 +382,13 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       // draw; the first attempt honours the global seed control.
       const seedParams = freshSeed
         ? { ...params, randomSeed: true, seed: -1 }
-        : { ...params, randomSeed: gp.randomSeed, seed: gp.seed };
+        : { ...params, randomSeed: gpRandomSeed, seed: gpSeed };
       const data = await generateApi.yue2Plan(seedParams);
       setScorePreview(prev => (prev.open ? { ...prev, data } : prev));
     } catch (err) {
-      setScorePreview(prev => (prev.open ? { ...prev, error: err instanceof Error ? err.message : String(err) } : prev));
+      setScorePreview(prev => (prev.open ? { ...prev, error: errorMessage(err) } : prev));
     }
-  }, [token, gp.randomSeed, gp.seed]);
+  }, [token, gpRandomSeed, gpSeed]);
 
   // ── Reuse data (Edit) — restores ALL generation params for full reproducibility ──
   useEffect(() => {
@@ -450,6 +456,33 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2NoiseSeed', gpData.yue2NoiseSeed ?? gpData.yue2Request?.noise_seed ?? gpData.seed);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2BatchSize', 1);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2Variations', 1);
+      // The adapter picks and Planner/Composer/NAR strengths live in the global
+      // bar, not in the replay: put the saved ones back so the reuse renders
+      // with the adapter it was made with.
+      const adapterSelection = createYue2AdapterSelection(gpData);
+      if (adapterSelection) {
+        void useBackendStore.getState().selectModels(adapterSelection, YUE2_BACKEND_ID).then(ok => {
+          // The picker lists adapters from the training index and the one scan
+          // folder. A saved adapter from another folder renders fine but is
+          // missing from the list; offer the folder, never switch it silently.
+          if (!ok) return;
+          const known = useBackendStore.getState().models[YUE2_BACKEND_ID]?.lmAdapters ?? [];
+          const folder = missingYue2AdapterFolder(adapterSelection, known);
+          if (!folder) return;
+          toast.info(
+            <div className="flex flex-col gap-1">
+              <span className="break-all">{t('createPanel.yue2AdapterOutsideFolder', 'The adapter of this song is outside the scanned adapter folder, so the picker does not list it: {{folder}}', { folder })}</span>
+              <button
+                className="self-start text-sm font-medium text-pink-500 hover:text-pink-400 underline"
+                onClick={() => { void useBackendStore.getState().selectModels({ lmAdapterFolder: folder }, YUE2_BACKEND_ID); }}
+              >
+                {t('createPanel.yue2AdapterUseFolder', 'Scan this folder')}
+              </button>
+            </div>,
+            { autoClose: false },
+          );
+        });
+      }
       gp.setBatchSize(1);
     } else if (gpData.batchSize) gp.setBatchSize(gpData.batchSize);
     if (gpData.useCotCaption !== undefined) gp.setUseCotCaption(gpData.useCotCaption);
@@ -502,7 +535,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   const assembleParams = () => {
     // Wildcard auto-expand: reproducible from the DiT seed when it's locked,
     // fresh randomness when the seed is random anyway
-    const wcSeed = gp.randomSeed ? randomWildcardSeed() : Number(gp.seed);
+    const wcSeed = gpRandomSeed ? randomWildcardSeed() : Number(gpSeed);
     const resolvedCaption = compose.autoExpand && hasWildcards(caption)
       ? expandWildcards(caption, wcSeed, 0) : caption;
     const resolvedLyrics = compose.autoExpand && hasWildcards(lyrics)
@@ -685,7 +718,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
           beatIntro={beatIntro} onBeatIntroChange={setBeatIntro}
           introBars={introBars} onIntroBarsChange={setIntroBars}
           autoExpand={autoExpand} onAutoExpandChange={setAutoExpand}
-          wildcardSeed={gp.randomSeed ? undefined : Number(gp.seed)}
+          wildcardSeed={gpRandomSeed ? undefined : Number(gpSeed)}
           captionReadOnly={mm3CaptionLocked || yue2CaptionLocked}
           yue2Mode={yue2Ui}
           afterStyle={yue2DatasetFold}

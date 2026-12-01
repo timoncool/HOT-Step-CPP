@@ -43,6 +43,11 @@ Settings > Updates reads `GET /api/updates/status` (cached, never calls GitHub) 
 
 ## Settings page and hot reload
 
+MIDI Studio stores the SoundFont selection in the browser's IndexedDB. Custom banks
+and their metadata live in `soundfonts/` under `config.data.dir`. Settings JSON backups
+and workspace archives exclude that folder. Registry banks live under `soundfonts/`
+in the configured models directory. Each collection has its own API and IDs.
+
 Settings > General > Adapters includes **Update adapter references**. This explicit
 command posts to `/api/lireek/presets/update-adapter-references` and clears missing
 adapter paths in SQLite's `album_presets`, returning each preset name, adapter field,
@@ -65,6 +70,14 @@ the GPU list and the data-folder controls (handlers in `routes/settingsDataFolde
 | `POST /api/settings/data-folder/preview` | Body `{ "kind", "target" }`: `kind` is `move`, `repoint`, `create` or `import`, `target` an absolute folder. Plans the operation and returns its errors without changing anything |
 | `POST /api/settings/data-folder/schedule` | Same body. Records the operation in the pointer, then requests a restart, which carries it out before the DB opens. 409 while work is running |
 | `POST /api/settings/data-folder/cancel` | Drops a pending operation that has not started |
+| `GET /api/settings/workspace-archive/preview` | Optional `?destination=<absolute folder>`. Bytes and file counts per category (`library`, `training`, `adapters`, `models`, `secrets`), the default choices, the destination's free space and errors, skipped entries, and the blockers that would stop an export |
+| `POST /api/settings/workspace-archive/export` | Body `{ "destination", "categories"? }`. Holds writes (every other mutating request gets 503 `{ maintenance: { state: 'held' } }`), then answers 202 `{ job }` and zips in the background. 409 while an export runs, 400 on a bad destination or choice |
+| `GET /api/settings/workspace-archive/export` | `{ job }`: `state` (`holding`, `running`, `done`, `failed`, `cancelled`), `progress`, `outFile`, `bytes`, `error`. Null before the first export |
+| `POST /api/settings/workspace-archive/export/cancel` | Aborts the running export and drops the hold; allowed through the hold |
+| `POST /api/settings/workspace-archive/import/preview` | Body `{ "zip", "target"? }`, absolute paths. Reads the archive's manifest and returns the carried sources with sizes, `externals` (each with `existsHere`), skipped entries, the target's free space and errors, and the blockers. 400 on a bad archive |
+| `POST /api/settings/workspace-archive/import` | Body `{ "zip", "target" }`. Unpacks into the new folder, verifies, rewrites paths, schedules a `repoint` and restarts. 202 `{ job }`; 400 on target errors, 409 while work runs or an export or import is active |
+| `GET /api/settings/workspace-archive/import` | `{ job }`: `state` (`running`, `done`, `failed`, `cancelled`), `progress.phase` (`checking`, `extracting`, `rewriting`, `waiting`, `finishing`; `waiting` carries `blockers`), `report`, `error`. The job is in memory only; after the restart read `<target>/import-report.json` |
+| `POST /api/settings/workspace-archive/import/cancel` | Aborts the import and removes the half-written folder |
 
 The whitelist is `EXPOSED_ENV_KEYS` in `config.ts`. A key that is not on it can only be
 set by editing `.env` or the shell environment. Keys in `RESTART_REQUIRED_KEYS` are written
@@ -406,7 +419,6 @@ The Workers panel calls `GET /api/workers`, which requests each worker's token-g
 | `HOT_STEP_DEV` | unset | `routes/shutdown.ts` | Set to `1` by `dev.bat` and `dev.sh`. On Windows it lets `POST /api/shutdown` kill the Vite process on port 3000 after checking it is Node running Vite. It also gates `HOTSTEP_GENERATE_CAPTURE` and `HOTSTEP_YUE2_COVER_FORCE_FALLBACK` |
 | `HOTSTEP_GENERATE_CAPTURE` | unset | `services/generation/requestCapture.ts` | Dev only, honoured only when `HOT_STEP_DEV` is set. `record` saves every `POST /api/generate` body as a fixture under `<data dir>/dev-captures/generate/`, then generates as normal; `capture-only` saves it and queues nothing. See [Generation API contracts](api-contracts.md#fixture-capture-dev-only) |
 | `HOTSTEP_YUE2_COVER_FORCE_FALLBACK` | unset | `services/training/yue2ArTrainRunner.ts` | Dev only: `1`, with `HOT_STEP_DEV=1`, sends every Cover Studio YuE2 lead-sheet transcription down its fallback path, which waits for the GPU lane and frees the engine for the transcriber. Tests that path on a card where both fit |
-| `GENERATION_INTENT_PATH` | `resolved` | `routes/resolve.ts` | `old` is the only rollback, keeping the legacy client builder; unset or any other value sends Create and written-song requests through Node intent resolution. The UI reads it from `GET /api/resolve/path`. Read from the process environment, so a `.env` change needs a restart |
 | `PP_STEM_CACHE_GB` | `4` | `services/generation/stemCache.ts` | Disk budget for cached vocal and instrumental stems that the post-processing chain reuses when it runs again on the same audio. `0` disables the cache |
 | `HOTSTEP_DAW_KEY` | unset | `services/daw/dawFacade.ts` | Shared secret for the `/api/v1/daw` facade. Set = every caller, loopback and Vite-proxied included, must send it as `X-DAW-Key`. Unset = only demonstrably local callers pass: the socket and every `X-Forwarded-For`, `X-Real-IP` and `Forwarded` hop must be loopback. Uploads and float32 take exports live in `<DATA_DIR>/daw_tmp/<id>/`, swept every 15 min (6 h TTL, 10 min for failed or cancelled jobs) |
 | `DOCKER_PATH_MAP` | unset | `services/pathMapper.ts` | JSON object mapping Windows path prefixes to container mount points, so presets saved on Windows work in Docker. Set in `.env.docker` |

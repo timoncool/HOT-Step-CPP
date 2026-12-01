@@ -39,6 +39,8 @@ The Storage & Data tab can export a versioned JSON backup of application setting
 
 ### General tab
 
+Under **MIDI Studio**, choose an installed or custom bank from **Preview SoundFont**. **Add SoundFont…** saves an `.sf2` or `.sf3` to the server library and selects it. The list below the picker lets you rename or remove custom banks. MIDI Studio shares this browser's selection. Settings backups and workspace archives both exclude the SoundFont library. See [MIDI Studio](midi-studio.md#preview-soundfont).
+
 | Control | What it does |
 |---|---|
 | Display Language | Sets the application interface language: English, Russian, Chinese, Japanese or Korean. Applies immediately. |
@@ -146,6 +148,31 @@ transfer shows an explanatory page. If only the saved folder is missing or inacc
 startup warns in the launch console and uses `HOT-Step-Data` beside the app, or the
 original checkout folders in dev. This may show an empty library. The saved location
 is kept; reconnect the drive and restart to use it again.
+
+The **Workspace archive** panel exports your workspace to one zip. Enter or browse to a
+destination folder and click **Check**. Switches then show each category with its size:
+Library (always included), Training data, Adapters, Models (off by default) and Secrets
+(off by default, because anyone holding the zip could read the keys). The panel shows the
+space needed and the free space at the destination, and lists anything that stops the
+export: running or queued work, a destination inside a folder being exported, or too
+little space. **Start export** stays disabled while any of these remain. While the export
+runs, every other change in the app is paused and the panel shows progress and a
+**Cancel export** button; playback and viewing keep working. A cancelled or failed export
+leaves no zip behind.
+
+The same panel imports an archive on the machine you want to move to. Enter the zip's full
+path and a new, empty data folder (outside the app folder and your current data folder),
+then click **Preview import**. The preview shows when and by which version the archive was
+made, size per category, free space in the new folder, and any paths the archive points at
+outside itself. Those are left as they are, and ones missing on this machine are marked.
+**Import and switch** unpacks into the new folder, checks every file, updates the stored
+paths, then restarts HOT-Step into it. Your old data folder is not touched, so it stays as
+your backup; go back with **Use existing folder** in the Data folder panel. The import
+refuses to start while work is running, and an export cannot run during an import. If the
+unpacking finishes while work is still running, the panel lists it and the switch waits;
+cancelling then removes the new folder. After the restart the import report is saved as
+`import-report.json` in the new folder. Archives only import onto the same kind of system
+they came from.
 
 | Control | What it does |
 |---|---|

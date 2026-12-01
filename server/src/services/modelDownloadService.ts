@@ -18,6 +18,7 @@ import { getBusyBlockers, registerBusyCheck } from '../dataroot/pointer.js';
 import { maintenance } from './updates/maintenance.js';
 import type { RegistryFileEntry as RegistryFile, ModelRegistryResponse, DownloadStatus, DownloadJob } from '../contracts/modelManager.js';
 import { MODEL_ROOTS, getHfToken, looksLikeGatedError, type DownloadableModel, type ModelDownloadState } from './muscriptor.js';
+import { MIDI_SOUNDFONT_DIRECTORY } from './midiSoundFont.js';
 import { MODEL_FILES, resolveModelDir, targetRoot } from './muscriptorPaths.js';
 
 // Load registry - resolve path based on mode:
@@ -28,6 +29,10 @@ const registryPath = PORTABLE_MODE
   ? path.join(PROJECT_ROOT, 'server', 'data', 'model-registry.json')
   : path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'model-registry.json');
 const registry = JSON.parse(fs.readFileSync(registryPath, 'utf-8'));
+const soundFontEntries = (registry.files as RegistryFile[]).filter(file =>
+  file.subdir === MIDI_SOUNDFONT_DIRECTORY && file.tags?.includes('soundfont') &&
+  file.filename === path.basename(file.filename) && /\.sf[23]$/i.test(file.filename),
+);
 
 // Engine variant detection — controls which registry items are visible.
 // 'cuda' (default for legacy/pre-v1.1 builds) shows everything;
@@ -284,11 +289,28 @@ class ModelDownloadService extends EventEmitter {
     };
   }
 
+  /** Serve only complete, registered SoundFonts at their catalogue paths. */
+  getInstalledSoundFont(id: string): string | undefined {
+    const entry = soundFontEntries.find(file => file.id === id);
+    if (!entry) return undefined;
+    const dir = this.getTargetDir(entry);
+    const bank = path.join(dir, entry.filename);
+    const isFile = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.isFile();
+    if (isFile(bank) && entry.companions?.every(file => !file.required || isFile(path.join(dir, file.filename)))) {
+      return bank;
+    }
+    return undefined;
+  }
+
   /** Scan models directory for installed model files (.gguf, .onnx, .safetensors),
    *  and engine directory for runtime DLLs */
   getInstalledFiles(): Set<string> {
     const dir = this.modelsDir;
     const files = new Set<string>();
+
+    for (const entry of soundFontEntries) {
+      if (this.getInstalledSoundFont(entry.id)) files.add(entry.filename);
+    }
 
     // Scan models root directory
     if (fs.existsSync(dir)) {
@@ -498,6 +520,14 @@ class ModelDownloadService extends EventEmitter {
     const managed = registry.files.find((f: RegistryFile) => f.id === filename && f.muscriptorModel);
     if (managed) return this._deleteMuscriptor(managed);
 
+    const soundFont = soundFontEntries.find(file => file.filename === filename);
+    if (soundFont) {
+      const filePath = this.getInstalledSoundFont(soundFont.id);
+      if (!filePath) return false;
+      fs.unlinkSync(filePath);
+      return true;
+    }
+
     // Safety: only known model/runtime extensions.
     // .json covers StableStep tokenizer files under onnx/sa3; .i32 is the YuE2 minted
     // regulariser's codes blob under yue2/, which is a catalogue download and
@@ -560,7 +590,7 @@ class ModelDownloadService extends EventEmitter {
     const dirs = [r.shared, r.legacy].map(root => path.join(root, variant));
     let removed = false;
     for (const dir of dirs) {
-      for (const name of MODEL_FILES) {
+      for (const name of [...MODEL_FILES, 'NOTICE']) {
         for (const suffix of ['', '.part', '.sha256']) {
           try { fs.unlinkSync(path.join(dir, name + suffix)); if (!suffix) removed = true; } catch { /* not there */ }
         }

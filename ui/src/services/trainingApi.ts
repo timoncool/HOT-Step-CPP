@@ -23,11 +23,14 @@
 // is that worker. Mutations take no signal: aborting a read is fine, but a
 // cancelled request must never be mistaken for cancelling a server job.
 import { apiClient, type ReadOptions } from './httpClient';
+import type { CaptionReplaceRequest, CaptionReplacePreview } from '../../../server/src/contracts/captionReplace';
 import type { Sa3DatasetAssets } from '../../../server/src/contracts/training';
+import type { Yue2TokenizerId } from '../../../server/src/contracts/preferences';
 import type {
   HeartmulaCheckpointNowRequest, HeartmulaDatasetAssets, HeartmulaPrepareRequest, HeartmulaPreviewListResponse, HeartmulaPreviewRenderRequest,
   HeartmulaStatusResponse, HeartmulaTrainRequest,
 } from '../../../server/src/contracts/heartmulaTraining';
+import { byNumber } from '@/utils/sort';
 
 /** `silent` rides here too: a caller that renders the command's failure
  *  itself (an inline error line) opts out of the global toast per call. */
@@ -771,8 +774,10 @@ export interface Yue2JointTrainRequest extends Partial<Yue2OptimOptions> {
    *  (ACE + MM3 + YuE2 sidecars). false = off; absent = on, default provider. */
   autoCaption?: false | { provider: 'gemini' | 'moss'; model?: string };
   /** Dataset-Calibrated Training (base-matched, new runs only): the server
-   *  sizes steps and saveEvery to the album's minutes of audio. Absent = off. */
+   *  sizes steps and the default checkpoint interval to the album's minutes. Absent = off. */
   calibrated?: boolean;
+  /** Scale the built-in preset interval when calibrating a fresh run. */
+  saveEveryIsDefault?: boolean;
   autoPrepare?: boolean;
   preparation?: Partial<Yue2AitkPrepareRequest>;
   checkpoint: string;
@@ -1252,8 +1257,8 @@ export interface Yue2ArStatus {
       tokenizerFile: string;
       /** The chosen tokenizer and every choice with whether it is installed
        *  (absent from a server older than the choice). */
-      tokenizer?: 'v9' | 'wannabe-v1' | 'wannabe-v2';
-      tokenizers?: Array<{ id: 'v9' | 'wannabe-v1' | 'wannabe-v2'; label: string; installed: boolean; registryId: string }>;
+      tokenizer?: Yue2TokenizerId;
+      tokenizers?: Array<{ id: Yue2TokenizerId; label: string; installed: boolean; registryId: string }>;
       defaults: Yue2TokenizeDefaults;
     };
     align: {
@@ -1309,7 +1314,7 @@ export interface Yue2TokenizeRequest {
    *  complete source is skipped, which is what makes a resumed run cheap. */
   force?: boolean;
   /** Which tokenizer makes the codes; the stored choice when absent. */
-  tokenizer?: 'v9' | 'wannabe-v1' | 'wannabe-v2';
+  tokenizer?: Yue2TokenizerId;
 }
 
 /** POST /api/training/datasets/:id/yue2-stems
@@ -1471,7 +1476,7 @@ export type SampleLabelStatus =
   | 'processing'  // currently being labeled
   | 'error';      // last label attempt failed (see `error`)
 
-export type FieldSource = 'sidecar' | 'understand' | 'essentia' | 'beat_this' | 'sheetsage' | 'genius' | 'flamingo' | 'llm' | 'tags' | 'filename' | 'user';
+export type FieldSource = 'sidecar' | 'understand' | 'essentia' | 'beat_this' | 'sheetsage' | 'genius' | 'hf-genius' | 'lrclib' | 'flamingo' | 'llm' | 'tags' | 'filename' | 'user';
 
 // ── Dataset ──────────────────────────────────────────────────────────────
 export interface TrainingDatasetSummary {
@@ -2137,6 +2142,8 @@ export interface TrainingMetricEvent {
   etaMs?: number;
   ms?: number;
   best?: boolean;
+  /** Resumed runs: epochs of the earlier run. This run's `epoch` counts from 1 again. */
+  priorEpochs?: number;
   // vram
   freeMb?: number;
   totalMb?: number;
@@ -2548,6 +2555,13 @@ export async function patchSample(id: string, sampleId: string, patch: PatchSamp
   return data.sample;
 }
 
+export async function replaceCaptions(id: string, input: CaptionReplaceRequest, target: TrainingTarget): Promise<CaptionReplacePreview> {
+  return request<CaptionReplacePreview>(
+    `/datasets/${encodeURIComponent(id)}/samples/replace-captions`,
+    { method: 'POST', ...jsonBody(input) }, target,
+  );
+}
+
 export async function bulkSetSamples(id: string, sampleIds: string[], set: BulkSetInput, reqOpts?: TrainingTarget): Promise<BulkResult> {
   return request<BulkResult>(
     `/datasets/${encodeURIComponent(id)}/samples/bulk`,
@@ -2778,6 +2792,10 @@ export async function captionMissingYue2(
   return request(`/datasets/${encodeURIComponent(id)}/yue2-captions-missing`, { method: 'POST', ...jsonBody(opts), silent: true }, reqOpts);
 }
 
+export async function getYue2CalibrationDuration(id: string, reqOpts?: TrainingReadOptions): Promise<{ minutes: number | null }> {
+  return request(`/datasets/${encodeURIComponent(id)}/yue2-joint-calibration-duration`, { silent: true }, reqOpts);
+}
+
 /** The planner gate's default hold-out for a dataset, as Start will pick it. */
 export interface Yue2HoldoutPreview { songs: number; holdoutIds: string[]; training: number; error?: string }
 export async function getYue2JointHoldout(
@@ -2793,6 +2811,10 @@ export async function listYue2AitkRuns(
   id: string, reqOpts?: ReadOptions,
 ): Promise<{ runs: Yue2AitkRunRecord[]; activeJob: TrainingJobSummary | null }> {
   return localRequest(`/datasets/${encodeURIComponent(id)}/yue2-joint-runs`, undefined, reqOpts);
+}
+
+export async function getYue2GateHistory(id: string, run: string, opts?: ReadOptions): Promise<{ readings: Array<{ ep: number; loss: number }>; steps: Array<{ step: number; ep: number; narMse: number; frozen?: boolean }>; frozenAt?: number }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/yue2-joint-runs/${encodeURIComponent(run)}/gate-history`, undefined, opts);
 }
 
 /** `core`: YuE2's latents, codes, lead sheets and prepared set, kept by every clear unless asked. */
@@ -2828,13 +2850,14 @@ export async function listYue2JointPreviewsLocal(
  *  there is no history to fall back to: an older local run must never stand
  *  in for a live job that hasn't landed yet. */
 export function pickLadderRun<T extends { jobId: string; live?: boolean; createdAt: number }>(
-  runs: T[], pickedRun: string | undefined, activeJobId: string | undefined,
+  runs: T[], pickedRun: string | undefined, activeJobId: string | undefined, starting = false,
 ): T | undefined {
   const byId = (id: string | undefined) => runs.find(r => r.jobId === id);
   const picked = byId(pickedRun);
   if (picked) return picked;
+  if (starting && !activeJobId) return undefined;
   if (activeJobId && !byId(activeJobId)) return undefined;
-  return byId(activeJobId) ?? runs.find(r => r.live) ?? [...runs].sort((a, b) => b.createdAt - a.createdAt)[0];
+  return byId(activeJobId) ?? runs.find(r => r.live) ?? [...runs].sort(byNumber(x => x.createdAt, 'desc'))[0];
 }
 
 /** Awaiting review: refinement ladders across datasets with score counts. */
@@ -3398,6 +3421,7 @@ export interface TrainingWorkerStatus {
   name: string; url: string; online: boolean; version?: string; versionMatch?: boolean; engine?: string; error?: string;
   commit?: string; dirty?: boolean; relation?: 'current' | 'behind' | 'diverged'; behind?: number;
   engineVersion?: string; engineBuiltAt?: string | null; gpu?: { memoryUsedMiB: number; utilization: number } | null;
+  tensorCoreUnlock?: 'on' | 'off' | 'unknown';
   job?: { kind: string; dataset: string; done: number; total: number; status: string } | null; idle?: boolean;
 }
 export interface WorkerDispatchItem { datasetId: string; name: string; status: 'pending' | 'captioning' | 'pushing' | 'queued' | 'failed'; error: string | null; sent?: number; bytes?: number }

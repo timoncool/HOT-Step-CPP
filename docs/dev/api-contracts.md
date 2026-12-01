@@ -191,6 +191,33 @@ Any failure, including an empty caption or `cot` off, is `500 { error }`. Closin
 cancels the preview. To render the approved score, send it as `yue2Abc` on an ordinary
 `POST /api/generate` with the returned `seed` pinned.
 
+## VRAM preflight
+
+`POST /api/generate/preflight` asks whether a Generate body would fit in VRAM now, so a
+client can warn before it submits. The body is exactly what `POST /api/generate` takes, and it
+goes through the same checks and the same envelope (`preflightGeneration` in
+`server/src/routes/generate.ts`), so a body generate would refuse gets the same `400`, `401`,
+`409` or `503` here. Nothing is queued, loaded or rendered. The answer
+(`GenerationPreflight` in `server/src/contracts/generation.ts`) is
+`{ verdict, estimateGb?, freeGb?, detail? }`:
+
+| `verdict` | Meaning |
+|---|---|
+| `fits` | Runs as sent without unloading anything |
+| `passes` | Runs, but only after the engine unloads another backend's idle models, or (MM3) plans in a smaller shape: planner cache at Q8_0, fewer ending candidates. `detail` says which |
+| `refused` | The engine would refuse it now |
+| `unknown` | No admission model for this backend, no VRAM measurement on this device, the GPU is busy with another job, or the engine did not answer. `detail` says which |
+
+`estimateGb` is what the request needs at its largest stage and `freeGb` what it can use
+without unloading another backend; both come with every verdict except `unknown`. The numbers
+come from the engine's own admission arithmetic, run as a dry run: `heartmula_admit` through
+`POST /heartmula/preflight`, and the MM3 stage-1 fit (`mm3-vram-fit.h`) through
+`POST /mm3/preflight`. ACE-Step, YuE2 and Stable Audio 3 have no admission model yet and
+always answer `unknown`. A backend adds one by implementing `preflight()` on its
+`EngineBackend`. The answer describes the GPU at the moment of asking: a render queued ahead
+of this one changes it. The UI reads it through `ui/src/services/generatePreflightApi.ts` and
+never estimates VRAM itself.
+
 ## Media
 
 | Mount | Serves | Auth |
@@ -302,6 +329,28 @@ The same function is the comparison point for the resolved-request work: a serve
 request must produce a legacy-shaped body that passes through this capture before envelope
 construction, so old and new can be diffed fixture against fixture.
 
+## Generation control descriptors
+
+`GET /api/generation-controls/descriptors` requires authentication and returns a JSON
+array with one descriptor for each key in `GENERATION_DEFAULTS`. Each entry has a
+`key`, `type`, `label` and `default`. Entries can include `hint`, slider `min`, `max`
+and `step`, or select `options` with string `value` and `label` fields. The defaults
+come from the same dictionary as `GET /api/generation-controls/defaults`.
+
+The scalar types match the plugin schema. `array` and `object` entries carry
+the original JSON defaults for controls that need custom editors. Generation
+and LM seeds use `text` so editors can preserve all 64 bits. Selects that get
+their choices from a model catalogue, plugin registry or saved references omit
+`options`. Bounds describe the classic Create controls in stored units. Check
+the capability manifest and any hints for limits that depend on the backend or
+another control. These descriptors are display metadata. Request validation
+uses the existing generation contract.
+
+Backend controls come from `extensions` on `GET /api/capabilities?backend=<id>`.
+The UI query `backendControlDescriptorsOptions(backend)` exposes those entries
+under `backendParams.<key>` and prefixes conditional visibility keys the same
+way. Use `generationControlDescriptorsOptions()` for the core array.
+
 ## Engine capability manifest
 
 `GET /api/capabilities?backend=<id>` (default: the active backend) returns the backend's
@@ -330,16 +379,12 @@ everywhere; changes to the manifest are proposed separately before they land her
 
 ## Caption and content resolution
 
-`GET /api/resolve/path` returns `{ "path": "old" | "resolved" }` to an authenticated
-client. The server setting `GENERATION_INTENT_PATH` defaults to `resolved`; only the exact
-value `old` rolls back to the legacy client builder, and any other value (including unset)
-selects resolved. Create, and the Lyric Studio written-song queue while the browser owns it,
-read this before each submission. When Node owns the queue, a written song is always resolved
-before it is queued. A missing path endpoint on an older server selects the old path.
-Changing the setting does not replay existing jobs or rewrite browser drafts. A selected
-resolved path previews a typed intent and submits its returned request; preview errors stop
-that submission. Where Node owns the queue, that request is what the
-[durable audio queue](#durable-audio-queue) stores.
+The bundled UI resolves every Create render, the Build tab's Save included, by previewing a
+typed intent and queuing the returned request; a preview error stops that submission. That
+request is what the [durable audio queue](#durable-audio-queue) stores. Lyric Studio does not
+preview: it posts written-song intents to `POST /api/lireek/workflow-renders`, and the server
+resolves them ([Studio workflows](frontend-studios.md#lyric-studio-batch-lyric-batch)). The old
+browser-side request builder and its `GENERATION_INTENT_PATH=old` switch are gone.
 
 `POST /api/resolve/preview` builds the body Create or the Lyric Studio queue would send to
 `/api/generate`, without queuing anything. Node resolves the caption, wildcards, compose
@@ -450,12 +495,13 @@ bearer token.
 | `GET /state`, `POST /pause`, `POST /resume` | `{ paused, maxInFlight, counts }` |
 | `POST /migration/import` | Import a verified browser backup by `backupId` with `choice: hold`, `resume`, or `discard`; returns a persistent receipt `{ backupId, imported, existing, items: [{ legacyId, itemId, status }] }`. A repeated backup id returns the same receipt. Invalid items return `400` with field paths or item ids; conflicting items return `409` |
 | `POST /migration/resume-held` | `{ ids }`: explicitly release imported held items and resume the executor; `{ items }`. `409` for an id that is not held |
-| `POST /migration/rollback-export` | Pause submissions and export everything as `{ version: 1, exportedAt, state, items }`. Returns `409` while a submission is in flight; retry after it settles |
 | `DELETE /items/:id` | Dismiss a terminal item; `{ removed: true }`, or `409` while active |
 
 `request` is the exact body for `/api/generate`, normally a resolve preview's `request`. It is
 captured once and never re-resolved. Its engine is its `expectedBackend`. A request without one
-is pinned to the engine active when it is queued.
+is pinned to the engine active when it is queued. An item whose `meta.lyricLink` is
+`{ generationId, lyricsSetId? }` is listed under that written song (Lyric Studio's
+Recordings) each time an attempt succeeds, a `retry` included.
 
 An item is submitted only while its engine is active. After a backend switch it stays pending
 with a `waiting` message, and the queue does not switch engines itself. At most `maxInFlight`
@@ -511,14 +557,11 @@ that has never settled who owns its queue becomes server-owned at once when noth
 pending, and otherwise migrates its pending items with `choice: resume` and no download
 ([Create's queue ownership](build-a-frontend.md#creates-queue-ownership)).
 New queue items then go to `/api/audio-queue`; the browser reads its status, takes and job
-results. Reloads and other tabs read the same server list. To roll back, the browser pauses
-the server, exports and verifies its current items, reconciles submitted and terminal job ids
-into the saved browser queue, cancels the server items still pending or held, and holds that
-pending work for an explicit resume. Moving the queue
-back to the server clears that pause whatever the import choice: `hold` and `discard` apply to
-the imported items' own status, and new work runs as soon as it is queued. A submitting
-item cannot be exported until its submission settles. Submitted or interrupted jobs are
-never automatically replayed by the browser.
+results. Reloads and other tabs read the same server list. An import clears a paused queue
+whatever the import choice: `hold` and `discard` apply to the imported items' own status, and
+new work runs as soon as it is queued. The browser no longer runs a queue, so there is no way
+back to it: the v1.4.x rollback and its `/migration/rollback-export` route are gone. Submitted
+or interrupted jobs are never automatically replayed.
 
 ## Workflow jobs and revisions
 
@@ -635,8 +678,7 @@ reason?)` (`ui/src/services/apiError.ts`):
 (`reason`) detail of a `409`, and it absorbed `workflowApi.ts`'s old `WorkflowRequestError`.
 Song Builder section commands (`builderOp`) throw it too, and a post-processing refusal for an
 already processed song attaches `alreadyProcessed` and `masteredAudioUrl` to it
-(`runSongPostProcessing` in `api.ts`). `generateApi.selectedPath` keeps its
-404-means-older-server fallback.
+(`runSongPostProcessing` in `api.ts`).
 
 `upload()` stays on XHR, because only XHR reports upload progress, and its failures go through
 the same `handleFailure`. SSE stays on `fetch`, since axios does not stream response bodies.

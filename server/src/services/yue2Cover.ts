@@ -17,8 +17,8 @@ import { getDataset } from './training/datasetsRepo.js';
 import { patchLabel } from './training/labelStore.js';
 import { readSidecar, writeSidecar } from './training/sidecarIO.js';
 import { loadSidecarMetadata } from './training/datasetScan.js';
-import { createCoverStemCache } from './coverStemCache.js';
-import { NoVocalsError, separateOne, YUE2_STEMS_DEFAULT_LEVEL } from './training/yue2Stems.js';
+import { NoVocalsError } from './training/yue2Stems.js';
+import { vocalStems } from './vocalStemCache.js';
 import { yue2Align } from './backends/yue2/client.js';
 import type { Yue2AlignWord } from './backends/yue2/align.js';
 import { matchSectionsToScore, planScoreFromLyrics, suggestionLyrics, suggestSections } from './backends/yue2/sectionMatch.js';
@@ -29,9 +29,9 @@ import { hasSoundingScore } from './backends/yue2/scoreHealth.js';
 import { lintScoreSections, scoreSections } from './backends/yue2/scoreSections.js';
 import { cachedMp3 } from './audioConvert.js';
 import { nativeMissingMessage } from './leadSheetNative.js';
-import { aceMidiExe, BEAT_MODEL, isModelDownloaded, MUSCRIPTOR_MODELS, type MuscriptorModel } from './muscriptor.js';
+import { aceMidiExe, BEAT_MODEL, DETTATO_MODEL, DETTATO_PARTS, isModelDownloaded, MUSCRIPTOR_MODELS, type MuscriptorModel } from './muscriptor.js';
 
-export const LEAD_SHEET_SOURCES = ['sheetsage2', 'sheetsage2-refined', 'muscriptor', 'yourmt3-chordnet'] as const;
+export const LEAD_SHEET_SOURCES = ['sheetsage2', 'sheetsage2-refined', 'muscriptor', 'dettato', 'yourmt3-chordnet'] as const;
 export type LeadSheetSource = typeof LEAD_SHEET_SOURCES[number];
 export const YOURMT3_CHORDNET_MODEL_IDS = ['yourmt3-plus', 'chordnet'] as const;
 
@@ -63,12 +63,9 @@ type CoverInput = { sourceAudioUrl?: unknown; songId?: unknown; sourceLabel?: un
 
 // The source's vocal stem, separated once per audio content: MMS_FA places
 // words reliably on a stem, not on the full mix, and a score with no sung
-// melody takes its vocal rhythm from it.
-const coverStems = createCoverStemCache({
-  root: path.join(config.data.dir, 'tmp', 'cover-vocals'),
-  level: YUE2_STEMS_DEFAULT_LEVEL,
-  separate: (src, out, level) => separateOne(src, out, level, () => {}),
-});
+// melody takes its vocal rhythm from it. The cache is shared with lyric
+// alignment (`vocalStemCache.ts`), so a stem either feature makes is a hit for
+// the other.
 
 export function createYue2CoverService(deps = {
   queue,
@@ -80,12 +77,12 @@ export function createYue2CoverService(deps = {
   model: resolveYue2SheetModel,
   run: (job: TrainingJob, audioPath: string, dir: string, transcriber?: { refined: boolean; keyMode: boolean }) =>
     runYue2CoverSheetJob(job, audioPath, dir,
-      { missingModels: missingYue2SheetModels, run: runYue2AceTrain, vocalStem: coverStems.vocalStem }, transcriber),
+      { missingModels: missingYue2SheetModels, run: runYue2AceTrain, vocalStem: vocalStems.vocalStem }, transcriber),
   refinedModel: resolveYue2SheetRefinedModel,
   transcriberSetting: sheetTranscriberSetting,
   datasetMatch: resolveCoverDatasetSource,
   toMp3: (file: string) => cachedMp3(file, path.join(config.data.dir, 'tmp', 'cover-mp3')),
-  vocalStem: coverStems.vocalStem,
+  vocalStem: vocalStems.vocalStem,
   align: (audio: Buffer, lyrics: string): Promise<{ words: Yue2AlignWord[] }> => yue2Align(audio, lyrics),
   // The same merged read as a sample edit, so split caption/lyrics files
   // are folded into <stem>.txt rather than shadowing the new lyrics. Like a
@@ -100,7 +97,7 @@ export function createYue2CoverService(deps = {
   song: (id: string, userId: string) => getDb().prepare('SELECT audio_url, title FROM songs WHERE id = ? AND user_id = ?').get(id, userId) as { audio_url: string; title: string } | undefined,
 }, midi = muscriptorReadinessDeps, nativeMissing: () => string | null = nativeMissingMessage) {
   /** GET readiness accepts an optional lead-sheet source; omission uses the stored sheet preference. */
-  function readiness(requestedSource?: unknown) {
+  function readiness(requestedSource?: unknown, dettatoRepair = true) {
     if (requestedSource !== undefined && !LEAD_SHEET_SOURCES.includes(requestedSource as LeadSheetSource)) {
       throw new CoverRequestError(`source must be one of: ${LEAD_SHEET_SOURCES.join(', ')}`);
     }
@@ -109,6 +106,15 @@ export function createYue2CoverService(deps = {
     if (source === 'yourmt3-chordnet') {
       const message = nativeMissing();
       return { source, ready: !message, model: message ? null : YOURMT3_CHORDNET_MODEL_IDS.join('+'), refined: false, message };
+    }
+    if (source === 'dettato') {
+      // The repairer's folder is needed only while its switch is on.
+      const missing = DETTATO_PARTS.filter(part => (dettatoRepair || part !== 'dettato-evidence') && !midi.installed(part)).map(part => `dettato (${part})`);
+      if (!midi.installed(BEAT_MODEL)) missing.push('Beat This! (muscriptor-beat-this)');
+      const executable = midi.executable();
+      return { source, ready: missing.length === 0 && !!executable, model: missing.length ? null : DETTATO_MODEL, refined: false,
+        message: missing.length ? `Download ${missing.join(' and ')} in Model Manager.${executable ? '' : ' The ace-midi executable is also missing.'}`
+          : executable ? null : 'The ace-midi executable is missing. Install a build that includes MIDI Studio.' };
     }
     if (source === 'muscriptor') {
       const chosen = midi.modelChoice() ?? MUSCRIPTOR_MODELS.find(model => midi.installed(model)) ?? 'small';

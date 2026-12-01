@@ -22,7 +22,8 @@ Edit leaves the score input empty and plans again. Missing scores or settings ca
 recovered, so exact reproduction of those older songs is not guaranteed.
 
 For YuE2, **Continue from recording (experimental)** uploads audio and selects its start
-and end in seconds.
+and end in seconds. The default starts at the beginning and uses up to 10 seconds in
+Classic or 20 seconds in Tiers, limited by the recording's length.
 Choose up to 30 seconds, then Generate. YuE2 tokenizes the recording, uses the selected
 section as the beginning of a new song, and continues composing with score planning off.
 The prefix is synthesized again, so it will differ from the original audio. Listening
@@ -103,6 +104,7 @@ trigger cleared, adapter stack emptied, LM code caching turned off) and does not
 |---|---|
 | Style Description | The caption sent to the model. Supports `{a|b|c}` wildcards, the `{·} expand` button resolves them once in place, `auto` resolves them at Generate time instead, using the DiT seed (or a fresh draw when the seed is randomised); `auto` is not offered on YuE2. Drag its bottom edge to resize it, like Lyrics. Read-only, with a dataset caption showing through it, while a MiniMax-Music3 or YuE2 caption source below is locked to something other than Custom. |
 | Presets | A button at the right of the Style Description title that opens a list of twelve ready-made ensemble descriptions, one sentence of instrumentation and mood each, from a smoky jazz quartet to a heavy metal band. Picking one writes it into the Style Description, replacing what was there; typing in the box afterwards clears the selection. Hidden while a caption source is locked. Handy with a lead sheet, where the melody and chords are already fixed and only the arrangement is left to say. |
+| Genres | A second small button beside Presets that opens a searchable list of the built-in genres (the same dictionary Insta-Gen uses, grouped by family in the hint line). Picking one adds it to the end of the Style Description as ", Genre" instead of replacing the text, so several can be stacked; a genre already in the box is skipped. Hidden while a caption source is locked and in HeartMuLa tags mode. |
 | LoRA | A trigger word prepended to the style description before it is sent, for adapters that need one typed rather than embedded in the file. If the description already starts with that complete trigger, for example on a reused song, it is not added a second time. Not shown on YuE2: a YuE2 adapter without an embedded trigger takes one in the Adapters dropdown instead (see [Adapters](../adapters.md)). |
 | Beat I/O | Appends a request for a clean percussive intro and outro (1, 2, 4 or 8 bars) to the style description, for DJ mixing. Not shown on YuE2. |
 | Song Info (Artist / Title / Subject) | Optional metadata, collapsed by default. Fills in and expands when a song arrives with any of these set: Lyric Studio sends all three, Auto-Gen sends a title when its LLM wrote one. |
@@ -136,11 +138,6 @@ Adapters and Mastering are not on this page. Both moved to the global parameter 
 ACE-Step songs become playable when generation finishes. MiniMax-Music3 has a separate
 **Play While Rendering** option in its backend controls for listening during a render.
 
-The server setting `GENERATION_INTENT_PATH` selects how Create submits. By default the server's
-generation intent resolver builds the request; set to `old`, the original browser-side request
-builder does. The controls and saved form fields work the same way on either path, see
-[Configuration](../../dev/config.md).
-
 Vocal Gender is a dead control everywhere except through Compose Caption on MiniMax-Music3, see
 the Controls table.
 
@@ -161,3 +158,5 @@ hidden there.
 - [Generation](../generation.md)
 - [Backends](../backends.md)
 - [Adapters](../adapters.md)
+
+For YuE2 Build by section, planning and starting a build capture the current model picker, including an adapter change still saving. A started build keeps its captured settings.

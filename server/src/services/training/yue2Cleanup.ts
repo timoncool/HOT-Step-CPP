@@ -34,6 +34,34 @@ export function dirBytes(p: string): number {
   } catch { /* missing */ }
   return total;
 }
+
+/** Bytes that deleting every folder in `dirs` frees. A hard-linked file (a
+ *  frozen planner's AR, a best-planner copy: yue2-aitk-planner-best.h) is
+ *  freed only by its last link, so it counts once, and only when all of its
+ *  links are inside `dirs`. */
+export function freedBytes(dirs: string[]): number {
+  const links = new Map<string, { size: number; nlink: bigint; seen: bigint }>();
+  let total = 0;
+  const walk = (p: string): void => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(p, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const f = path.join(p, e.name);
+      if (e.isDirectory()) { walk(f); continue; }
+      if (!e.isFile()) continue;
+      try {
+        const st = fs.statSync(f, { bigint: true });
+        if (st.nlink <= 1n) { total += Number(st.size); continue; }
+        const id = `${st.dev}:${st.ino}`;
+        const hit = links.get(id) ?? { size: Number(st.size), nlink: st.nlink, seen: 0n };
+        hit.seen += 1n; links.set(id, hit);
+      } catch { /* vanished */ }
+    }
+  };
+  for (const d of new Set(dirs.map(d => path.resolve(d)))) walk(d);
+  for (const hit of links.values()) if (hit.seen >= hit.nlink) total += hit.size;
+  return total;
+}
 const fileBytes = (p?: string) => { try { return p ? fs.statSync(p).size : 0; } catch { return 0; } };
 
 function locate(ds: { id: string; slug: string }, runId: string, step: number) {
@@ -56,8 +84,8 @@ export function planYue2Cleanup(ds: { id: string; slug: string; sourceDir: strin
   return {
     run: runId, step, keep: keep.dir,
     caches: { count: caches.length, bytes: caches.reduce((s, c) => s + c.bytes, 0), detail: caches.map(c => c.name) },
-    otherCheckpoints: { count: others.length, bytes: others.reduce((s, c) => s + dirBytes(c.dir), 0) },
-    otherRuns: { count: otherRuns.length, bytes: otherRuns.reduce((s, r) => s + dirBytes(r.output), 0), detail: otherRuns.map(r => path.basename(r.output)) },
+    otherCheckpoints: { count: others.length, bytes: freedBytes(others.map(c => c.dir)) },
+    otherRuns: { count: otherRuns.length, bytes: freedBytes(otherRuns.map(r => r.output)), detail: otherRuns.map(r => path.basename(r.output)) },
     resume: { count: keep.optimizerPath ? 1 : 0, bytes: fileBytes(keep.optimizerPath) },
     otherPreviews: { count: previews.length, bytes: previewBytes },
   };

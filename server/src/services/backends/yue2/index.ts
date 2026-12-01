@@ -343,6 +343,8 @@ export interface Yue2CoverSubmission extends Partial<CoverScoreChoices> {
   sourceLabel?: string;
   /** Reviewed full score, retained beside the score actually rendered. */
   fullScore?: string;
+  /** Set at submission when Ins supplies the missing vocal melody. */
+  melodyFromInstrument?: true;
   /** Follow source: steer the composer with the source recording itself
    *  (sourceGuide.ts). Absent = the score alone, as before. */
   guide?: Yue2CoverGuide;
@@ -382,6 +384,7 @@ export function yue2CoverFromSubmission(submission: Readonly<Record<string, unkn
     ...(sourceLabel ? { sourceLabel } : {}),
     ...rawChoices as Partial<CoverScoreChoices>,
     ...(fullScore !== undefined ? { fullScore } : {}),
+    ...(r.melodyFromInstrument === true ? { melodyFromInstrument: true as const } : {}),
     ...(guide ? { guide } : {}) };
 }
 
@@ -392,6 +395,19 @@ export function yue2CoverFromSubmission(submission: Readonly<Record<string, unkn
 export function yue2CoverPickBase(persisted: Yue2PersistedSelection): Yue2PersistedSelection {
   const empty = { path: '', scales: yue2DefaultScales() };
   return { ...persisted, adapters: { ar: empty, nar: empty } };
+}
+
+/** Use the instrument melody when the approved cover has no sounding Vocal. */
+export function coverInstrumentMelody(abc: string): string {
+  if (hasSoundingVocalBar(abc) || !/^V:\s*Ins\b/im.test(abc)) return abc;
+  const swapped = abc.replace(/^(V:\s*)(Vocal|Vocals|Ins)\b([^\r\n]*)/gim,
+    (_line, prefix: string, id: string, attrs: string) => {
+      const instrument = /^ins$/i.test(id);
+      const renamed = attrs.replace(/(name|snm)="[^"]*"/gi, (field: string, key: string) =>
+        `${key}="${instrument ? (key.toLowerCase() === 'name' ? 'Vocal Melody' : 'Vocal') : (key.toLowerCase() === 'name' ? 'Ins Melody' : 'Inst.')}"`);
+      return `${prefix}${instrument ? 'Vocal' : 'Ins'}${renamed}`;
+    });
+  return hasSoundingVocalBar(swapped) ? swapped : abc;
 }
 
 /** Pure descriptive snapshot. The live mapper remains mapYue2Params(). */
@@ -423,8 +439,8 @@ function resolveRequest(submission: Readonly<Record<string, unknown>>): Resolved
     if (!abc) {
       throw new Error('A cover needs an approved lead sheet (yue2Abc) — none was supplied.');
     }
-    if (!soundingFor(abc)) throw new Error(EMPTY_COVER_SCORE_ERROR);
-    coverAbc = abc;
+    coverAbc = instrumentalRender ? abc : coverInstrumentMelody(abc);
+    if (!soundingFor(coverAbc)) throw new Error(EMPTY_COVER_SCORE_ERROR);
   }
   const options: Record<string, unknown> = {};
   for (const key of Object.keys(submission)) {
@@ -439,7 +455,8 @@ function resolveRequest(submission: Readonly<Record<string, unknown>>): Resolved
     options.yue2Cover = { ...(cover.sourceId ? { sourceId: cover.sourceId } : {}),
       ...(cover.sourceKind ? { sourceKind: cover.sourceKind } : {}),
       ...(cover.sourceLabel ? { sourceLabel: cover.sourceLabel } : {}),
-      ...choices, fullScore: score.fullScore, ...(cover.guide ? { guide: cover.guide } : {}) } satisfies Yue2CoverSubmission;
+      ...choices, fullScore: typeof submission.yue2Abc === 'string' ? submission.yue2Abc.trim() : score.fullScore,
+      ...(coverAbc !== (submission.yue2Abc as string).trim() ? { melodyFromInstrument: true as const } : {}), ...(cover.guide ? { guide: cover.guide } : {}) } satisfies Yue2CoverSubmission;
     options.yue2Abc = score.renderedAbc;
     options.yue2CfgScale = choices.cfgScale;
   }
@@ -1132,6 +1149,25 @@ async function capabilities(): Promise<BackendCapabilities> {
         ],
         visible_when: { key: 'yue2Cot', not_equals: 'off' },
       },
+      {
+        // #401: an adapter's instrumental tracks trained with the lead on
+        // Vocal (sheetsage puts it there), so moving it is off-distribution.
+        key: 'yue2InstrumentalMelody',
+        type: 'select',
+        section: 'Lead sheet',
+        label: 'Instrumental melody',
+        hint: 'A render with no lyrics normally moves the planned Vocal melody onto the instrument '
+            + 'line, so the base model does not hum it. An LM adapter learned its instrumental tracks '
+            + 'with the melody on Vocal, so Auto moves it only when no LM adapter is loaded. Move and '
+            + 'Keep force either way.',
+        default: 'auto',
+        options: [
+          { value: 'auto', label: 'Auto (keep with an LM adapter)' },
+          { value: 'move', label: 'Move to instruments' },
+          { value: 'keep', label: 'Keep on Vocal' },
+        ],
+        visible_when: { key: 'yue2Cot', not_equals: 'off' },
+      },
     ],
   };
 }
@@ -1248,6 +1284,9 @@ function jointPickerFiles(jointRuns: Yue2AitkRunRecord[]): JointPickerFile[] {
         started ? `${started[2]}-${started[3]} ${started[4]}:${started[5]}` : '',
         typeof run.options.lrSchedule === 'string' ? run.options.lrSchedule : '',
         run.options.refinePlanner === true || run.options.unfreezePlanner === true ? 'refine' : ''].filter(Boolean).join(' · ');
+      // A frozen planner's AR logs no loss of its own: the checkpoint's mean
+      // is the decoder's (or, at the freeze step, the pre-restore planner's).
+      const frozenAr = (kind: Yue2LmAdapterKind) => kind === 'ar' && (ckpt.frozen === true || ckpt.decoderOnly === true);
       const add = (kind: Yue2LmAdapterKind, ref: string): void => {
         const abs = path.resolve(ref);
         const key = JSON.stringify([kind, runName, final, ckpt, yue2AitkWeightStamp(abs), run.jobId, run.datasetSlug, run.datasetId, tags.get(run.datasetId), run.options]);
@@ -1257,7 +1296,7 @@ function jointPickerFiles(jointRuns: Yue2AitkRunRecord[]): JointPickerFile[] {
           const rank = fileMeta?.rank;
           const steps = fileMeta?.steps ?? ckpt.step;
           return {
-            label: [kind.toUpperCase(), runName, `step ${ckpt.step}`, trigger ? `"${trigger}"` : '']
+            label: [kind.toUpperCase(), runName, `step ${ckpt.step}`, frozenAr(kind) ? 'planner frozen' : '', trigger ? `"${trigger}"` : '']
               .filter(Boolean).join(' · '),
             kind,
             runName,
@@ -1269,7 +1308,7 @@ function jointPickerFiles(jointRuns: Yue2AitkRunRecord[]): JointPickerFile[] {
             bytes: (() => { try { return fs.statSync(abs).size; } catch { return undefined; } })(),
             dataset: run.datasetSlug || run.datasetId || undefined,
             final,
-            loss: ckpt.loss,
+            loss: frozenAr(kind) ? undefined : ckpt.loss,
             styleTemplate: fileMeta?.styleTemplate,
             captionDropout: fileMeta?.captionDropout,
             home: yue2AdapterHome(fileMeta?.baseSha),

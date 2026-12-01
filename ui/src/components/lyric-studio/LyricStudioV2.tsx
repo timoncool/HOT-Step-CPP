@@ -12,49 +12,54 @@
  * Ported from hot-step-9000 with import path + API adaptations for the C++ engine.
  */
 
+import { artworkSrc } from '../../utils/artworkSrc';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { snapshotOptions } from '../../queries/cover-lyrics/reads';
-import type { AlbumPreset } from '../../services/lireekApi';
+import { snapshotOptions } from '@/queries/cover-lyrics/reads';
+import type { AlbumPreset } from '@/services/lireekApi';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { ChevronLeft } from 'lucide-react';
-import { notify } from '../shared/Toast';
+import { notify } from '@/components/shared/feedback/Toast';
 import { useTranslation } from 'react-i18next';
 import { lireekApi } from '../../services/lireekApi';
 import type { Artist, LyricsSet, Profile, Generation, SongLyric } from '../../services/lireekApi';
-import { ArtistGrid } from './ArtistGrid';
-import { ArtistSidebar } from './ArtistSidebar';
-import { ArtistPageSidebar } from './ArtistPageSidebar';
-import { AlbumGrid } from './AlbumGrid';
-import { AlbumHeader } from './AlbumHeader';
-import { FetchLyricsModal } from './FetchLyricsModal';
-import { AddArtistModal } from './AddArtistModal';
-import { AddAlbumModal } from './AddAlbumModal';
-import { AddSongModal } from './AddSongModal';
-import { CuratedProfileModal } from './CuratedProfileModal';
-import { PresetSettingsModal } from './PresetSettingsModal';
-import { ContentTabs } from './ContentTabs';
-import type { TabId } from './ContentTabs';
-import { SourceLyricsTab } from './SourceLyricsTab';
-import { ProfilesTab } from './ProfilesTab';
-import { WrittenSongsTab } from './WrittenSongsTab';
-import { WriteLyricsTab } from './WriteLyricsTab';
-import { RecordingsTab } from './RecordingsTab';
-import { RenderAcrossModal } from './RenderAcrossModal';
-import type { RenderTarget } from './RenderAcrossModal';
-import { useAudioGeneration } from './useAudioGeneration';
-import { enqueueAudioGen, useResumeQueue, useAudioGenQueueSelector } from '../../stores/audioGenQueueStore';
+import { ArtistGrid } from '@/components/lyric-studio/artists/ArtistGrid';
+import { ArtistSidebar } from '@/components/lyric-studio/artists/ArtistSidebar';
+import { ArtistPageSidebar } from '@/components/lyric-studio/artists/ArtistPageSidebar';
+import { AlbumGrid } from '@/components/lyric-studio/albums/AlbumGrid';
+import { AlbumHeader } from '@/components/lyric-studio/albums/AlbumHeader';
+import { FetchLyricsModal } from '@/components/lyric-studio/artists/FetchLyricsModal';
+import { AddArtistModal } from '@/components/lyric-studio/artists/AddArtistModal';
+import { AddAlbumModal } from '@/components/lyric-studio/albums/AddAlbumModal';
+import { AddSongModal } from '@/components/lyric-studio/albums/AddSongModal';
+import { CuratedProfileModal } from '@/components/lyric-studio/artists/CuratedProfileModal';
+import { PresetSettingsModal } from '@/components/lyric-studio/write/PresetSettingsModal';
+import { ContentTabs } from '@/components/lyric-studio/write/ContentTabs';
+import type { TabId } from '@/components/lyric-studio/write/ContentTabs';
+import { SourceLyricsTab } from '@/components/lyric-studio/write/SourceLyricsTab';
+import { ProfilesTab } from '@/components/lyric-studio/artists/ProfilesTab';
+import { WrittenSongsTab } from '@/components/lyric-studio/albums/WrittenSongsTab';
+import { WriteLyricsTab } from '@/components/lyric-studio/write/WriteLyricsTab';
+import { RecordingsTab } from '@/components/lyric-studio/albums/RecordingsTab';
+import { RenderAcrossModal } from '@/components/lyric-studio/queue/RenderAcrossModal';
+import type { RenderTarget } from '@/components/lyric-studio/queue/RenderAcrossModal';
+import { useAudioGeneration } from '@/components/lyric-studio/queue/useAudioGeneration';
+import {
+  captureWrittenSongIntent, ensureQueueOwnerDecided, getAudioQueueOwner, refreshFailedRenders, useResumeQueue,
+  useAudioGenQueueSelector,
+} from '../../stores/audioGenQueueStore';
+import { lyricWorkflowApi } from '../../services/lyricWorkflowApi';
 import { usePlaybackSelector } from '../../stores/playbackStore';
 import { useAuth } from '../../context/AuthContext';
 import { useGlobalParamsStore } from '../../context/GlobalParamsContext';
-import { QueuePanel } from './QueuePanel';
-import { PromptEditor } from './PromptEditor';
+import { QueuePanel } from '@/components/lyric-studio/queue/QueuePanel';
+import { PromptEditor } from '@/components/lyric-studio/write/PromptEditor';
 import { restoreLyricQueue } from '../../stores/streamingStore';
-import { loadSelections, saveSelections, type ModelSelections } from './ProviderSelector';
+import { loadSelections, saveSelections, type ModelSelections } from '@/components/lyric-studio/write/ProviderSelector';
 import { useDisguiseMode } from '../../hooks/useDisguiseMode';
-import { cacheMm3SourceTracks, collectMm3SourceTracks } from '../../utils/mm3CaptionSource';
+import { cacheMm3SourceTracks, collectMm3SourceTracks } from '@/utils/lyrics/mm3CaptionSource';
 import { useBackendStore } from '../../stores/backendStore';
-import { MM3_BACKEND_ID } from '../../utils/captionForBackend';
-import { YUE2_BACKEND_ID } from '../../utils/yue2CaptionSource';
+import { MM3_BACKEND_ID } from '@/utils/lyrics/captionForBackend';
+import { YUE2_BACKEND_ID } from '@/utils/lyrics/yue2CaptionSource';
 
 // ── URL helpers ──────────────────────────────────────────────────────────────
 
@@ -477,7 +482,6 @@ export const LyricStudioV2: React.FC = () => {
 
   // ── Audio generation ──
   const { sendToCreate } = useAudioGeneration({ profiles, showToast });
-  const globalParams = useGlobalParamsStore();
 
   /** `renderAs`: render with another album's preset and caption source, and
    *  list the recording there ("Render as" / "Render from"). */
@@ -486,11 +490,13 @@ export const LyricStudioV2: React.FC = () => {
     const profile = profiles.find(p => p.id === gen.profile_id);
     const sourceLyricsSetId = profile?.lyrics_set_id ?? gen.lyrics_set_id;
     if (!renderAs && !profile) { showToast('Profile not found'); return; }
+    await ensureQueueOwnerDecided(token);
+    if (getAudioQueueOwner() !== 'server') { showToast('Audio queue migration is in progress'); return; }
     // Capture globalParams snapshot NOW — same as Create page's getGlobalParams().
     // This ensures every engine param (solver, guidance, DCW, latent, LM, etc.)
     // flows through identically to the Create page path.
-    const paramsSnapshot = globalParams.getGlobalParams();
-    await enqueueAudioGen(gen, renderAs ? {
+    const paramsSnapshot = useGlobalParamsStore.getState().getGlobalParams();
+    const intent = await captureWrittenSongIntent(gen, renderAs ? {
       ...renderAs,
       profileId: gen.profile_id,
       sourceLyricsSetId,
@@ -500,11 +506,19 @@ export const LyricStudioV2: React.FC = () => {
       artistImageUrl: nav.selectedArtist?.image_url || '',
       profileId: profile!.id,
       lyricsSetId: profile!.lyrics_set_id,
-    }, paramsSnapshot, token);
+    }, paramsSnapshot);
+    // A batch of one on the bulk renderer's route: the server resolves and
+    // queues it, and lists the recording under the song when it finishes.
+    const job = await lyricWorkflowApi.submitRenders([intent]);
+    void lyricWorkflowApi.follow(job.id, { onEvent: event => {
+      if (event.type === 'item-error') showToast(`Render failed: ${(event.data as { error?: string })?.error || 'Unknown error'}`);
+    } }).catch(err => showToast(`Render status unavailable: ${err.message}`))
+      // A render that failed before reaching the queue becomes a failed row with Retry.
+      .finally(() => { void refreshFailedRenders(); });
     showToast(renderAs
       ? `Queued: ${gen.title || 'Untitled'} as ${disguiseArtist(renderAs.artistName)}`
       : `Queued: ${gen.title || 'Untitled'}`);
-  }, [token, profiles, nav.selectedArtist, globalParams, showToast, disguiseArtist]);
+  }, [token, profiles, nav.selectedArtist, showToast, disguiseArtist]);
 
   // ── Render as / Render from ──
   const [renderAcross, setRenderAcross] = useState<{ mode: 'as' | 'from'; gen?: Generation } | null>(null);
@@ -775,7 +789,7 @@ export const LyricStudioV2: React.FC = () => {
                       .ls-dynamic-backdrop { animation: ls-random-zoom 47s ease-in-out infinite, ls-random-rotate 61s ease-in-out infinite, ls-random-pan 53s ease-in-out infinite; }
                     `}</style>
                     <div className="absolute inset-0 z-0 pointer-events-none transition-[background-image] duration-700 ls-dynamic-backdrop"
-                      style={{ backgroundImage: `url(${currentPlaybackTrack!.coverUrl})`, backgroundSize: 'cover', backgroundPosition: 'center', filter: 'brightness(0.15) blur(2px) saturate(1.4)' }} />
+                      style={{ backgroundImage: `url(${artworkSrc(currentPlaybackTrack!.coverUrl)})`, backgroundSize: 'cover', backgroundPosition: 'center', filter: 'brightness(0.15) blur(2px) saturate(1.4)' }} />
                   </>
                 )}
                 <div className="relative z-[1] h-full">

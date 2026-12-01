@@ -16,6 +16,8 @@ import { applyTriggers, resolveAdapterTriggers, resolveTriggerSpecs } from '../.
 import { readAdapterTrigger } from '../../adapters/stMetadata.js';
 import { computeLmCacheKey, getLmCache, setLmCache, getLmCacheSize, type LmCacheEntry } from '../../generation/lmCache.js';
 import { degeneratePlanReason } from '../../generation/planGuard.js';
+import { aceLmSongsPerPass, planLmPasses, trackFromPlan } from './lmBatch.js';
+import { claimLmFollowers, isAceSourceTask, needsAceLm, runSharedLmPass, songsOf, type LmFollower } from './lmCoalesce.js';
 import { loadSourceAudio, loadSourceLatent, applyTempoAndPitch, loadTimbreReference } from '../../generation/sourceAudio.js';
 import { runPostProcessingChain, normalizePpParams } from '../../generation/postProcessing.js';
 import { getCachedLatent, saveCachedLatent } from '../../generation/sourceLatentCache.js';
@@ -23,9 +25,34 @@ import { releaseMinimaxVramForAce } from '../minimax/generate.js';
 import { pollUntilDone as importedPoller } from '../../generation/pollUntilDone.js';
 import { type GenerationJob, type StageTiming } from '../../generation/jobTypes.js';
 
+/** The engine request for a job, with its random seeds resolved and written
+ *  back into job.params so the DB stores the values used: critical for
+ *  reproducibility when randomSeed is true, or when lmSeedFollowsDit is on
+ *  (lm_seed isn't sent to the engine at all in that case, the engine ties it
+ *  to seed itself, so mirror that here rather than leaving a stale "fixed"
+ *  value in job.params). */
+export function prepareAceRequest(job: GenerationJob): AceRequest {
+  // Experimental engine request field; intentionally has no UI control yet.
+  const aceReq = { ...translateParams(job.params), timbre_reference_window: job.params.timbreReferenceWindow === true };
+  if (aceReq.seed !== undefined) {
+    job.params.seed = aceReq.seed;
+  }
+  if (aceReq.lm_seed !== undefined) {
+    job.params.lmSeed = aceReq.lm_seed;
+  } else if (job.params.lmSeedFollowsDit !== false) {
+    job.params.lmSeed = aceReq.seed;
+  }
+  return aceReq;
+}
+
+/** A lone job with lmBatchWave > 1 waits this long for the rest of its wave
+ *  before planning, when nothing is queued yet: songs submitted together land
+ *  milliseconds apart. Same reasoning as YuE2's coalescing wait. */
+const ACE_COALESCE_WAIT_MS = 750;
+
 export async function runAceGeneration(
   job: GenerationJob,
-  deps: { pollUntilDone: typeof importedPoller; signal: AbortSignal },
+  deps: { pollUntilDone: typeof importedPoller; signal: AbortSignal; pendingJobs?: () => GenerationJob[] },
 ): Promise<void> {
   const { pollUntilDone } = deps;
   const pipelineStart = performance.now();
@@ -48,29 +75,17 @@ export async function runAceGeneration(
   // never stall an ACE generation.
   await releaseMinimaxVramForAce();
 
-  // Experimental engine request field; intentionally has no UI control yet.
-  const aceReq = { ...translateParams(job.params), timbre_reference_window: job.params.timbreReferenceWindow === true };
-
-  // Write the resolved seeds back into job.params so the DB stores the actual
-  // values used — critical for reproducibility when randomSeed is true, or
-  // when lmSeedFollowsDit is on (lm_seed isn't sent to the engine at all in
-  // that case — the engine ties it to seed itself — so mirror that here
-  // rather than leaving a stale/unused "fixed" value in job.params).
-  if (aceReq.seed !== undefined) {
-    job.params.seed = aceReq.seed;
-  }
-  if (aceReq.lm_seed !== undefined) {
-    job.params.lmSeed = aceReq.lm_seed;
-  } else if (job.params.lmSeedFollowsDit !== false) {
-    job.params.lmSeed = aceReq.seed;
-  }
+  // A job another job planned in its LM pass uses the request that pass used.
+  const share = job.aceLmShare;
+  job.aceLmShare = undefined;
+  const aceReq = share?.req ?? prepareAceRequest(job);
 
   console.log(`[Generate] Job ${job.id} — ditModel=${job.params.ditModel || '(none)'}, synth_model=${aceReq.synth_model || '(none)'}, emb_model=${aceReq.emb_model || '(auto)'}, seed=${aceReq.seed ?? '(engine default)'}, lm_seed=${aceReq.lm_seed ?? `(tied to seed: ${aceReq.seed ?? 'engine default'})`}, source=${job.params.source || 'create'}`);
   try {
     // Determine if we need the LM phase
     const skipLm = job.params.skipLm === true;
-    const isCoverTask = ['cover', 'cover-nofsq', 'repaint', 'lego', 'extract'].includes(aceReq.task_type || '');
-    const needsLm = !skipLm && !aceReq.audio_codes && !isCoverTask;
+    const isSourceTask = isAceSourceTask(aceReq.task_type);
+    const needsLm = needsAceLm(job.params, aceReq);
     const taskType = aceReq.task_type || 'text2music';
 
     // Start per-generation log
@@ -79,7 +94,7 @@ export async function runAceGeneration(
 
     let lmResults: AceRequest[] = [aceReq];
 
-    if (skipLm && !isCoverTask) {
+    if (skipLm && !isSourceTask) {
       // LM disabled — fill in sensible defaults for any "auto" metadata
       // The ace-server /lm always generates audio codes, so we can't call it for metadata only
       if (!aceReq.bpm) aceReq.bpm = 120;
@@ -98,19 +113,7 @@ export async function runAceGeneration(
         // Cache hit — reconstruct full AceRequests from current params
         // + cached LM output. Only LM-generated fields come from cache;
         // everything else (DiT, adapter, DCW, etc.) uses current aceReq.
-        lmResults = cached.lmOutputs.map(lmOut => ({
-          ...aceReq,
-          audio_codes: lmOut.audio_codes,
-          caption: lmOut.caption,
-          lyrics: lmOut.lyrics,
-          bpm: lmOut.bpm,
-          duration: lmOut.duration,
-          keyscale: lmOut.keyscale,
-          timesignature: lmOut.timesignature,
-          // Resolved per-output LM seed (base + batch index) from the run
-          // that produced these codes — see the cache-miss rebuild below.
-          lm_seed: lmOut.lm_seed,
-        }));
+        lmResults = cached.lmOutputs.map((lmOut, i) => trackFromPlan(aceReq, lmOut, i));
         job.lmResults = lmResults;
         cached.timestamp = Date.now(); // refresh LRU
 
@@ -168,14 +171,73 @@ export async function runAceGeneration(
         logGeneration(job.id, 'INFO', `[LM Phase] Submitting to ace-server... (cache key=${cacheKey})`);
 
         const coResident = job.params.coResident === true;
-        const lmJobId = await aceClient.submitLm(aceReq, undefined, coResident);
-        job.aceJobId = lmJobId;
+        const songs = songsOf(job);
+        // Songs one pass may hold on this card (lmBatch.ts).
+        const cap = aceLmSongsPerPass(coResident);
+        // One LM job; its result is an array of enriched AceRequests.
+        const runPass = async (body: AceRequest | AceRequest[]): Promise<AceRequest[]> => {
+          const lmJobId = await aceClient.submitLm(body, undefined, coResident);
+          job.aceJobId = lmJobId;
+          await pollUntilDone(lmJobId, job, deps.signal, timeoutMinutes);
+          const out = await (await aceClient.getJobResult(lmJobId)).json() as AceRequest[];
+          return Array.isArray(out) ? out : [];
+        };
+        // One plan per song: the batch goes to the LM, split into passes
+        // that fit the card.
+        const planAlone = async (): Promise<AceRequest[]> => {
+          const all: AceRequest[] = [];
+          for (const pass of planLmPasses(aceReq, songs, cap)) all.push(...await runPass(pass));
+          return all;
+        };
 
-        await pollUntilDone(lmJobId, job, deps.signal, timeoutMinutes);
+        // Either wait below can outlast a cancel: stop before sending any work.
+        const stopIfCancelled = () => {
+          if (deps.signal.aborted || (job.status as string) === 'cancelled') throw new Error('Cancelled');
+        };
+        const sharedPlans = share ? await share.plans : null;
+        stopIfCancelled();
+        if (share) {
+          logGeneration(job.id, sharedPlans ? 'INFO' : 'WARNING', sharedPlans
+            ? `[LM Phase] Plans came from job ${share.lead}'s LM pass`
+            : `[LM Phase] Job ${share.lead}'s shared LM pass did not finish; planning alone`);
+          if (!sharedPlans) job.aceLmBatch = undefined;
+        }
 
-        // Fetch LM results (array of enriched AceRequests)
-        const resultRes = await aceClient.getJobResult(lmJobId);
-        lmResults = await resultRes.json() as AceRequest[];
+        // Coalescing: plan compatible ACE jobs queued behind this one in the
+        // same pass. Plain GGML LM only: a draft LM (speculative decode) runs
+        // one song at a time, and so does TensorRT, which the engine handles
+        // by running a mixed batch one request at a time.
+        let followers: LmFollower[] = [];
+        if (!sharedPlans && deps.pendingJobs && !config.aceServer.draftLm && songs < cap) {
+          if (Number(job.params.lmBatchWave) > 1 && deps.pendingJobs().length === 0) {
+            await new Promise(r => setTimeout(r, ACE_COALESCE_WAIT_MS));
+            stopIfCancelled();
+          }
+          followers = claimLmFollowers(job, aceReq, {
+            pending: deps.pendingJobs(),
+            cap,
+            translate: j => translateParams(j.params),
+            prepare: prepareAceRequest,
+            cached: (j, r) => j.params.cacheLmCodes !== false && !!getLmCache(computeLmCacheKey(r)),
+          });
+        }
+
+        if (sharedPlans) {
+          lmResults = sharedPlans;
+        } else if (followers.length) {
+          logGeneration(job.id, 'INFO',
+            `[LM Phase] Planning ${followers.length} queued job(s) in the same LM pass: ${followers.map(f => f.job.id).join(', ')}`);
+          try {
+            lmResults = await runSharedLmPass(aceReq, songs, followers, runPass);
+          } catch (err: any) {
+            for (const j of [job, ...followers.map(f => f.job)]) j.aceLmBatch = undefined;
+            if (deps.signal.aborted || (job.status as string) === 'cancelled') throw err;
+            logGeneration(job.id, 'WARNING', `[LM Phase] Shared LM pass failed (${err?.message || err}); planning alone`);
+            lmResults = await planAlone();
+          }
+        } else {
+          lmResults = await planAlone();
+        }
 
         // A COMPLETED LM job with zero parseable results is a failure, not an
         // empty batch. Before this check (2026-08-11), an engine-side
@@ -197,21 +259,7 @@ export async function runAceGeneration(
         // request and take only the LM-generated fields from the echo (the
         // same reconstruction the cache-hit path uses above), so every
         // sideband field reaches /synth regardless of cache state.
-        lmResults = lmResults.map(lmOut => ({
-          ...aceReq,
-          audio_codes: lmOut.audio_codes,
-          caption: lmOut.caption,
-          lyrics: lmOut.lyrics,
-          bpm: lmOut.bpm,
-          duration: lmOut.duration,
-          keyscale: lmOut.keyscale,
-          timesignature: lmOut.timesignature,
-          // The engine gives each LM batch output its own seed (lm_seed + b)
-          // and echoes the resolved value — keep it so per-track
-          // generation_params record the seed that actually produced this
-          // track's codes, not the request-level base.
-          lm_seed: lmOut.lm_seed,
-        }));
+        lmResults = lmResults.map((lmOut, i) => trackFromPlan(aceReq, lmOut, i));
         job.lmResults = lmResults;
 
         // ── Plan guard (Rob, 2026-08-29) — adapter-led runs only ──────────
@@ -239,27 +287,22 @@ export async function runAceGeneration(
                 + `(seed ${seed}, rep penalty ${penalty.toFixed(2)})`);
             }
             job.stage = `Plan looked stuck — resampling (retry ${attempt}/2)...`;
+            // Resample only the degenerate slots, one fresh plan each.
             const retryReq = { ...aceReq, lm_seed: seed, lm_rep_penalty: penalty };
-            const retryJobId = await aceClient.submitLm(retryReq, undefined, coResident);
-            job.aceJobId = retryJobId;
-            await pollUntilDone(retryJobId, job, deps.signal, timeoutMinutes);
-            const retryRes = await aceClient.getJobResult(retryJobId);
-            const retryOut = await retryRes.json() as AceRequest[];
-            if (!Array.isArray(retryOut) || retryOut.length === 0) break;   // keep what we have
+            const retryOut: AceRequest[] = [];
+            for (const pass of planLmPasses(retryReq, bad.length, aceLmSongsPerPass(coResident))) {
+              const retryJobId = await aceClient.submitLm(pass, undefined, coResident);
+              job.aceJobId = retryJobId;
+              await pollUntilDone(retryJobId, job, deps.signal, timeoutMinutes);
+              const retryRes = await aceClient.getJobResult(retryJobId);
+              const out = await retryRes.json() as AceRequest[];
+              if (Array.isArray(out)) retryOut.push(...out);
+            }
+            if (retryOut.length === 0) break;   // keep what we have
             // Replace only the degenerate slots; keep healthy plans untouched.
-            for (const b of bad) {
-              const lmOut = retryOut[Math.min(b.idx, retryOut.length - 1)];
-              lmResults[b.idx] = {
-                ...aceReq,
-                audio_codes: lmOut.audio_codes,
-                caption: lmOut.caption,
-                lyrics: lmOut.lyrics,
-                bpm: lmOut.bpm,
-                duration: lmOut.duration,
-                keyscale: lmOut.keyscale,
-                timesignature: lmOut.timesignature,
-                lm_seed: lmOut.lm_seed,
-              };
+            for (const [j, b] of bad.entries()) {
+              const lmOut = retryOut[Math.min(j, retryOut.length - 1)];
+              lmResults[b.idx] = trackFromPlan(aceReq, lmOut, b.idx, lmResults[b.idx].seed);
             }
             job.lmResults = lmResults;
           }
@@ -296,6 +339,7 @@ export async function runAceGeneration(
             keyscale: r.keyscale || '',
             timesignature: r.timesignature || '',
             lm_seed: r.lm_seed,
+            seed: r.seed,
           }));
           setLmCache(cacheKey, lmOutputs);
           logGeneration(job.id, 'INFO', `[LM Phase] Cached LM outputs (key=${cacheKey}, cache size=${getLmCacheSize()})`);
@@ -391,12 +435,12 @@ export async function runAceGeneration(
 
     const coResident = job.params.coResident === true;
 
-    // ── Source audio (for cover/repaint/lego/extract tasks) ──
+    // ── Source audio for source-conditioned tasks ──
     const log = (level: 'INFO' | 'DEBUG' | 'WARNING' | 'ERROR', msg: string) => logGeneration(job.id, level, msg);
     const srcPrepStart = performance.now();
     let srcAudioBuf: Buffer | undefined;
     let srcAudioPath: string | undefined;  // filesystem path for cache key
-    if (isCoverTask && job.params.sourceAudioUrl) {
+    if (isSourceTask && job.params.sourceAudioUrl) {
       srcAudioBuf = loadSourceAudio(job.params.sourceAudioUrl, job.id, log);
       // Resolve URL to filesystem path (mirrors loadSourceAudio resolution)
       const u = job.params.sourceAudioUrl;
@@ -663,10 +707,8 @@ export async function runAceGeneration(
 
       const trackProgressBase = SYNTH_PROGRESS_START + trackIdx * progressPerTrack;
 
-      // Vary DiT seed per track for additional variation
-      if (job.params.randomSeed && trackIdx > 0) {
-        synthReq.seed = Math.floor(Math.random() * 2_147_483_647);
-      }
+      // Each track already has its own DiT seed: seed + i from the LM beside
+      // lm_seed + i, or a random one when the batch was expanded from one plan.
 
       // Resolve before submission so every track keeps its reproducible retake seed.
       if ((synthReq.retake_variance ?? 0) > 0 && (synthReq.retake_seed ?? -1) < 0) {

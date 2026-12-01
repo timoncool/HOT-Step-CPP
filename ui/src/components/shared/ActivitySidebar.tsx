@@ -13,12 +13,12 @@ import {
   ChevronDown, ChevronRight,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { UnifiedRecentSongs } from './UnifiedRecentSongs';
-import { InlineAudioQueue } from '../lyric-studio/InlineAudioQueue';
+import { UnifiedRecentSongs } from '@/components/shared/songs/UnifiedRecentSongs';
+import { InlineAudioQueue } from '@/components/lyric-studio/queue/InlineAudioQueue';
 import { useAudioGenQueueSelector } from '../../stores/audioGenQueueStore';
 import { PlaylistSidebar } from '../playlist/PlaylistSidebar';
 import { TerminalPanel } from '../terminal/TerminalPanel';
-import { usePlaylist, type PlaylistItem } from '../lyric-studio/playlistStore';
+import { usePlaylist, type PlaylistItem } from '../../stores/playlistStore';
 import { usePersistedState } from '../../hooks/usePersistedState';
 
 /** Smallest a section may be dragged to, and the room left for the one below. */

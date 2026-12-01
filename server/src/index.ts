@@ -9,6 +9,7 @@
 import express from 'express';
 import { isLoopbackHost } from './services/security/originPolicy.js';
 import { applySecurityGates } from './services/security/securityGates.js';
+import { serveUiDist } from './services/uiDist.js';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -51,10 +52,12 @@ import assistantRoutes from './routes/assistant.js';
 import pluginRoutes from './routes/plugins.js';
 import inspireRoutes from './routes/inspire.js';
 import coverArtRoutes from './routes/coverArt.js';
+import artworkRoutes from './routes/artwork.js';
 import seedsRoutes from './routes/seeds.js';
 import profilesRoutes from './routes/profiles.js';
 import songBuilderRoutes from './routes/songBuilder.js';
 import midiStudioRoutes from './routes/midiStudio.js';
+import soundFontLibraryRoutes from './routes/soundFontLibrary.js';
 import trainingRoutes from './routes/training.js';
 import workerRoutes, { workerRouter } from './routes/workers.js';
 import { workerTokenGate } from './services/training/trainingWorkers.js';
@@ -65,6 +68,7 @@ import backendsRoutes from './routes/backends.js';
 import audioRoutes from './routes/audio.js';
 import yue2CoverRoutes from './routes/yue2Cover.js';
 import resolveRoutes from './routes/resolve.js';
+import generationControlsRoutes from './routes/generationControls.js';
 import audioQueueRoutes from './routes/audioQueue.js';
 import { startAudioIntentQueue } from './routes/audioQueue.js';
 import workflowRoutes from './routes/workflows.js';
@@ -142,7 +146,7 @@ maintenance.whenOpen(() => {
 const app = express();
 
 // Middleware
-// Host allowlist (DNS rebinding), then Origin policy and CORS. See services/security/securityGates.ts.
+// Host allowlist (DNS rebinding), then Origin policy, CORS and the CSP report route. See services/security/securityGates.ts.
 applySecurityGates(app, {
   serverHost: config.server.host,
   corsOrigins: process.env.CORS_ORIGINS,
@@ -196,15 +200,18 @@ app.use('/api/assistant', assistantRoutes);
 app.use('/api/plugins', pluginRoutes);
 app.use('/api/inspire', inspireRoutes);
 app.use('/api/cover-art', coverArtRoutes);
+app.use('/api/artwork', artworkRoutes);
 app.use('/api/seeds', seedsRoutes);
 app.use('/api/profiles', profilesRoutes);
 app.use('/api/builder', songBuilderRoutes);
 app.use('/api/midi-studio', midiStudioRoutes);
+app.use('/api/midi-studio/soundfonts', soundFontLibraryRoutes);
 app.use('/api/training/worker', workerRouter);
 app.use('/api/training', trainingRoutes);
 app.use('/api/audio', audioRoutes);
 app.use('/api/yue2-cover', yue2CoverRoutes);
 app.use('/api/resolve', resolveRoutes);
+app.use('/api/generation-controls', generationControlsRoutes);
 app.use('/api/audio-queue', audioQueueRoutes);
 app.use('/api/workflows', workflowRoutes);
 app.use('/api/preferences', preferencesRoutes);
@@ -254,23 +261,7 @@ app.use('/references', express.static(refsDir, {
 // Serve React frontend (production only — in dev, Vite handles this)
 const uiDistPath = path.join(PROJECT_ROOT, 'ui', 'dist');
 if (fs.existsSync(uiDistPath)) {
-  // Assets with content hashes get long cache; index.html always revalidates
-  app.use(express.static(uiDistPath, {
-    setHeaders: (res, filePath) => {
-      if (filePath.endsWith('.webmanifest')) res.setHeader('Content-Type', 'application/manifest+json');
-      // index.html, the service worker and the manifest must revalidate so updates reach installed apps.
-      if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('.webmanifest')) {
-        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      } else {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      }
-    },
-  }));
-  // SPA fallback: serve index.html for all unmatched routes
-  app.get('/{*splat}', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.sendFile(path.join(uiDistPath, 'index.html'));
-  });
+  serveUiDist(app, uiDistPath);
   console.log(`[Server] Serving UI from ${uiDistPath}`);
 } else {
   console.log('[Server] No UI build found — run "npm run build" in ui/ for production');

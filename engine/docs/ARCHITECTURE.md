@@ -433,8 +433,8 @@ are reported, not ignored.
 | `infer_method`, `scheduler`, `guidance_mode`, `plugin_params` | `""`, `""`, `""`, `{}` | Lua plugins for the flow stage. Empty keeps the native Euler path and plain CFG. `guidance_mode: "apg"` uses native APG |
 | `flow_shift` | 1.0 | Above 0 up to 20. Only used with a scheduler plugin |
 | `apg_norm_threshold` | 2.5 | 0 to 100 |
-| `lm_temperature`, `lm_top_k`, `lm_top_p` | 1.0, 0, 0.0 | Planner sampling. `lm_top_k` 0 uses the checkpoint's value |
-| `lm_rep_penalty`, `lm_rep_window`, `lm_rep_mode`, `lm_dry_base`, `lm_dry_min_len` | 1.0, 320, `"dry"`, 1.75, 15 | Planner repetition penalty, in 25 fps frames |
+| `lm_temperature`, `lm_top_k`, `lm_top_p` | 1.0, 0, 0.0 | Planner sampling. `lm_top_k` 0 uses the checkpoint's value. In the AR cache key when any is off its default |
+| `lm_rep_penalty`, `lm_rep_window`, `lm_rep_mode`, `lm_dry_base`, `lm_dry_min_len` | 1.0, 320, `"dry"`, 1.75, 15 | Planner repetition penalty, in 25 fps frames. In the AR cache key when the penalty is on |
 | `takes` | 1 | Songs from one planner pass, 1 to 8, clamped to the checkpoint's row budget. Take t uses `seed + t`; fetch with `GET /mm3/take` |
 | `lm_kv_q8` | false | Store the planner's KV cache as Q8_0: about half the VRAM, about 7% slower per step at 300 s, and a different (equally valid) plan from the same seed. `MM3_LM_KV_TYPE` overrides it. In the AR cache key when on. `/mm3/lm-plan` takes it too. `/mm3/synth` also turns it on by itself when stage 1 would not fit (the VRAM fit, `mm3-vram-fit.h`): Q8_0 first, then with `stop_after_first_eos` fewer candidates per round, down to 1; no fit fails the job before loading. GET `/mm3/job` reports `lm_kv_type`, `fit_takes` (candidates per round as run, 0 while queued) and `vram_note` when the fit changed either. CUDA builds only; `MM3_VRAM_BUDGET_GB` replaces the measured budget |
 | `require_eos`, `stop_after_first_eos`, `eos_rounds`, `min_frames` | false, false, 4, 0 | Natural-ending controls. `eos_rounds` is 1 to 16; `min_frames` drops plans shorter than that |
@@ -860,7 +860,7 @@ Server:
                           e.g. http://myhost:3001 (also env ACESTEPCPP_ALLOWED_ORIGINS)
   --allow-host <csv>      Extra hostnames accepted in the Host header, e.g. myhost
                           (case-insensitive, port ignored; also env ACESTEPCPP_ALLOWED_HOSTS)
-  --max-batch <N>         LM batch limit (default: 1)
+  --max-batch <N>         LM batch limit (default: 4)
   --max-seq <N>           KV cache size (default: 8192)
 
 Debug:
@@ -890,7 +890,10 @@ Notes the usage text does not cover:
   spectral denoiser (`denoise_strength`).
 - `--draft-lm` auto-discovery is disabled in the code; only an explicit path enables
   speculative decoding.
-- `--max-batch` is clamped to 1..9.
+- `--max-batch` is clamped to 1..9. It caps `lm_batch_size` on `/lm`; the LM's KV cache is
+  sized per job to its own batch (two sets per song), so a batch-1 job uses the same memory
+  at any `--max-batch`. Under `--keep-loaded`, a job with another batch size evicts the
+  resident LM first.
 - `--models` is scanned at startup, and its `onnx/` subfolder too. `--adapters` is
   scanned for DiT adapters and its `lm/` subfolder for planner-LM adapters.
 - Lua plugins are scanned once at startup from `engine/plugins/` and then the
@@ -920,7 +923,18 @@ the work on the single GPU queue.
 
 ```
 POST /lm[?keep_loaded=1]         LM job. Body: AceRequest JSON. lm_mode picks
-                                 generate, inspire or format.
+                                 generate, inspire or format. An array of
+                                 requests is a mixed batch: several jobs' songs
+                                 in one pass (generate only). They must agree on
+                                 the LM and every sampling setting, carry no
+                                 audio_codes, and their lm_batch_size total must
+                                 fit --max-batch, or the call is a 400 naming the
+                                 field. Results come back in request order, each
+                                 song with its own seeds. Batched decode is not
+                                 batch-invariant: a song's codes match its solo
+                                 run for roughly the first 160 codes, as in a
+                                 uniform batch, and the same batch and seeds
+                                 repeat exactly. Phase 1 output matches solo.
 POST /synth[?format=mp3|wav16|wav24|wav32][&keep_loaded=1]
                                  Synth job. Body: AceRequest JSON, or an array of
                                  them, or multipart/form-data with parts:
@@ -1049,6 +1063,12 @@ GET  /mm3/stream?id=             Live audio chunks of a running job (one reader)
 POST /mm3/refine                 MM3 latent refiner job on the shared queue (audio in,
                                  audio out); progress and result through /job.
 POST /mm3/tokenize-check         Prompt token count (5000-token limit).
+POST /mm3/preflight              /mm3/synth body in; the stage-1 VRAM fit as a dry
+                                 run: {verdict, need_bytes, free_bytes, budget_bytes,
+                                 detail}. free_bytes unloads nothing; budget_bytes
+                                 adds the idle ACE modules the job evicts and the
+                                 other families Node frees before every render.
+                                 "unknown" while the GPU worker runs a job.
 POST /mm3/imatrix                Activation statistics for quantize --imatrix.
 POST /mm3/voc-decode, /mm3/dit-forward, /mm3/flow-sample, /mm3/depth-frame,
      /mm3/cond-encode, /mm3/lm-plan, /mm3/synth-e2e
@@ -1215,6 +1235,58 @@ Exit codes: 0 success (including a capture skipped for a recorded upstream rejec
 a lead sheet whose BPM or vocal is rejected: the JSON states why); 1 unreadable audio,
 model or capture, non-finite logits, or a failed parity row; 2 a YourMT3 mode without
 `--yourmt3-model`, or `--lead-sheet` without its models.
+
+## ace-midi MIDI export
+
+```text
+ace-midi --export <events.jsonl> [--beats-in <beats.json> --beats-out <file>] --out <file.mid>
+         [--first-downbeat <seconds>] [--full-velocity] [--program-override <source:target>]
+```
+
+The saved note events remain the source of the export. The beat file supplies the
+grid for tempo, meter and downbeat edits. The engine assumes 4/4 when it detects a
+beat grid but cannot infer the meter. The first downbeat is in grid seconds
+before the onset-delay correction. The velocity flag writes note-ons at 127.
+Program overrides change the patch for an original zero-based GM program and
+leave its track and channel separate. The flags also work on Dettato's initial
+MIDI. See [the engine guide](../../docs/dev/engine.md#ace-midi-tempo-meter-and-bars)
+for the rest of the grid options.
+
+## ace-midi dettato reference
+
+dettato: instrument-named tracks and a drum track. It loads no MuScriptor model. Pipeline,
+precision and timings: [ace-midi dettato](../../docs/dev/engine.md#ace-midi-dettato).
+
+```
+Usage: ace-midi --dettato-model <dir> --transcribe <audio> [--out out.mid] [--jsonl] [--device cpu]
+                [--dettato-no-repair] [--beat-model <dir> ...]
+       ace-midi --dettato-model <dir> --dettato-fed <capture dir> --dettato-capture <dir>
+
+  --dettato-model <dir>       the folder holding upstream's dettato, dettato-evidence,
+                              dettato-grouper and dettato-drums folders (kobimusic/dettato*)
+  --transcribe <audio>        WAV or MP3 at any rate; writes --out (default out.mid)
+  --dettato-no-repair         skip the evidence repairer (on by default)
+  --jsonl                     progress lines (transcriber batches, then the repairer, grouper
+                              and drums), provisional lines (pitch, time, end, velocity:
+                              transcriber notes from the settled frames, sent after each
+                              batch, preview only), then note_start (with "instrument" and
+                              "velocity") and note_end lines in onset order and a done line
+                              on stdout
+  --dettato-capture <dir>     also write maps, sub-run maps, float16 taps, both note lists,
+                              the grouper's features, predictions and groups, the tracks and
+                              the drum router in tools/dettato-reference's capture layout
+  --dettato-fed <capture>     the transcriber only, on an oracle capture's x16 (or
+                              x16_retuned) and tuning instead of --transcribe; writes no MIDI
+  --dettato-hidden            fed: keep the all-window hidden tap (repair.hidden in the capture)
+  --dettato-batch <n>         windows per trunk graph (default 8)
+  --dettato-stem-batch <n>    windows per stem graph (default 1, about 0.5 GB each)
+  --dettato-skip-gru          profiling only: the GRUs become identities, output is wrong
+  --beat-model, --beats-out, the tempo options and --abc-out apply as for --transcribe
+  --device auto|cpu|<name>    backend (default auto = best available)
+```
+
+Exit codes: 0 success; 1 unreadable audio, weights, configuration or capture, or a
+failed write; 2 `--dettato-model` without exactly one of `--transcribe` and `--dettato-fed`.
 
 ## quantize reference
 

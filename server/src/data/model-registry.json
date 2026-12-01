@@ -529,6 +529,19 @@
         "muscriptor-small",
         "muscriptor-beat-this"
       ]
+    },
+    {
+      "id": "midi-dettato",
+      "family": "shared",
+      "name": "MIDI Transcription (dettato)",
+      "description": "dettato for MIDI Studio and Cover Studio (about 195 MB): the transcriber, grouper, drums and repairer, plus Beat This! for tempo and bars. Not gated, no token needed. Code and weights Apache 2.0 by KobiMusic; part of the grouper and drum training data is non-commercial research only.",
+      "fileIds": [
+        "dettato-transcriber",
+        "dettato-evidence",
+        "dettato-grouper",
+        "dettato-drums",
+        "muscriptor-beat-this"
+      ]
     }
   ],
   "files": [
@@ -6106,7 +6119,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "e00d1f95252eb335ca46694bfce9bb20d44e71eda1ad542032ab591809f01900"
+      "sha256": "0a2e8aa2b7b9b22a610e157e057015b8fcb8535a7668daaf6c3c45a3ec23fd78"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-Q4_K_S-imat",
@@ -6128,7 +6141,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "f30ea46914a8aaf760244866fa6c17433e72dd65bcc79a0fde7f7049f4a9901b"
+      "sha256": "5b8cf8b842d85d2c7981590a9b78b61319f6536f753ac24d726998543b4dde48"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-IQ4_XS-imat",
@@ -6150,7 +6163,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "bc460ac97692b06d6d07c134dddf5c1f2bd9905a4600f448b4e584f02f4d80bc"
+      "sha256": "287333d701c76659e36525012a1799a84d87ad00fa8fad8735ba051092de80ed"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-NVFP4",
@@ -6216,7 +6229,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "ffc2cbbdd7afdbb187817b1013c42577bafd4e0d1bf55f4854f544213641d173"
+      "sha256": "aead275621c27442a55baee055b586a30fb70077d48e65ca51dff57b0b755081"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-Q3_K_S-imat",
@@ -6238,7 +6251,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "d7d2efdb2ed09c3033fce447376b12f2ebd4418f792926460b4d1674823adb19"
+      "sha256": "47e0c25727fe194b7a88cc6ddcfaa73b15f38b137bed234b7e815b8c46e2888d"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-IQ3_XXS-imat",
@@ -6260,7 +6273,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "23d8d4e7e643eee99b6fae2b8866372e0a10f6c09abfdfa2441ab8fd76c07bc6"
+      "sha256": "a372ec67281bbf6cbf7f98b2b7c1f981e5d57a8ed72182e94a0f8910f3649191"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-Q2_K-imat",
@@ -6282,7 +6295,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "2a4ae94ff8580c0da0d92f8b1e7326c75427c45965bf0e32af908db8c993afba"
+      "sha256": "67001e1cc78158c42a5edfa2a4cbd9246dccbf3fc7b0cd02d3a1289fd9ce3ff0"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-IQ2_XS-imat",
@@ -6304,7 +6317,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "688b8416e804e8ab5439c1cf063b087a9f04f6186ebd8209482ef7481f61b9c3"
+      "sha256": "8ca25a92e89a5b2846eb133c2ac788137b352c377e058a99adc6f68611a37683"
     },
     {
       "id": "yue2-lm-rs-4.0x0.7-imatrix",
@@ -6326,7 +6339,7 @@
           "repoPath": "LICENSE"
         }
       ],
-      "sha256": "7d1d1f1d40a7932fe3802031cc4bfa0723118ac8796d80c283461c533eb70cfd"
+      "sha256": "aec32969e6bcc5df5741270de3f84652ca93d30f2e0276d7221a19926adca97b"
     },
     {
       "id": "yue2-lm-rs-tw-2.0x0.75-bf16",
@@ -6683,6 +6696,23 @@
       ]
     },
     {
+      "id": "yue2-wannabe-v3-f16",
+      "filename": "yue2-wannabe-v3-f16.gguf",
+      "role": "yue2",
+      "family": "yue2",
+      "subdir": "yue2",
+      "displayName": "YuE2 WannabeTokenizer V3 (F16)",
+      "scale": null,
+      "variant": "wannabe-v3",
+      "quant": "F16",
+      "sizeBytes": 870945472,
+      "sha256": "1c170b646a6d50eb26bf6fca8fab7511b0c943503cc2ac47cdfebdb96e1989cf",
+      "repo": "scragnog/YuE2-WannabeTokenizer-GGUF",
+      "description": "WannabeTokenizer V3 by ManyOtherFunctions (original: https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer), the author's newest release of the alternative to the v9 tokenizer for turning real audio into YuE2 semantic codes. Optional; V2 stays the recommended WannabeTokenizer for now. Pick it on the YuE2 Codes card in Training Studio, or under Follow source in Cover Studio. Adapters trained on its codes train and render without the v9 companion decoder adapter, automatically. One file holds a fine-tuned causal MERT2 encoder (14 blocks) and a cosine-VQ head. Unlike V1 and V2 it sets a song's level before reading it: a song whose loudness is outside the range YuE2's own songs sit in is moved to the nearest edge of that range, with one gain for the whole song. Not needed to generate music. The original repository states no licence and all rights stay with its author; the encoder is fine-tuned from MERT-v2-FullSong, licensed CC BY-NC 4.0.",
+      "tags": [],
+      "companions": []
+    },
+    {
       "id": "yue2-wannabe-v2-f16",
       "filename": "yue2-wannabe-v2-f16.gguf",
       "role": "yue2",
@@ -6695,7 +6725,7 @@
       "sizeBytes": 870945408,
       "sha256": "9c7a2c3c722754253ecbea0a37cda21bf0b7dba156a675541b38671b4c76bdf3",
       "repo": "scragnog/YuE2-WannabeTokenizer-GGUF",
-      "description": "WannabeTokenizer V2 by ManyOtherFunctions (original: https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer), an alternative to the v9 tokenizer for turning real audio into YuE2 semantic codes. Optional. Pick it on the YuE2 Codes card in Training Studio, or under Follow source in Cover Studio. Adapters trained on its codes train and render without the v9 companion decoder adapter, automatically. One file holds a fine-tuned causal MERT2 encoder (14 blocks) and a cosine-VQ head. In blind listening tests on real tracks it was preferred to v9 on simpler mixes, and the two were within noise on dense mixes. Not needed to generate music. The original repository states no licence and all rights stay with its author; the encoder is fine-tuned from MERT-v2-FullSong, licensed CC BY-NC 4.0.",
+      "description": "WannabeTokenizer V2 by ManyOtherFunctions (original: https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer), the recommended WannabeTokenizer release, an alternative to the v9 tokenizer for turning real audio into YuE2 semantic codes. Optional. Pick it on the YuE2 Codes card in Training Studio, or under Follow source in Cover Studio. Adapters trained on its codes train and render without the v9 companion decoder adapter, automatically. One file holds a fine-tuned causal MERT2 encoder (14 blocks) and a cosine-VQ head. In blind listening tests on real tracks it was preferred to v9 on simpler mixes, and the two were within noise on dense mixes. Not needed to generate music. The original repository states no licence and all rights stay with its author; the encoder is fine-tuned from MERT-v2-FullSong, licensed CC BY-NC 4.0.",
       "tags": [],
       "companions": []
     },
@@ -6712,7 +6742,7 @@
       "sizeBytes": 870945344,
       "sha256": "a63d10e851aa504ce1cd2b01852d19449c4524e6fc66649031d89e8d09c56736",
       "repo": "scragnog/YuE2-WannabeTokenizer-GGUF",
-      "description": "WannabeTokenizer V1 by ManyOtherFunctions (original: https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer), the earlier checkpoint of the alternative YuE2 real-audio tokenizer. Optional; V2 is the author's current release. Pick it on the YuE2 Codes card or under Follow source. Adapters trained on its codes train and render without the v9 companion decoder adapter, automatically. Not needed to generate music. The original repository states no licence and all rights stay with its author; the encoder is fine-tuned from MERT-v2-FullSong, licensed CC BY-NC 4.0.",
+      "description": "WannabeTokenizer V1 by ManyOtherFunctions (original: https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer), the earlier checkpoint of the alternative YuE2 real-audio tokenizer. Optional; V2 is the recommended WannabeTokenizer. Pick it on the YuE2 Codes card or under Follow source. Adapters trained on its codes train and render without the v9 companion decoder adapter, automatically. Not needed to generate music. The original repository states no licence and all rights stay with its author; the encoder is fine-tuned from MERT-v2-FullSong, licensed CC BY-NC 4.0.",
       "tags": [],
       "companions": []
     },
@@ -10601,6 +10631,185 @@
         {
           "filename": "config.json",
           "required": true
+        }
+      ]
+    },
+    {
+      "id": "midi-generaluser-gs",
+      "filename": "GeneralUser-GS.sf2",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "soundfonts",
+      "displayName": "GeneralUser GS 2.0.3 SoundFont",
+      "quant": "SF2",
+      "sizeBytes": 32319396,
+      "repo": "scragnog/HOT-Step-SoundFonts",
+      "description": "Optional General MIDI playback bank for MIDI Studio, by S. Christian Collins. GeneralUser GS License v2.0.",
+      "tags": [
+        "midi",
+        "soundfont"
+      ],
+      "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
+      "companions": [
+        {
+          "filename": "LICENSE.txt",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "midi-fluidr3-gm",
+      "filename": "FluidR3_GM.sf2",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "soundfonts",
+      "displayName": "FluidR3 GM SoundFont",
+      "quant": "SF2",
+      "sizeBytes": 148398306,
+      "repo": "scragnog/HOT-Step-SoundFonts",
+      "description": "Optional stereo General MIDI bank by Frank Wen and contributors. MIT licence.",
+      "tags": [
+        "midi",
+        "soundfont"
+      ],
+      "sha256": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+      "companions": [
+        {
+          "filename": "FluidR3_COPYING.txt",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "midi-fluidr3-mono-gm",
+      "filename": "FluidR3Mono_GM.sf3",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "soundfonts",
+      "displayName": "FluidR3 Mono GM 2.312 SoundFont",
+      "quant": "SF3",
+      "sizeBytes": 14563174,
+      "repo": "scragnog/HOT-Step-SoundFonts",
+      "description": "Optional compact, compressed mono General MIDI bank by Michael Cowgill, based on Frank Wen’s FluidR3. MIT licence.",
+      "tags": [
+        "midi",
+        "soundfont"
+      ],
+      "sha256": "cfcd66d89e8386823400eca64934b14fbea7bf48ba1f00d21189af1262794ec2",
+      "companions": [
+        {
+          "filename": "FluidR3Mono_License.md",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "dettato-transcriber",
+      "filename": "model.safetensors",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "muscriptor/dettato",
+      "muscriptorModel": "dettato",
+      "repoPath": "dettato/model.safetensors",
+      "displayName": "dettato Transcriber",
+      "quant": "",
+      "sizeBytes": 61227952,
+      "repo": "scragnog/dettato",
+      "description": "Note transcriber for MIDI Studio and Cover Studio (61 MB). By KobiMusic (github.com/kobimusic/dettato, Apache 2.0), unmodified copy hosted by this project. Not gated.",
+      "tags": [
+        "recommended"
+      ],
+      "sha256": "696d22c5341c6e3df1bdb5670cb7945b65aa36f06811dfa5dfe73dc06cd53be5",
+      "companions": [
+        {
+          "filename": "config.json",
+          "repoPath": "dettato/config.json",
+          "required": true
+        },
+        {
+          "filename": "NOTICE",
+          "repoPath": "NOTICE"
+        }
+      ]
+    },
+    {
+      "id": "dettato-evidence",
+      "filename": "model.safetensors",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "muscriptor/dettato-evidence",
+      "muscriptorModel": "dettato-evidence",
+      "repoPath": "dettato-evidence/model.safetensors",
+      "displayName": "dettato Evidence Repairer",
+      "quant": "",
+      "sizeBytes": 19731388,
+      "repo": "scragnog/dettato",
+      "description": "Repairer that removes stray notes and tightens note times, on by default (20 MB). By KobiMusic (github.com/kobimusic/dettato, Apache 2.0), unmodified copy hosted by this project. Not gated.",
+      "tags": [],
+      "sha256": "25f06767a6ad72a9d409701b11ae500bd54622b3d7ddde8dd51152a148a3833a",
+      "companions": [
+        {
+          "filename": "config.json",
+          "repoPath": "dettato-evidence/config.json",
+          "required": true
+        },
+        {
+          "filename": "NOTICE",
+          "repoPath": "NOTICE"
+        }
+      ]
+    },
+    {
+      "id": "dettato-grouper",
+      "filename": "model.safetensors",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "muscriptor/dettato-grouper",
+      "muscriptorModel": "dettato-grouper",
+      "repoPath": "dettato-grouper/model.safetensors",
+      "displayName": "dettato Grouper",
+      "quant": "",
+      "sizeBytes": 11603972,
+      "repo": "scragnog/dettato",
+      "description": "Splits notes into instrument tracks (12 MB). By KobiMusic (github.com/kobimusic/dettato, Apache 2.0), unmodified copy hosted by this project. Part of its training data (MUSDB18, IRMAS) is licensed for non-commercial research only: check whether that matters for your use. Not gated.",
+      "tags": [],
+      "sha256": "4d46f18dc59201d4392b5ee31a3e0640ea89268cf1fa7b8b087dcd910193e07c",
+      "companions": [
+        {
+          "filename": "config.json",
+          "repoPath": "dettato-grouper/config.json",
+          "required": true
+        },
+        {
+          "filename": "NOTICE",
+          "repoPath": "NOTICE"
+        }
+      ]
+    },
+    {
+      "id": "dettato-drums",
+      "filename": "model.safetensors",
+      "role": "muscriptor",
+      "family": "shared",
+      "subdir": "muscriptor/dettato-drums",
+      "muscriptorModel": "dettato-drums",
+      "repoPath": "dettato-drums/model.safetensors",
+      "displayName": "dettato Drums",
+      "quant": "",
+      "sizeBytes": 20195244,
+      "repo": "scragnog/dettato",
+      "description": "Drum hit transcriber (20 MB). By KobiMusic (github.com/kobimusic/dettato, Apache 2.0), unmodified copy hosted by this project. Part of its training data (MUSDB18, IRMAS) is licensed for non-commercial research only: check whether that matters for your use. Not gated.",
+      "tags": [],
+      "sha256": "fbdf6243f721dc2e445270671a9361104028d331b6b9d4641ce24102cdef9613",
+      "companions": [
+        {
+          "filename": "config.json",
+          "repoPath": "dettato-drums/config.json",
+          "required": true
+        },
+        {
+          "filename": "NOTICE",
+          "repoPath": "NOTICE"
         }
       ]
     }

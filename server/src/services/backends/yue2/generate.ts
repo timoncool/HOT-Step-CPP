@@ -77,7 +77,7 @@ export function jobCover(job: GenerationJob): { cover: Yue2CoverSubmission; abc:
   const abc = typeof opts.yue2Abc === 'string' ? opts.yue2Abc : '';
   return { cover, abc };
 }
-import { applyYue2StyleTemplate, splitYue2Tail, type Yue2StyleTemplate } from './style.js';
+import { applyYue2StyleTemplate, splitYue2Tail, stripYue2Bpm, type Yue2StyleTemplate } from './style.js';
 import { instrumentalScore, instrumentalStyle, type InstrumentalMode } from './instrumentalScore.js';
 import type { GenerationJob, StageTiming } from '../../generation/jobTypes.js';
 import type { PollWatchdogOptions } from '../../generation/pollUntilDone.js';
@@ -267,12 +267,16 @@ function yue2StyleForAdapter(
   // composed string is byte-identical to what it was before any of this.
   const supplied = !!(userBpm || userKey);
   const split = supplied ? splitYue2Tail(caption) : { caption, bpm: '', key: '' };
+  // #391: a BPM anywhere else in the caption (text typed after it) would
+  // still reach the model next to the field's. The field wins.
+  const inner = userBpm ? stripYue2Bpm(split.caption) : { caption: split.caption, bpms: [] };
+  const captionBpms = [split.bpm, ...inner.bpms].filter((b) => b && b !== userBpm);
   const bpm = userBpm || split.bpm;
   const key = userKey || split.key;
-  const style = applyYue2StyleTemplate({ trigger, caption: split.caption, template, bpm, key });
+  const style = applyYue2StyleTemplate({ trigger, caption: inner.caption, template, bpm, key });
   if (supplied) {
     const replaced = [
-      userBpm && split.bpm && split.bpm !== userBpm ? `BPM ${split.bpm} -> ${userBpm}` : '',
+      userBpm && captionBpms.length ? `BPM ${[...new Set(captionBpms)].join('/')} -> ${userBpm}` : '',
       userKey && split.key && split.key !== userKey ? `key ${split.key} -> ${userKey}` : '',
     ].filter(Boolean).join(', ');
     notes.push('Style tail: '
@@ -303,6 +307,17 @@ function yue2StyleForAdapter(
 /** The Cover Studio's instrumentalise choice; anything but 'resting' is the default. */
 const yue2InstrumentalMode = (params: Record<string, unknown>): InstrumentalMode =>
   params.yue2InstrumentalMode === 'resting' ? 'resting' : 'overlap';
+
+/** Whether a lyric-less render moves the plan's Vocal melody onto Ins.
+ *  'auto' (the default) moves only without an LM adapter: an adapter learned
+ *  its instrumental tracks with the lead on Vocal (sheetsage writes it there),
+ *  so the moved score is one it never saw (#401), the same reason its style is
+ *  left as composed. Cover Studio's instrumentalise choice always moves. */
+export function yue2MovesMelody(params: Record<string, unknown>, adapted: boolean): boolean {
+  if (params.yue2InstrumentalMelody === 'move' || params.yue2InstrumentalMode !== undefined) return true;
+  if (params.yue2InstrumentalMelody === 'keep') return false;
+  return !adapted;
+}
 
 /** An instrumental render's score: the Vocal melody moved onto Ins
  *  (instrumentalScore.ts), with what happened written to `notes`. */
@@ -596,7 +611,9 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   const abcRaw = typeof params.yue2Abc === 'string' ? params.yue2Abc : '';
   const abcUsed = abcRaw.trim() && cot !== 'off' ? abcRaw : undefined;
   if (abcRaw.trim() && !abcUsed) notes.push('A previewed score was supplied but Chain of Thought is "off" — the score was ignored.');
-  const abc = abcUsed && !lyrics ? yue2InstrumentalAbc(abcUsed, notes, yue2InstrumentalMode(params)) : abcUsed;
+  const moveMelody = !!abcUsed && !lyrics && yue2MovesMelody(params, adapted);
+  const abc = moveMelody ? yue2InstrumentalAbc(abcUsed!, notes, yue2InstrumentalMode(params)) : abcUsed;
+  if (abcUsed && !lyrics && !moveMelody) notes.push('Instrumental: melody kept on Vocal, as the LM adapter trained it');
 
   // C6 lyric schedule: ties each sung lyric block to its score section's
   // timing. Off by default (2026-10-12: condition strength 1 with the old
@@ -819,6 +836,7 @@ async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt, s
   startGenerationLog(job.id, 'yue2-text2music');
   logGenerationParams(job.id, req as unknown as Record<string, unknown>);
   for (const n of notes) log('WARNING', `[YuE2] ${n}`);
+  if (captured?.cover.melodyFromInstrument) log('INFO', '[YuE2] Cover melody from the instrument part (Vocal was empty).');
   const section = jobContinuation(job);
   if (section) {
     job.stage = 'YuE2: reading source recording...';
@@ -1048,7 +1066,10 @@ export async function planYue2Jobs(members: Yue2PreparedJob[], _leadSignal?: Abo
     autoReplan.accepted = yue2PlanUsable(picked.pick.verdict, p.instrumental);
     if (p.replanFlags) autoReplan.clean = picked.clean;
     const notes: string[] = [];
-    m.req.abc = m.req.lyrics ? p.sheets[picked.index] : yue2InstrumentalAbc(p.sheets[picked.index], notes, yue2InstrumentalMode(m.job.params));
+    const adapted = yue2StackFrom(jobPick(m.job).adapters).length > 0;
+    if (m.req.lyrics) m.req.abc = p.sheets[picked.index];
+    else if (yue2MovesMelody(m.job.params, adapted)) m.req.abc = yue2InstrumentalAbc(p.sheets[picked.index], notes, yue2InstrumentalMode(m.job.params));
+    else { m.req.abc = p.sheets[picked.index]; notes.push('Instrumental: melody kept on Vocal, as the LM adapter trained it'); }
     m.abcPlanned = true;
     for (const n of notes) m.log('INFO', `[YuE2] ${n}`);
     m.req.seed = seed;
@@ -1489,6 +1510,11 @@ function yue2FinishNeedsGpu(params: any): boolean {
     || !!params.whisperLyricsEnabled || !!params.yue2AlignLyrics || !!params.coverArtEnabled;
 }
 
+/** Preserve the source of a fallback melody in the saved health and log. */
+export function coverScoreHealth(health: Yue2ScoreHealth, cover?: Yue2CoverSubmission): Yue2ScoreHealth {
+  return cover?.melodyFromInstrument ? { ...health, reason: `${health.reason}; melody from the instrument part` } : health;
+}
+
 /** Save, post-process, transcribe, align and persist one job's tracks, then
  *  mark it succeeded: the tail of the old single-job path, unchanged. */
 async function finishYue2Job(
@@ -1500,7 +1526,7 @@ async function finishYue2Job(
   {
     // Healthy-but-long vs runaway: the score says which, when there is one
     // (cot=off renders have no plan stage and no score to read).
-    const scoreHealth = finalDetail.abc ? classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', activeStyleNorms(jobPick(job))) : undefined;
+    const scoreHealth = finalDetail.abc ? coverScoreHealth(classifyYue2Score(finalDetail.abc, finalDetail.end_reason, req.lyrics ?? '', activeStyleNorms(jobPick(job))), cover) : undefined;
     if (scoreHealth) {
       log(scoreHealth.verdict === 'runaway' ? 'WARNING' : 'INFO',
         `[YuE2] Score: ${scoreHealth.verdict} — ${scoreHealth.reason}`);

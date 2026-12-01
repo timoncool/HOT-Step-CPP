@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { partialMidiFromEvents, readGrid, alignToAudio, exportArgs, speculativeArgs, modelDir } from './muscriptor.js';
+import { withDettatoTotal, partialMidiFromEvents, readGrid, alignToAudio, exportArgs, speculativeArgs, modelDir } from './muscriptor.js';
 import { parseMidiFile } from './midiParser.js';
 
 test('speculativeArgs drafts with small only for large, when on and small is downloaded', () => {
@@ -9,6 +9,15 @@ test('speculativeArgs drafts with small only for large, when on and small is dow
   assert.deepEqual(speculativeArgs('large', true, false), []);
   assert.deepEqual(speculativeArgs('medium', true, true), []);
   assert.deepEqual(speculativeArgs('small', true, true), []);
+});
+
+test('dettato total keeps every part readable on its own (three folders, repairer missing)', () => {
+  const row = (downloaded: boolean) => ({ downloaded, sizeBytes: downloaded ? 10 : 0, downloading: false, receivedBytes: 0, totalBytes: 0 });
+  const out = withDettatoTotal({ dettato: row(true), 'dettato-evidence': row(false), 'dettato-grouper': row(true), 'dettato-drums': row(true) });
+  assert.equal(out.dettato.downloaded, false, 'the total needs all four');
+  assert.equal(out.dettato.sizeBytes, 30);
+  assert.equal(out['dettato-transcriber'].downloaded, true, 'the transcriber has its own row');
+  assert.equal(out['dettato-evidence'].downloaded, false);
 });
 
 test('partialMidiFromEvents keeps completed notes and drops the open one', () => {
@@ -27,6 +36,16 @@ test('partialMidiFromEvents keeps completed notes and drops the open one', () =>
   assert.equal(piano.channel, 0);
   assert.ok(Math.abs(piano.start - 0.5) < 0.002 && Math.abs(piano.duration - 1) < 0.002);
   assert.equal(parsed.notes.find(n => n.pitch === 36)!.channel, 9);
+});
+
+test('partialMidiFromEvents writes the event velocity, 100 without one', () => {
+  const mid = partialMidiFromEvents([
+    { type: 'note_start', index: 0, pitch: 60, time: 0, instrument: 'voice', velocity: 37 },
+    { type: 'note_end', index: 0, time: 1 },
+    { type: 'note_start', index: 1, pitch: 62, time: 2, instrument: 'voice' },
+    { type: 'note_end', index: 1, time: 3 },
+  ])!;
+  assert.deepEqual(parseMidiFile(mid).notes.map(n => n.velocity), [37, 100]);
 });
 
 test('partialMidiFromEvents is null when no note completed', () => {

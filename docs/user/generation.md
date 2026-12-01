@@ -287,8 +287,17 @@ copied into that folder and appear in the list.
 
 ### Batch size
 
-Asks for several tracks from one request (1 to 9). The LM plans that many variations, then
-the DiT renders them one after another, each as its own song in the Library. With the LM
+Asks for several tracks from one request (1 to 9). The LM plans that many variations, one
+plan per track, then the DiT renders them one after another, each as its own song in the
+Library. How many tracks one LM pass plans depends on the card's memory, since each track in
+a pass costs about 2.3 GB on the 4B LM: 4 on a 24 GB card, 2 on a 16 GB card, 1 on a smaller
+card, a non-NVIDIA GPU, or a 24 GB card with Keep models in VRAM on. More tracks run as further
+passes, so every track still gets its own plan. Track *n* is planned with LM seed and
+Generation Seed both raised by *n* - 1, and saves those two seeds. A plan made in a batch
+is not quite the plan the same seeds give alone: songs planned together match their solo
+plan for roughly the first 30 seconds of music, then go their own way, like a fresh take.
+So re-rendering one track of a batch on its own from its saved seeds gives the same
+opening and a different rest. The same seeds in the same batch give the same plans again. With the LM
 switched off, and for cover and repaint tasks, the extra tracks reuse the same plan with a
 different random DiT seed each. The generation timeout in Settings applies per track, not
 per batch.
@@ -571,28 +580,39 @@ re-runs from the Library wait in the same line.
   the first track you queue in Lyric Studio goes up with the ones queued right after it
   rather than starting alone; the engine takes at most four songs per batch (a compiled
   limit, not a setting), and songs that have been waiting longer than that are sent at once.
+- ACE-Step songs waiting behind the one about to plan, with the same LM model, LM adapter
+  and LM settings, are planned in the same LM pass, as many as one pass holds on your card
+  (see [Batch size](#batch-size)), so a card that plans one track per pass never does this. Each still renders on
+  its own turn; only the planning is
+  shared, which saves an LM load and a pass for each song that joins. As with a batch
+  (see [Batch size](#batch-size)), a song's plan then differs from its solo plan after
+  roughly the first 30 seconds. Songs with the LM
+  switched off, cover and repaint tasks, and songs whose plans are already cached never
+  join. The Lyric Studio queue boxes them as "planned together", with the time the songs
+  took between them. If the shared pass fails or is cancelled, each song plans alone.
 - Every finished row shows a ratio next to its length: audio seconds per second of
   generation, so 3.0 means a minute of music took twenty seconds.
 - The queue survives a page reload and a full restart of the app, because the server keeps
   it in its database. Songs that had not been sent to the engine yet carry on once it is
   ready. A song that was rendering when the app stopped is marked interrupted, with a note
-  to check the Library, and only Retry renders it again. A browser-owned queue (see
-  below) reconnects running jobs after a page reload instead; after a full restart it
-  holds unstarted and interrupted songs and a banner offers Resume or Discard.
+  to check the Library, and only Retry renders it again.
 - The Queue section has Retry for failed items, Clear Done for finished ones, and Reset,
   which cancels everything active and pending on the server. Send To Playlist (off by
   default) adds each finished song to the playlist.
-- The queue itself lives either in your browser or on the server; a fresh install is
-  server-owned from the start. An older browser-owned queue with pending work moves to
+- A Lyric Studio song that could not be queued at all, for example because the song or
+  its album preset changed before its render started, shows as a failed row with the
+  reason, and stays there after a reload. Retry submits it again with the song and preset
+  as they are now; Clear Done removes it. A Lyric Studio render that fails and then
+  succeeds on Retry is still listed under its song.
+- The queue lives on the server; a fresh install is server-owned from the start. An
+  older browser-owned queue with pending work moves to
   the server automatically the next time you load the app, keeping each item's state
   (queued work keeps running, nothing needs a manual Resume); finished history stays
   where it is. A versioned backup is kept regardless, and nothing is deleted. You only
-  see a banner about this if the move gets stuck, with Retry and Export and roll back
-  buttons. Once a move has started, the browser queue stays paused — it does not pick
-  back up on its own — until one of those two resolves it, so nothing can run twice.
-  The same banner appears if a roll back fails, for example because the server was
-  still submitting an item: the server queue stays paused and the browser queue stays
-  paused until you retry the roll back or move the queue to the server again.
+  see a banner about this if the move gets stuck, with a Retry button. Until the move
+  finishes, Create and Lyric Studio don't queue new songs, so nothing can run twice.
+  A queue that was rolled back to the browser in an earlier version moves to the server
+  the same way, since the browser no longer runs a queue of its own.
 
 An external agent (Claude Code, Codex) can also submit and poll generations through the
 `hotstep` MCP server, on ACE-Step 1.5, MiniMax-Music3 and YuE2. Stable Audio 3 is not
@@ -622,8 +642,9 @@ These task names describe ACE-Step engine modes. YuE2 Cover Studio submits an or
 YuE2 generation with `yue2Cover` source identity and an approved `yue2Abc` score;
 the AR composer follows that score instead of planning a new one. It does not run
 ACE-Step's `cover` or `cover-nofsq` mode. ACE-Step skips the LM stage for cover,
-cover-nofsq, repaint, lego and extract; the caption and lyrics go to the DiT as
-written. lego, extract and complete need a base or SFT DiT, not a turbo model.
+cover-nofsq, repaint, lego, extract and complete. The DiT receives the source and
+uses the caption and lyrics as written. Use a base or SFT DiT for lego, extract
+and complete.
 Stem Separator's extract jobs run outside the shared queue, through the Stem Separator's
 own route. They use the studio's own model picker with adapters off and a random seed;
 the bar's steps, solver, schedule and guidance settings do not reach them, so the engine
@@ -642,7 +663,7 @@ Custom-Gen has two tabs when the engine is YuE2. **One-shot** is the usual page.
 1. Fill in the style and lyrics on the One-shot tab, with a `[tag]` line for each section.
 2. Open Build by section and click **Plan the score**. The planner writes a score from your form. If its sections do not match your lyric tags, the tab says so; click **Re-plan with a new seed** until they pair. A lead sheet you pasted on the One-shot tab is used as it is.
 3. Click a section on the Source bar to add it to the song, then **Generate N takes**. Keep one take, then do the next section.
-   - **New chords per take** (the default here): each take of a section you have not built yet writes its own chords and melody for that section, planned after the sections you kept, so a chorus follows on from your verse. Keep writes the kept take's lines into the song, so a repeat (a second chorus) follows the kept one. A take that could not get a usable plan follows the score for that section and says so under its name; an older engine cannot plan this way, and says so too. A take costs a few seconds more for the planning.
+   - **New chords per take** (the default here): each take of a section you have not built yet writes its own chords and melody for that section, planned after the sections you kept and in the key of their place in the score, so a chorus follows on from your verse. Keep writes the kept take's lines into the song, so a repeat (a second chorus) follows the kept one. A take that could not get a usable plan follows the score for that section and says so under its name; an older engine cannot plan this way, and says so too. A take costs a few seconds more for the planning.
    - **Follow the score** (the default in Cover Studio): every take of a section follows the same score lines, so takes differ in performance, not in chords.
 4. **Condition strength** and **AR strength** can be changed until you keep the first take; Apply rebuilds the build and drops the takes made before it. After a keep they are locked, and changing them starts a fresh build.
 5. **Render Final Song** saves the kept sections as a song in the Library, with the usual post-processing.

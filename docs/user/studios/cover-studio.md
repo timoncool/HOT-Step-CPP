@@ -8,8 +8,8 @@ and follows the source's feel, with no melody guarantee. HeartMuLa's MuLaCover
 mode uses the approved Prepare lead sheet, four style tag fields and lyrics;
 it needs its separate non-commercial model pack.
 YuE2 and HeartMuLa share a lead-sheet source picker for SheetSage2,
-SheetSage2-Refined, MuScriptor and YourMT3+/ChordNet. Saved drafts keep their
-source choice; MuScriptor chords are estimates.
+SheetSage2-Refined, MuScriptor, dettato and YourMT3+/ChordNet. Saved drafts keep their
+source choice; MuScriptor and dettato chords are estimates.
 
 ![Cover Studio](../../images/hot-step-cover-studio.webp)
 
@@ -32,6 +32,7 @@ Unavailable sources stay selectable; the score panel says what is missing.
 | SheetSage2 | The SheetSage2 model in Model Manager. |
 | SheetSage2-Refined | SheetSage2 and its Refined overlay in Model Manager. |
 | MuScriptor | A MuScriptor transcription model, Beat This! and a build containing `ace-midi`. The readiness message names the chosen model and missing files. |
+| dettato | All four dettato models (transcriber, grouper, drums and repairer, about 112 MB in total), Beat This! and a build containing `ace-midi`. They are not gated and need no token. Prepare runs dettato with the repairer on unless you switch **Evidence repairer** off under the picker; the choice is saved with the draft, and a draft from before the switch counts as on. With it off, the repairer's model is not needed. The readiness message names each missing model. |
 | YourMT3+ / ChordNet | `yourmt3-F32.gguf` and `chordnet-F32.gguf` in the `muscriptor` folder of your models folder, Beat This! and a build containing `ace-midi`. You convert the two models yourself with `engine/tools/convert-yourmt3.py` and `convert-chordnet.py`. There is no download, because we cannot yet redistribute them. The readiness message names each missing file. |
 
 A new draft uses the picker's choice, or snapshots the **Models** default if
@@ -44,14 +45,14 @@ score and changing its source use the same draft and current revision.
 Changing the source or replacing the audio on an open draft clears its score
 and approval. Review and approve the new sheet before rendering. Transcription
 uses the draft's saved source. **Chords: estimated** means the chord symbols are
-an estimate, as with MuScriptor. Check them against the recording before approving.
+an estimate, as with MuScriptor and dettato. Check them against the recording before approving.
 If transcription produces ABC without a readable tempo, the ABC stays editable;
 add a tempo before trying to render.
 
 Dataset sidecar scores and MusicXML imports remain editable and approvable
 without installing a transcriber. A missing source model blocks transcription,
 not approval of a supplied score. There is no MIDI Studio hand-off button;
-MuScriptor can be selected directly here.
+MuScriptor and dettato can be selected directly here.
 
 ## HeartMuLa lead-sheet cover
 
@@ -70,7 +71,8 @@ number. Tags and seed are saved with the cover draft separately from SA3 setting
 Use Intro, Verse, Chorus, Bridge and Outro lyric section markers. Unmarked
 lyrics start as Verse. An instrumental cover uses Intro. A cover stops at the
 lead sheet's length, up to 300 seconds; the model can end it earlier. Trailing
-padding does not extend the song. The approved ABC supplies melody, chords and tempo.
+padding does not extend the song.
+When the length cap cuts the song, its last 1.5 seconds fade out. The approved ABC supplies melody, chords and tempo.
 Chord roots and slash chords accept ASCII or Unicode flats and sharps, including
 the symbols produced by SheetSage2 score parsing.
 HeartMuLa uses the same confirmed score/lyrics checks as YuE2, with no YuE2
@@ -321,7 +323,7 @@ Cover Studio draft to resume the workflow.
    box; text you have already typed is kept.
    Importing over an existing score asks before replacing it. Neither path uses
    source audio as an inference conditioning signal after approval.
-   A score with no sounding Vocal bar fails a vocal cover with "The transcriber heard no melody in this source"; add a melody note before confirming or generating. An instrumental cover (Instrumental on, or no lyrics) also accepts a score whose Vocal line is silent as long as the Ins line sounds; a score where nothing sounds still fails.
+   For a vocal cover, when Vocal has no sounding notes and Ins has a melody, YuE2 uses the instrument part as the vocal melody. A sounding Vocal part stays unchanged. An instrumental cover (Instrumental on, or no lyrics) also accepts a silent Vocal when Ins sounds; a score where nothing sounds still fails with "The transcriber heard no melody in this source".
 3. Prepare the score in two steps, **1. Fix structure** then **2. Assign lyrics**
    (see [Prepare](#prepare-fix-the-structure-then-assign-lyrics)). Each step ends
    with a confirmation, and Generate stays disabled until both are current for the
@@ -743,10 +745,13 @@ it; the composer then leans toward those. **Source adherence** (0 to 1, default
 0.5) is the share of each moment taken from the source: on a 20-second test, 0.5
 kept 83% of the render on the source's top codes and 1.0 kept all of it.
 **Source tokenizer**, below it, picks the real-audio tokenizer that reads the
-recording: v9 (`yue2-tok-f16`, the default) or WannabeTokenizer V1 or V2 by
-ManyOtherFunctions (`yue2-wannabe-v1-f16`, `yue2-wannabe-v2-f16`). Each is a
-separate download from the Model Manager. WannabeTokenizer reads the recording at
-its own level, where v9 first brings it to -14 LUFS. Reading a recording takes a
+recording: v9 (`yue2-tok-f16`, the default) or WannabeTokenizer V1, V2 or V3 by
+ManyOtherFunctions (`yue2-wannabe-v1-f16`, `yue2-wannabe-v2-f16`,
+`yue2-wannabe-v3-f16`). Each is a separate download from the Model Manager. v9
+first brings the recording to -14 LUFS. WannabeTokenizer V1 and V2 read it at its
+own level. V3 moves a recording whose gated RMS level is outside -19 to -13 dBFS
+to the nearer edge of that range, with one gain for the whole song, and reads
+anything inside it as it is. Reading a recording takes a
 few seconds the first time and is cached after that, separately per tokenizer. Follow
 source switches itself off while the pitch is shifted or a BPM is set, because
 the guide carries the source's own key and timing and would pull the render back
@@ -881,3 +886,5 @@ your lyric edits and queued execution remain separate from list refreshes.
 - [Generation](../generation.md)
 - [Backends](../backends.md)
 - [Adapters](../adapters.md)
+
+YuE2 covers and new section builds capture the model picker settings with the adapter pair and AR strength chosen in Cover Studio. Changing a strength takes effect when the model next loads.

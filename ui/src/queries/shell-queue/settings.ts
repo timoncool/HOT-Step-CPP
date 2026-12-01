@@ -6,12 +6,14 @@ import { queryOptions } from '@tanstack/react-query';
 import { adapterApi, healthApi, profileApi, reportLogsApi, settingsApi } from '../../services/api';
 import { audioQueueApi } from '../../services/audioQueueApi';
 import { dataFolderApi } from '../../services/dataFolderApi';
+import { workspaceArchiveApi, type ArchiveImportJob, type ArchiveJob } from '../../services/workspaceArchiveApi';
 import { updatesApi, type UpdateRestartAttempt } from '../../services/updatesApi';
-import { completedUpdate, updatesViewState } from '../../components/settings/updatesViewState';
+import { completedUpdate, updatesViewState } from '../../stores/updatesViewState';
 import { getStemStats } from '../../services/stemStudioApi';
 import { serverKey, sharedKeys } from '../keys';
 import { pollWhile } from '../contract';
 import type { EngineWorkersResponse } from '../../../../server/src/contracts/settings';
+import { byNumber } from '@/utils/sort';
 
 export const healthOptions = () => queryOptions({
   queryKey: serverKey('shell-queue/health'),
@@ -52,7 +54,7 @@ export const reportFailedJobOptions = () => queryOptions({
   queryKey: serverKey('shell-queue/report-failed-job', { auth: true }),
   queryFn: async ({ signal }) => {
     const { items } = await audioQueueApi.list({ signal });
-    return items.filter(i => i.status === 'failed').sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
+    return items.filter(i => i.status === 'failed').sort(byNumber(x => x.updatedAt, 'desc'))[0] ?? null;
   },
   staleTime: 0,
 });
@@ -78,10 +80,33 @@ export const dataFolderOptions = () => queryOptions({
   staleTime: 0,
 });
 
+/** The workspace export job; polled while it holds or runs. */
+export const workspaceArchiveJobOptions = () => queryOptions({
+  queryKey: serverKey('shell-queue/workspace-archive-job'),
+  queryFn: ({ signal }) => workspaceArchiveApi.job({ signal }),
+  staleTime: 0,
+  refetchInterval: pollWhile<{ job: ArchiveJob | null }>(d => d?.job?.state === 'holding' || d?.job?.state === 'running', 1000),
+});
+
+/** The workspace import job; polled while it runs. The server restarts when it finishes, so the poll then fails and backs off. */
+export const workspaceArchiveImportJobOptions = () => queryOptions({
+  queryKey: serverKey('shell-queue/workspace-archive-import-job'),
+  queryFn: ({ signal }) => workspaceArchiveApi.importJob({ signal }),
+  staleTime: 0,
+  refetchInterval: pollWhile<{ job: ArchiveImportJob | null }>(d => d?.job?.state === 'running', 1000),
+});
+
+/** Bytes per category, blockers and (when given) the destination's checks. Fresh per ask. */
+export const workspaceArchivePreviewOptions = (destination: string) => queryOptions({
+  queryKey: serverKey('shell-queue/workspace-archive-preview', { filters: { destination } }),
+  queryFn: ({ signal }) => workspaceArchiveApi.preview(destination, { signal }),
+  staleTime: 0,
+});
+
 /** An explicit adapter-folder scan (a read-only POST). Fresh per click.
  *  Owned by global-models; re-exported so settings-area consumers keep one
  *  import surface. */
-export { adapterScanOptions } from '../global-models/options';
+export { adapterScanOptions } from '@/queries/global-models/options';
 
 /** One directory listing in the file browser. Fresh each time it is opened,
  *  since files come and go; the cache only joins repeated requests. */

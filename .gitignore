@@ -5,6 +5,7 @@ node_modules/
 ui/dist/
 server/dist/
 build/
+!ui/src/components/cover-studio/build/
 
 # Data (local, not committed)
 server/data/
@@ -97,6 +98,8 @@ tools/codegraph/node_modules/
 !tools/sa3-training-check.mjs
 !tools/sa3-synth-model-check.mts
 !tools/lead-sheet-reference/
+!tools/dettato-reference/
+tools/dettato-reference/__pycache__/
 !tools/lead-sheet-port-spike/
 !tools/yue2-aitk-reference/
 !tools/yue2-aitk-reference/**
@@ -108,6 +111,7 @@ tools/mcp-lyricstudio/node_modules/
 tools/mcp-hotstep/node_modules/
 !tools/discord-claude/
 !tools/lm-attr-probe/
+!tools/yue2-ctc-align/
 !tools/mm3-reg-corpus/
 !tools/mm3-trim-silence/
 !tools/vocal-end/

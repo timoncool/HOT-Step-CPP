@@ -12,6 +12,10 @@
     "start": "tsx src/index.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "lyrics:fixtures": "tsx scripts/lyrics-fixtures.ts",
+    "lyrics:drift": "tsx scripts/lyrics-drift.ts",
+    "lyrics:score": "tsx scripts/lyrics-fixtures.ts score",
+    "lyrics:fixtures:list": "tsx scripts/lyrics-fixtures.ts list",
     "postinstall": "npm rebuild better-sqlite3"
   },
   "dependencies": {
@@ -29,6 +33,7 @@
     "music-metadata": "^11.12.3",
     "undici": "^7.25.0",
     "uuid": "^11.1.0",
+    "yauzl": "^3.4.0",
     "zod": "3.25.76"
   },
   "devDependencies": {
@@ -39,6 +44,7 @@
     "@types/multer": "^2.1.0",
     "@types/node": "^22.14.0",
     "@types/uuid": "^10.0.0",
+    "@types/yauzl": "^3.4.0",
     "tsx": "^4.19.3",
     "typescript": "~5.8.2"
   },

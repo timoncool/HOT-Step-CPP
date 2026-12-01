@@ -337,6 +337,7 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
         lm_fatal("model-load", "cannot load the LM base " + a.lm_path);
         return 1;
     }
+    g_lm_train_down_scale = lm.ffn_down_scale;  // same backend on the low-VRAM re-load below
     const Qwen3LMConfig & c = lm.cfg;
     const int             H = c.hidden_size, V = c.vocab_size;
     jl("{\"type\":\"model\",\"stage\":\"lm\",\"path\":\"%s\",\"ms\":%lld,\"layers\":%d,\"hidden\":%d,\"vocab\":%d}",
@@ -519,6 +520,9 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
                           : (size_t) ((int64_t) a.lokr_dim * out_k + in_n * (int64_t) a.lokr_dim);
             } else {
                 np += (size_t) in_dim * (size_t) a.rank + (size_t) a.rank * (size_t) out_dim;
+                if (a.dora) {
+                    np += (size_t) out_dim;  // the magnitude vector
+                }
             }
         }
         vm.lora_params = np * (size_t) c.n_layers;
@@ -2199,6 +2203,17 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
                 rc = 1;
                 break;
             }
+            // A non-finite loss poisons the optimizer state and the epoch mean
+            // (NaN then wins the "best" test and gets exported), so stop here,
+            // before any of that, and leave the last good adapter on disk.
+            if (!std::isfinite(ce)) {
+                char why[192];
+                snprintf(why, sizeof(why), "%s loss is not finite (%g) at epoch %d, micro-step %d; stopping without saving",
+                         is_reg ? "reg" : "training", ce, epoch + 1, t);
+                lm_fatal("numerics", why);
+                rc = 1;
+                break;
+            }
             if (is_reg) {
                 reg_ms_sum += ggml_time_ms() - t_reg0;
                 // Kept out of the style loss on purpose: it is a different
@@ -2231,6 +2246,16 @@ static int lm_train_stage(const LmTrainArgs & a, LmExportMeta * meta, LmTrainOut
             if (t % a.grad_accum == 0 || t == micro_per_ep) {
                 if (!lm_optim_step(&opt, sched, &last_stats)) {
                     lm_fatal("vram", "optimizer step failed");
+                    rc = 1;
+                    break;
+                }
+                // A finite loss does not prove finite gradients. Stop before this
+                // step's weights can be exported.
+                if (!std::isfinite(last_stats.grad_norm)) {
+                    char why[160];
+                    snprintf(why, sizeof(why), "gradient norm is not finite (%g) at epoch %d; stopping without saving",
+                             (double) last_stats.grad_norm, epoch + 1);
+                    lm_fatal("numerics", why);
                     rc = 1;
                     break;
                 }
