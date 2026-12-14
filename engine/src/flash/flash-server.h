@@ -1,0 +1,302 @@
+#pragma once
+// Included beside the other family routes, after the shared job queue.
+
+#include "flash-pipeline.h"
+
+#include <algorithm>
+#include <filesystem>
+
+namespace flash {
+
+// Live audio of streaming jobs, served by GET /flash/stream?id= as concatenated WAVs. The
+// queue, its cap and its close rules are MM3's (minimax/mm3-job.h).
+static std::mutex streams_mutex;
+static std::map<std::string, std::shared_ptr<MM3StreamQueue>> streams;
+
+// Drop queues without a reader whose job has been evicted, or that ended and were drained or
+// dropped. Runs on every Flash route; the server polls /flash/props.
+static void purge_streams() {
+    std::lock_guard<std::mutex> lock(streams_mutex);
+    for (auto it = streams.begin(); it != streams.end();) {
+        bool spent;
+        {
+            std::lock_guard<std::mutex> queue_lock(it->second->mtx);
+            const bool idle = !it->second->attached.load();
+            spent = idle && ((it->second->finished && (it->second->chunks.empty() || it->second->abandoned)) ||
+                             !job_find(it->first));
+        }
+        it = spent ? streams.erase(it) : std::next(it);
+    }
+}
+
+static std::shared_ptr<MM3StreamQueue> stream_queue(const std::string & id) {
+    std::lock_guard<std::mutex> lock(streams_mutex);
+    const auto it = streams.find(id);
+    return it == streams.end() ? nullptr : it->second;
+}
+
+struct ModelPaths {
+    std::vector<ModelEntry> lm, dit, decoder;
+    bool ready() const { return !lm.empty() && !dit.empty() && !decoder.empty(); }
+};
+
+static ModelPaths discover(const std::vector<ModelEntry> & entries) {
+    ModelPaths paths;
+    for (const auto & entry : entries) {
+        gguf_init_params params{true, nullptr};
+        gguf_context * ctx = gguf_init_from_file(entry.path.c_str(), params);
+        if (!ctx) continue;
+        const char * family = flash_gguf_family(ctx);
+        if (family && !strcmp(family, "Flash LM")) {
+            const auto depth = gguf_find_key(ctx, "qwen35.loop.depth");
+            if (depth >= 0 && gguf_get_kv_type(ctx, depth) == GGUF_TYPE_UINT32 && gguf_get_val_u32(ctx, depth) == 3) {
+                paths.lm.push_back(entry);
+            }
+        } else if (family && !strcmp(family, "Flash DiT")) {
+            const auto refiner = gguf_find_key(ctx, "dit.refiner.sha256");
+            if (refiner >= 0 && gguf_get_kv_type(ctx, refiner) == GGUF_TYPE_STRING) paths.dit.push_back(entry);
+        } else if (family && !strcmp(family, "Flash Decoder")) {
+            paths.decoder.push_back(entry);
+        }
+        gguf_free(ctx);
+    }
+    // Largest first: the full-precision file is the default, then the quant ladder downwards.
+    for (auto * list : { &paths.lm, &paths.dit, &paths.decoder }) {
+        std::stable_sort(list->begin(), list->end(), [](const ModelEntry & a, const ModelEntry & b) {
+            std::error_code ea, eb;
+            return std::filesystem::file_size(a.path, ea) > std::filesystem::file_size(b.path, eb);
+        });
+    }
+    return paths;
+}
+
+static const std::string & pick_model(const std::vector<ModelEntry> & models, const std::string & name, const char * role) {
+    if (name.empty()) return models.front().path;
+    for (const auto & model : models) {
+        if (model.name == name) return model.path;
+    }
+    throw std::runtime_error(std::string("The Flash ") + role + " " + name + " is not installed");
+}
+
+static void json_response(httplib::Response & response,
+                          const std::function<void(yyjson_mut_doc *, yyjson_mut_val *)> & fill) {
+    auto doc = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
+    auto * root = yyjson_mut_obj(doc.get());
+    yyjson_mut_doc_set_root(doc.get(), root);
+    fill(doc.get(), root);
+    size_t length = 0;
+    char * json = yyjson_mut_write(doc.get(), 0, &length);
+    if (json) {
+        response.set_content(json, length, "application/json");
+        free(json);
+    } else {
+        response.status = 500;
+        response.set_content("{}", "application/json");
+    }
+}
+
+static std::string request_text(yyjson_val * root, const char * key, size_t max) {
+    yyjson_val * value = yyjson_obj_get(root, key);
+    if (!value) return {};
+    if (!yyjson_is_str(value) || yyjson_get_len(value) > max) {
+        throw std::runtime_error(std::string("Invalid Flash ") + key);
+    }
+    std::string text(yyjson_get_str(value), yyjson_get_len(value));
+    if (text.find('\0') != std::string::npos || text_has_invalid_utf8(text)) {
+        throw std::runtime_error(std::string("Invalid UTF-8 in Flash ") + key);
+    }
+    return text;
+}
+
+static Request parse_request(const std::string & body) {
+    auto doc = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>(
+        yyjson_read(body.data(), body.size(), 0), yyjson_doc_free);
+    auto * root = yyjson_doc_get_root(doc.get());
+    if (!yyjson_is_obj(root)) throw std::runtime_error("Expected a Flash request object");
+    Request request;
+    request.caption = trim(request_text(root, "caption", 4096));
+    request.lyrics = request_text(root, "lyrics", 16384);
+    if (request.caption.empty()) throw std::runtime_error("Flash requires a caption");
+    if (auto * duration = yyjson_obj_get(root, "duration")) {
+        request.duration = yyjson_get_num(duration);
+        if (!yyjson_is_num(duration) || request.duration < 2.0 / token_rate || request.duration > max_duration) {
+            throw std::runtime_error("Flash duration must be between 0.08 and 600 seconds");
+        }
+    }
+    if (auto * depth = yyjson_obj_get(root, "depth")) {
+        if (!yyjson_is_uint(depth) || yyjson_get_uint(depth) < 1 || yyjson_get_uint(depth) > 3) {
+            throw std::runtime_error("Flash depth must be 1, 2 or 3");
+        }
+        request.depth = (int) yyjson_get_uint(depth);
+    }
+    if (auto * stream = yyjson_obj_get(root, "stream")) {
+        if (!yyjson_is_bool(stream)) throw std::runtime_error("Flash stream must be true or false");
+        request.stream = yyjson_get_bool(stream);
+    }
+    request.lm = request_text(root, "lm", 512);
+    request.dit = request_text(root, "dit", 512);
+    request.decoder = request_text(root, "decoder", 512);
+    if (auto * seed = yyjson_obj_get(root, "seed")) {
+        if (!yyjson_is_uint(seed)) throw std::runtime_error("Flash seed must be an unsigned integer");
+        request.seed = yyjson_get_uint(seed);
+    } else {
+        request.seed = std::mt19937_64(std::random_device{}())();
+    }
+    return request;
+}
+
+static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, const Request & request) {
+    const auto queue = stream_queue(job->id);
+    std::string stream_error = "failed";
+    try {
+        if (job->cancel) throw Cancelled{};
+        const auto & lm = pick_model(paths.lm, request.lm, "LM");
+        const auto & dit = pick_model(paths.dit, request.dit, "DiT");
+        const auto & decoder = pick_model(paths.decoder, request.decoder, "decoder");
+        for (const auto * path : { &lm, &dit, &decoder }) {
+            if (!registry_is_file(path->c_str())) throw std::runtime_error("A Flash model file is missing");
+        }
+        // These weights are local to the job and freed between the LM, DiT and decoder.
+        // Give each stage the space occupied by any unpinned common-model cache.
+        store_evict_all(g_store, nullptr);
+        const auto * tokenizer = store_flash_tokenizer(g_store, lm.c_str());
+        if (!tokenizer) throw std::runtime_error("Could not load the Flash tokenizer");
+        constexpr std::array phases{JobPhase::YUE2_PLAN, JobPhase::FLASH_SCORE, JobPhase::FLASH_MUSIC,
+                                    JobPhase::DIT_INFERENCE, JobPhase::VAE_DECODE};
+        SongPipeline pipeline(*tokenizer, job->cancel, [&](Stage stage, int step, int total) {
+            job_set_phase(*job, phases[(size_t) stage], step, total);
+        });
+        Chunk chunk = nullptr;
+        if (queue) {
+            chunk = [&](const std::vector<float> & samples) {
+                const int count = (int) (samples.size() / 2);
+                std::vector<float> planar(samples.size());
+                for (int i = 0; i < count; ++i) {
+                    planar[i] = samples[(size_t) i * 2];
+                    planar[count + i] = samples[(size_t) i * 2 + 1];
+                }
+                mm3_stream_push(*queue, audio_encode_wav_s16(planar.data(), count, 48000), 48000);
+            };
+        }
+        Result result = pipeline.render(request, lm.c_str(), dit.c_str(), decoder.c_str(), chunk);
+        if (job->cancel) throw Cancelled{};
+        if (result.wav.empty()) throw std::runtime_error("Flash WAV encoding failed");
+
+        auto doc = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
+        auto * plan = yyjson_mut_obj(doc.get());
+        yyjson_mut_doc_set_root(doc.get(), plan);
+        yyjson_mut_obj_add_strcpy(doc.get(), plan, "bpm", result.plan.bpm.c_str());
+        yyjson_mut_obj_add_strcpy(doc.get(), plan, "keyscale", result.plan.key.c_str());
+        yyjson_mut_obj_add_strcpy(doc.get(), plan, "timesignature", result.plan.metre.c_str());
+        yyjson_mut_obj_add_real(doc.get(), plan, "duration", result.plan.duration);
+        char * json = yyjson_mut_write(doc.get(), 0, nullptr);
+        if (!json) throw std::runtime_error("Could not serialize the Flash plan");
+        job->result_flash_plan = json;
+        free(json);
+        job->result_abc = std::move(result.score);
+        job->result_body = std::move(result.wav);
+        job->result_mime = "audio/wav";
+        stream_error.clear();
+        job_set_phase(*job, JobPhase::DONE);
+        job->status.store(1);
+    } catch (const Cancelled &) {
+        stream_error = "cancelled";
+        job_set_phase(*job, JobPhase::CANCELLED);
+        job->status.store(3);
+    } catch (const std::exception & error) {
+        job->result_error = error.what();
+        fprintf(stderr, "[Flash] %s failed: %s\n", job->id.c_str(), error.what());
+        job_set_phase(*job, JobPhase::FAILED);
+        job->status.store(2);
+    }
+    if (queue) mm3_stream_close(*queue, stream_error);
+}
+
+static void register_routes(httplib::Server & server) {
+    const auto paths = std::make_shared<const ModelPaths>(discover(g_registry.flash));
+    server.Get("/flash/props", [paths](const httplib::Request &, httplib::Response & response) {
+        purge_streams();
+        json_response(response, [&](auto * doc, auto * root) {
+            yyjson_mut_obj_add_str(doc, root, "backend", "flash");
+            yyjson_mut_obj_add_bool(doc, root, "synth_ready", paths->ready());
+            auto add = [&](const char * key, const std::vector<ModelEntry> & models) {
+                auto * array = yyjson_mut_obj_add_arr(doc, root, key);
+                for (const auto & model : models) yyjson_mut_arr_add_strcpy(doc, array, model.name.c_str());
+            };
+            add("lm", paths->lm);
+            add("dit", paths->dit);
+            add("decoder", paths->decoder);
+        });
+    });
+    server.Post("/flash/synth", [paths](const httplib::Request & http, httplib::Response & response) {
+        Request request;
+        try {
+            request = parse_request(http.body);
+        } catch (const std::exception & error) {
+            response.status = 400;
+            json_response(response, [&](auto * doc, auto * root) {
+                yyjson_mut_obj_add_strcpy(doc, root, "error", error.what());
+            });
+            return;
+        }
+        if (!paths->ready()) {
+            response.status = 503;
+            json_response(response, [](auto * doc, auto * root) {
+                yyjson_mut_obj_add_str(doc, root, "error", "Flash needs an LM, DiT and decoder GGUF");
+            });
+            return;
+        }
+        const auto job = job_create();
+        purge_streams();
+        if (request.stream) {
+            std::lock_guard<std::mutex> lock(streams_mutex);
+            streams[job->id] = std::make_shared<MM3StreamQueue>();
+        }
+        const bool request_stream = request.stream;
+        work_push([job, paths, request = std::move(request)] { run_job(job, *paths, request); });
+        json_response(response, [&](auto * doc, auto * root) {
+            yyjson_mut_obj_add_strcpy(doc, root, "job_id", job->id.c_str());
+            yyjson_mut_obj_add_bool(doc, root, "streaming", request_stream);
+        });
+    });
+    // One reader per job; chunks are consumed as they are sent. Same transport as GET /mm3/stream.
+    server.Get("/flash/stream", [](const httplib::Request & http, httplib::Response & response) {
+        purge_streams();
+        const auto queue = stream_queue(http.get_param_value("id"));
+        const auto refuse = [&](int status, const char * error) {
+            response.status = status;
+            json_response(response, [&](auto * doc, auto * root) { yyjson_mut_obj_add_str(doc, root, "error", error); });
+        };
+        if (!queue) return refuse(404, "no streaming Flash job with that id");
+        {
+            std::lock_guard<std::mutex> lock(queue->mtx);
+            if (queue->abandoned) return refuse(409, "the stream was dropped because nothing read it");
+            if (queue->attached.load()) return refuse(409, "this job's stream already has a reader");
+            if (queue->finished && queue->chunks.empty()) return refuse(409, "this job has finished");
+            queue->attached.store(true);
+        }
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Accel-Buffering", "no");
+        response.set_chunked_content_provider(
+            "audio/wav",
+            [queue](size_t, httplib::DataSink & sink) {
+                std::unique_lock<std::mutex> lock(queue->mtx);
+                // Wake at least once a second so httplib notices a reader that has gone.
+                queue->cv.wait_for(lock, std::chrono::seconds(1),
+                                   [&] { return !queue->chunks.empty() || queue->finished || queue->abandoned; });
+                while (!queue->chunks.empty()) {
+                    std::string chunk = std::move(queue->chunks.front());
+                    queue->chunks.pop_front();
+                    queue->bytes_queued -= (int64_t) chunk.size();
+                    lock.unlock();
+                    if (!sink.write(chunk.data(), chunk.size())) return false;
+                    lock.lock();
+                }
+                if (queue->finished || queue->abandoned) sink.done();
+                return true;
+            },
+            [queue](bool) { queue->attached.store(false); });
+    });
+}
+
+}  // namespace flash

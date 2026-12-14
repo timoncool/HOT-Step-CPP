@@ -18,7 +18,7 @@ import { usePersistedState, writePersistedState } from '@/hooks/usePersistedStat
 import { useCapabilities } from '@/hooks/useCapabilities';
 import type { RegistryFile, DownloadJob } from '@/types';
 
-export type FamilyTab = 'as1.5' | 'mm3' | 'yue2' | 'sa3' | 'heartmula' | 'shared';
+export type FamilyTab = 'as1.5' | 'mm3' | 'yue2' | 'sa3' | 'heartmula' | 'flash' | 'shared';
 
 export const FAMILY_TABS: { id: FamilyTab; label: string }[] = [
   { id: 'as1.5', label: 'ACE-Step 1.5' },
@@ -26,10 +26,11 @@ export const FAMILY_TABS: { id: FamilyTab; label: string }[] = [
   { id: 'yue2', label: 'YuE2' },
   { id: 'sa3', label: 'Stable Audio 3' },
   { id: 'heartmula', label: 'HeartMuLa' },
+  { id: 'flash', label: 'ACE Music Flash' },
   { id: 'shared', label: 'Shared' },
 ];
 
-type RoleTab = 'dit' | 'lm' | 'embedding' | 'vae' | 'pp-vae' | 'stablestep' | 'supersep' | 'whisper' | 'mm3' | 'moss' | 'yue2' | 'heartmula' | 'muscriptor';
+type RoleTab = 'dit' | 'lm' | 'embedding' | 'vae' | 'pp-vae' | 'stablestep' | 'supersep' | 'whisper' | 'mm3' | 'moss' | 'yue2' | 'heartmula' | 'muscriptor' | 'flash';
 
 /** Role → family fallback, for entries with no `family` field of their own
  *  (a hand-edited catalogue, or one written before this field existed). Every
@@ -38,7 +39,7 @@ type RoleTab = 'dit' | 'lm' | 'embedding' | 'vae' | 'pp-vae' | 'stablestep' | 's
 const ROLE_FAMILY_FALLBACK: Record<RoleTab, FamilyTab> = {
   dit: 'as1.5', lm: 'as1.5', embedding: 'as1.5', vae: 'as1.5', 'pp-vae': 'as1.5',
   stablestep: 'sa3', supersep: 'shared', whisper: 'shared', moss: 'shared',
-  mm3: 'mm3', yue2: 'yue2', heartmula: 'heartmula', muscriptor: 'shared',
+  mm3: 'mm3', yue2: 'yue2', heartmula: 'heartmula', muscriptor: 'shared', flash: 'flash',
 };
 
 /** Family for one registry file, honoring an explicit `family` first. The
@@ -99,6 +100,7 @@ const FAMILY_SECTIONS: Record<FamilyTab, { id: RoleTab; label: string }[]> = {
   ],
   sa3: [{ id: 'stablestep', label: 'Stable Audio 3' }],
   heartmula: [{ id: 'heartmula', label: 'HeartMuLa' }],
+  flash: [{ id: 'flash', label: 'ACE Music Flash' }],
   shared: [
     { id: 'supersep', label: 'Stem Separation' },
     { id: 'whisper', label: 'Whisper' },
@@ -126,7 +128,7 @@ const ROLE_INFO: Record<string, string> = {
   whisper: 'OpenAI Whisper models for transcribing actual sung lyrics with word-level timestamps. Enable Whisper Lyrics in Post-Processing to use.',
   moss: 'Local captioners — models that ANALYSE audio rather than generate it. They caption your own tracks in the Training Studio, writing what they actually hear instead of rewriting a text analysis. MOSS-Music-8B (Apache 2.0) emits the ACE-Step caption format and MM3 Structured Captions from a single pass. NVIDIA Music Flamingo is the stronger lyric transcriber: it fills missing lyrics with section tags in the Training Studio and captions or transcribes MM3 cover sources in Cover Studio; its weights are non-commercial, academic use only (NVIDIA OneWay Noncommercial License). For either model, pick one LM (Q8_0 recommended) plus its audio encoder, which is required and never quantised. Nothing else in the app depends on these.',
   mm3: 'MiniMax-Music3 — a separate generation backend with its own models: a language model plus a 5-way split flow stack (depth decoder, condition encoder, DiT, vocoder — the LM and DiT are the two you must pick; the rest default to auto). All required roles load together, needing ~24 GB of VRAM. Switch to it with the engine picker at the top of the sidebar. A LICENSE file is fetched alongside automatically once a GGUF finishes downloading.',
-  yue2: 'YuE2 — a third generation backend: a language model plus a VAE decoder, producing 48 kHz stereo audio from a freeform style + lyrics prompt (no headed caption template). Pick the LM plus at least one VAE: Standard, Legacy, or RS x3 (a retrained decoder by Ruach Studio: cleaner highs, more VRAM), switching between installed VAEs in the model picker. Switch to YuE2 with the engine picker at the top of the sidebar. YuE2 is licensed CC BY-NC 4.0, but its authors have clarified that individuals — creators, musicians, researchers — may use the model and its outputs freely, including commercially; only companies need a commercial licence (gezhang@umich.edu). A LICENSE file is fetched alongside automatically once a GGUF finishes downloading.',
+  yue2: 'YuE2 — a third generation backend: a language model plus a VAE decoder, producing 48 kHz stereo audio from a freeform style + lyrics prompt (no headed caption template). Pick the LM plus at least one VAE: Standard, Legacy, RS x3 or RS x3 v2 (two retrained decoders by Ruach Studio: cleaner highs, more VRAM), switching between installed VAEs in the model picker. Switch to YuE2 with the engine picker at the top of the sidebar. YuE2 is licensed CC BY-NC 4.0, but its authors have clarified that individuals — creators, musicians, researchers — may use the model and its outputs freely, including commercially; only companies need a commercial licence (gezhang@umich.edu). A LICENSE file is fetched alongside automatically once a GGUF finishes downloading.',
   // mm3Trt is NOT here — unlike every other entry in this record, it's new
   // text (the reviewer flagged it for i18n), so it's translated at its one
   // call site via t('models.mm3Trt.info') instead of joining this
@@ -837,6 +839,8 @@ export const ModelCatalogueTab: React.FC<Props> = ({ files, downloadJobs, onDown
         {activeSection === 'pp-vae' && renderSimpleGroup(ppVaeFiles, ROLE_INFO['pp-vae'])}
         {activeSection === 'heartmula' && <div className="space-y-3"><MulacoverPackNotice />{renderSimpleGroup(files.filter(f => f.role === 'heartmula'),
           t('models.heartmula.info', 'Choose matching global and local models from one variant, plus codec flow, waveform decoder, RVQ and tokenizer. Encoder files are optional. Global and local precision can differ, but their model variant must match.'))}</div>}
+        {activeSection === 'flash' && renderSimpleGroup(files.filter(f => f.role === 'flash'),
+          t('models.flash.info', 'ACE Music v1 Flash needs all three files: the looped language model, the DiT and the decoder. Weights are under the ACE Music v1 Flash Community License.'))}
         {activeSection === 'stablestep' && (
           <StableStepTab
             files={stablestepFiles}

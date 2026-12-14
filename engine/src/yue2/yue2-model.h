@@ -52,9 +52,11 @@
 
 #include "backend.h"
 #include "gguf-weights.h"
+#include "yyjson.h"
 #include "weight-ctx.h"
 #include "yue2-adapter.h"  // NAR LoRA merge-at-load (Yue2AdapterSpec lives there)
 #include "yue2-convrot-adapter.h"
+#include "yue2-native-gguf.h"  // native yue2.cpp GGUFs: adoption, latent_pos_embed rebuild
 #include "../train/yue2-aitk-model.h"
 #include "../train/yue2-aitk-embedding-dequant.h"
 
@@ -295,15 +297,18 @@ struct Yue2Variant {
 // block (tools/yue2-vae-train). Same encoder and latent space as standard.
 // rs-x3: Ruach Studio's YuE2-VAE-RS x3 decoder (3 latent-rate units after
 // conv_in, 6 units per block, 60-frame halo, strict F32), Standard's encoder.
+// rs-x3-v2: the same release's second checkpoint (x3-hf1), same architecture.
 enum Yue2VaeVariant {
     YUE2_VAE_STANDARD = 0,
     YUE2_VAE_LEGACY   = 1,
     YUE2_VAE_DEC2X    = 2,
     YUE2_VAE_RS_X3    = 3,
+    YUE2_VAE_RS_X3_V2 = 4,
     YUE2_VAE_VARIANT_COUNT
 };
 
-static const char * const YUE2_VAE_VARIANT_NAME[YUE2_VAE_VARIANT_COUNT] = { "standard", "legacy", "dec2x", "rs-x3" };
+static const char * const YUE2_VAE_VARIANT_NAME[YUE2_VAE_VARIANT_COUNT] = { "standard", "legacy", "dec2x", "rs-x3",
+                                                                              "rs-x3-v2" };
 
 // Name ("standard", "rs-x3", ...) -> variant. False for an unknown name.
 static bool yue2_vae_variant_from_name(const std::string & s, Yue2VaeVariant * out) {
@@ -316,7 +321,7 @@ static bool yue2_vae_variant_from_name(const std::string & s, Yue2VaeVariant * o
     return false;
 }
 
-static const char * const YUE2_VAE_VARIANT_ERROR = "vae_variant must be \"standard\"|\"legacy\"|\"dec2x\"|\"rs-x3\"";
+static const char * const YUE2_VAE_VARIANT_ERROR = "vae_variant must be \"standard\"|\"legacy\"|\"dec2x\"|\"rs-x3\"|\"rs-x3-v2\"";
 
 // ── The model ────────────────────────────────────────────────────────────────
 
@@ -738,11 +743,9 @@ static void yue2_probe_file(const std::string & path, Yue2FileInfo * fi, bool is
 
     fi->file_bytes = (uint64_t) gf.file_size;
     fi->arch       = gf_get_str(gf, "general.architecture");
-    // Native yue2.cpp stores a JSON configuration and may label the quant with a string.
-    // Its weights need conversion before this backend can use them.
-    if (is_lm && gguf_find_key(gf.gguf, "yue2.config_json") >= 0 &&
-        gguf_find_key(gf.gguf, "yue2.embedding_length") < 0) {
-        fi->probe_error = "native yue2.cpp GGUF; select a HOT-Step YuE2 conversion";
+    // A native yue2.cpp GGUF reads as ours from here on (quant label is a
+    // string there, so general.file_type below stays 0).
+    if (is_lm && !yue2_gguf_adopt_native(&gf, &fi->probe_error)) {
         if (errs && errs->size() < 24) {
             errs->push_back(fi->name + ": " + fi->probe_error);
         }
@@ -884,8 +887,10 @@ static void yue2_enumerate_lm(const Yue2Model & m, std::vector<Yue2Variant> * ou
 }
 
 // Find the best-first yue2-<stem>-<quant>.gguf across the search dirs.
+// known_quant: skip names whose tail is not a known quant, so the VAE stem
+// "vae-rs-x3" never picks up yue2-vae-rs-x3-v2-f32.gguf.
 static bool yue2_find_variant(const std::vector<std::string> & search_dirs, const std::string & stem,
-                              std::string * out_path) {
+                              std::string * out_path, bool known_quant = false) {
     const std::string prefix = std::string("yue2-") + stem + "-";
     std::string       best_path;
     int                best_rank = 1 << 30;
@@ -901,6 +906,9 @@ static bool yue2_find_variant(const std::vector<std::string> & search_dirs, cons
             }
             const std::string quant = n.substr(prefix.size(), n.size() - prefix.size() - 5);
             const int         rank  = yue2_quant_rank(quant);
+            if (known_quant && rank >= 1000) {
+                continue;
+            }
             if (rank < best_rank) {
                 best_rank = rank;
                 best_path = dir + YUE2_SEP + n;
@@ -956,9 +964,31 @@ static void yue2_discover_missing_vae(Yue2Model * m) {
     for (int v = 0; v < YUE2_VAE_VARIANT_COUNT; v++) {
         std::string path;
         const std::string stem = std::string("vae-") + YUE2_VAE_VARIANT_NAME[v];
-        if (!m->vae_file[v].found && yue2_find_variant(m->search_dirs, stem, &path)) {
+        if (!m->vae_file[v].found && yue2_find_variant(m->search_dirs, stem, &path, /*known_quant=*/true)) {
             Yue2VaeConfig cfg;  // scratch — the model's own vae_cfg is filled at load time
             yue2_probe_file(path, &m->vae_file[v], /*is_lm=*/false, nullptr, &cfg, &m->meta_errors);
+        }
+    }
+}
+
+// A ConvRot LM type: "convrot" (the 3B) or "<variant>-convrot".
+static bool yue2_is_convrot_type(const std::string & t) {
+    return t == "convrot" || (t.size() > 8 && t.compare(t.size() - 8, 8, "-convrot") == 0);
+}
+
+// Every yue2_<name>_int8_convrot.safetensors across the search dirs, typed by
+// yue2_lm_type_of ("convrot" for the 3B, "<name>-convrot" otherwise), so
+// yue2_rs_ftw_4.6b_... pairs with yue2-lm-rs-ftw-4.6b-*.gguf.
+static void yue2_enumerate_convrot(const std::vector<std::string> & search_dirs, std::vector<Yue2Variant> * out) {
+    for (const auto & dir : search_dirs) {
+        std::vector<std::string> names;
+        yue2_list_dir(dir, &names);
+        for (const auto & n : names) {
+            const std::string type = yue2_lm_type_of(n);
+            if (!yue2_is_convrot_type(type) || n.compare(n.size() - 12, 12, ".safetensors") != 0) continue;
+            bool dup = false;
+            for (const auto & e : *out) dup |= e.type == type;
+            if (!dup) out->push_back({ type, dir + YUE2_SEP + n, n, yue2_file_size(dir + YUE2_SEP + n) });
         }
     }
 }
@@ -985,14 +1015,19 @@ static void yue2_discover(Yue2Model * m, const char * models_dir, const char * l
 
     std::string lm_path;
     bool        have_lm_path = false;
-    if (lm_type_override && strcmp(lm_type_override, "convrot") == 0) {
-        have_lm_path = yue2_find_variant(m->search_dirs, "lm", &lm_path);
-        for (const auto & dir : m->search_dirs) {
-            const std::string candidate = dir + YUE2_SEP "yue2_3b_int8_convrot.safetensors";
-            if (yue2_file_exists(candidate)) { m->convrot_path = candidate; break; }
+    std::vector<Yue2Variant> convrots;
+    yue2_enumerate_convrot(m->search_dirs, &convrots);
+    if (lm_type_override && yue2_is_convrot_type(lm_type_override)) {
+        // The GGUF only supplies configuration and tokenizer; take the same
+        // variant's when installed, so props and adapter homes name the right model.
+        const std::string variant = yue2_lm_variant(lm_type_override);
+        have_lm_path = (!variant.empty() && yue2_find_variant(m->search_dirs, "lm-" + variant, &lm_path, true)) ||
+                       yue2_find_variant(m->search_dirs, "lm", &lm_path);
+        for (const auto & v : convrots) {
+            if (v.type == lm_type_override) { m->convrot_path = v.path; break; }
         }
         if (m->convrot_path.empty()) {
-            m->meta_errors.push_back("ConvRot checkpoint yue2_3b_int8_convrot.safetensors not installed");
+            m->meta_errors.push_back("ConvRot checkpoint for '" + std::string(lm_type_override) + "' not installed");
         }
         if (!have_lm_path) {
             m->meta_errors.push_back("ConvRot generation currently needs a YuE2 LM GGUF for config and tokenizer");
@@ -1019,27 +1054,23 @@ static void yue2_discover(Yue2Model * m, const char * models_dir, const char * l
     }
     yue2_enumerate_lm(*m, &m->lm_variants);
     if (m->convrot_path.empty()) {
-        for (const auto & dir : m->search_dirs) {
-            const std::string candidate = dir + YUE2_SEP "yue2_3b_int8_convrot.safetensors";
-            if (yue2_file_exists(candidate)) { m->convrot_path = candidate; break; }
+        for (const auto & v : convrots) {
+            if (v.type == "convrot") { m->convrot_path = v.path; break; }
         }
     }
     if (!m->convrot_path.empty()) {
         Yue2AitkCheckpoint checkpoint;
         m->convrot_probe_ok = checkpoint.open(m->convrot_path.c_str(), &m->convrot_probe_error);
-        if (!m->convrot_probe_ok && lm_type_override && strcmp(lm_type_override, "convrot") == 0)
+        if (!m->convrot_probe_ok && lm_type_override && yue2_is_convrot_type(lm_type_override))
             m->meta_errors.push_back(m->convrot_probe_error);
     }
-    if (!m->convrot_path.empty()) {
-        m->lm_variants.push_back({"convrot", m->convrot_path,
-                                  yue2_basename(m->convrot_path), yue2_file_size(m->convrot_path)});
-    }
+    m->lm_variants.insert(m->lm_variants.end(), convrots.begin(), convrots.end());
     yue2_discover_missing_vae(m);
 }
 
 static bool yue2_available(const Yue2Model & m) {
     return m.lm_file.found && m.lm_file.probe_ok &&
-           (m.lm_type_want != "convrot" || m.convrot_probe_ok);
+           (!yue2_is_convrot_type(m.lm_type_want) || m.convrot_probe_ok);
 }
 
 // ── Weight loading ────────────────────────────────────────────────────────
@@ -1081,7 +1112,12 @@ static bool yue2_load_lm_tensors(Yue2Model * m, const GGUFModel & gf, std::vecto
         m->lm.time_embd_b[0] = ldn.req("time_embd.0.bias", H);
         m->lm.time_embd_w[1] = ldn.req("time_embd.1.weight", H, H);
         m->lm.time_embd_b[1] = ldn.req("time_embd.1.bias", H);
-        m->lm.latent_pos_embed = ldn.req("latent_pos_embed.weight", H, MF);
+        if (gguf_find_tensor(gf.gguf, "latent_pos_embed.weight") < 0 && gguf_find_key(gf.gguf, "yue2.config_json") >= 0) {
+            m->lm.latent_pos_embed = yue2_build_latent_pos_embed(&m->wctx_nar, H, MF);  // native yue2.cpp file
+            m->tmap_lm["latent_pos_embed.weight"] = m->lm.latent_pos_embed;
+        } else {
+            m->lm.latent_pos_embed = ldn.req("latent_pos_embed.weight", H, MF);
+        }
     }
 
     // TRAP (05-gguf-layout.md §3.3): latent_pos_embed must never be
@@ -1428,6 +1464,10 @@ static inline ggml_backend_t yue2_nar_backend(const Yue2Model & m) {
 // explicitly. Only ordinary tensors are mapped to the legacy named slots.
 static bool yue2_bind_convrot_lm(Yue2Model * m, std::vector<std::string> * errs) {
     const auto & a = *m->convrot;
+    if (a.ar().layers.size() != m->lm_cfg.block_count || a.nar().layers.size() != m->lm_cfg.block_count) {
+        errs->push_back("ConvRot checkpoint depth does not match GGUF configuration");
+        return false;
+    }
     auto ordinary = [&](const std::string & name) -> ggml_tensor * {
         ggml_tensor * t = a.ordinary(name.c_str());
         if (!t) errs->push_back("ConvRot tensor missing: " + name);
@@ -1670,7 +1710,8 @@ static bool yue2_apply_rebase(Yue2Model * m, const GGUFModel & gf, std::vector<s
         const std::string label = want.empty() ? "base" : want;
         std::string       file, path;
         for (const Yue2Variant & v : m->lm_variants) {
-            if (yue2_lm_variant(v.type) != want) continue;
+            // The home is read as a GGUF: a ConvRot checkpoint of the variant is not one.
+            if (yue2_lm_variant(v.type) != want || yue2_is_convrot_type(v.type)) continue;
             if (v.type == (want.empty() ? quant : want + "-" + quant)) { file = v.name; path = v.path; break; }
             if (file.empty()) { file = v.name; path = v.path; }  // lm_variants is best-first
         }
@@ -1680,13 +1721,34 @@ static bool yue2_apply_rebase(Yue2Model * m, const GGUFModel & gf, std::vector<s
                             "without re-base\n", spec.path.c_str(), label.c_str(), m->lm_file.name.c_str());
             continue;
         }
+        GGUFModel   hg = {};
+        std::string err;
+        if (!gf_load(&hg, path.c_str())) {
+            errs->push_back("adapter " + spec.path + ": cannot open the re-base home " + file);
+            return false;
+        }
+        if (!yue2_gguf_adopt_native(&hg, &err)) {
+            gf_close(&hg);
+            errs->push_back("adapter " + spec.path + ": re-base home " + file + ": " + err);
+            return false;
+        }
+        // A home of another depth (the 3B for a 4.6B LM) has no counterpart for
+        // the extra layers, and its layer N is not this model's layer N.
+        if ((int) gf_get_u32(hg, "yue2.block_count") != n_blocks) {
+            fprintf(stderr, "[YuE2-Adapter] %s was trained on the %s model, which has %u layers against %d here: merging "
+                            "it onto %s without re-base\n", spec.path.c_str(), label.c_str(),
+                    gf_get_u32(hg, "yue2.block_count"), n_blocks, m->lm_file.name.c_str());
+            gf_close(&hg);
+            (*homes)[spec.path] = { label, "" };
+            continue;
+        }
         std::vector<std::string> todo;
         for (const auto & n : names) {
             if (nudged.insert(n).second) todo.push_back(n);
         }
-        Timer       t;
-        std::string err;
-        const int   n = yue2_rebase_nudge(wctx, gf, path, todo, spec.scales.rebase, m->backend, &err);
+        Timer     t;
+        const int n = yue2_rebase_nudge(wctx, gf, hg, file, todo, spec.scales.rebase, m->backend, &err);
+        gf_close(&hg);
         if (n < 0) {
             errs->push_back("adapter " + spec.path + ": basin re-base onto " + file + ": " + err);
             return false;
@@ -1825,7 +1887,7 @@ static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool wan
     bool                     ok = true;
 
     if (need_lm) {
-        if (m->lm_type_want == "convrot") {
+        if (yue2_is_convrot_type(m->lm_type_want)) {
             if (!yue2_convrot_backend_supported(m->backend)) {
                 ok = false;
                 errs.push_back("YuE2 ConvRot inference requires compiled CUDA INT8 ConvRot with BF16 support (Ampere or newer)");
@@ -1835,6 +1897,9 @@ static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool wan
                 ok = m->convrot->load(m->convrot_path.c_str(), m->backend,
                                       yue2_aitk_load_embedding_bf16, &why);
                 if (!ok) errs.push_back(why);
+                // The GGUF supplies tokenizer and architecture defaults; the
+                // ConvRot checkpoint supplies its own validated tower depth.
+                if (ok) m->lm_cfg.block_count = (uint32_t)m->convrot->ar().layers.size();
                 if (ok) ok = yue2_bind_convrot_lm(m, &errs);
                 if (ok && m->companion_enabled) {
                     // ConvRot generation has its own graph; the companion is
@@ -1850,7 +1915,7 @@ static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool wan
                     bool has_ar = false, has_nar = false;
                     for (const auto & spec : m->lm_adapter_want) {
                         auto adapter = std::make_unique<Yue2ConvRotAdapter>();
-                        if (!adapter->load(spec, m->backend, &why)) {
+                        if (!adapter->load(spec, m->backend, (int)m->convrot->ar().layers.size(), &why)) {
                             ok = false;
                             errs.push_back(why);
                             break;
@@ -1858,8 +1923,9 @@ static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool wan
                         const bool nar = adapter->nar();
                         has_nar |= nar;
                         has_ar |= !nar;
-                        m->lm_adapter_merged.push_back({spec.path, nar ? "nar" : "ar", 196});
-                        m->lm_adapter_tensors += 196;
+                        const int adapter_sites = (int)m->convrot->ar().layers.size() * 7;
+                        m->lm_adapter_merged.push_back({spec.path, nar ? "nar" : "ar", adapter_sites});
+                        m->lm_adapter_tensors += adapter_sites;
                         m->vram_lm += adapter->bytes();
                         m->convrot_adapters.push_back(std::move(adapter));
                     }
@@ -1873,8 +1939,13 @@ static bool yue2_load_parts(Yue2Model * m, bool want_ar, bool want_nar, bool wan
         } else {
             GGUFModel gf = {};
             ok           = gf_load(&gf, m->lm_file.path.c_str());
+            std::string native_err;
             if (!ok) {
                 errs.push_back("cannot open " + m->lm_file.path);
+            } else if (!yue2_gguf_adopt_native(&gf, &native_err)) {
+                ok = false;
+                errs.push_back(native_err);
+                gf_close(&gf);
             } else {
                 ok = yue2_load_lm_tensors(m, gf, &errs, need_ar, need_nar);
                 if (ok) {

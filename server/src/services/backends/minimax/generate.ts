@@ -42,6 +42,7 @@ import { performance } from 'perf_hooks';
 import { v4 as uuidv4 } from 'uuid';
 
 import { config, PORTABLE_MODE, PROJECT_ROOT } from '../../../config.js';
+import { captionTitle, libraryAudioFilename } from '../../library/audioFilename.js';
 import { getDb } from '../../../db/database.js';
 import { aceClient } from '../../aceClient.js';
 import { wavDurationSec } from '../../audioCrop.js';
@@ -55,7 +56,7 @@ import {
 import { MM3_LM_ADAPTER_DEFAULT_SCALES, resolveMm3LmAdapterPath } from './lmAdapter.js';
 import { applyMm3Trigger, readMm3AdapterTrigger } from './trigger.js';
 import { classifyHeader } from '../../training/lyricTags.js';
-import { runPostProcessingChain } from '../../generation/postProcessing.js';
+import { runPostProcessingChain, scoreRawTracks } from '../../generation/postProcessing.js';
 import type { PostProcessParams } from '../../generation/postProcessing.js';
 import {
   startGenerationLog, logGeneration, logGenerationParams,
@@ -731,6 +732,9 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
           notes.push('Force bias and free-frame patterns need semantic-only forcing — ignored for this full replay');
         }
         if (semanticOnly && pattern) sem = applyMm3ForcePattern(sem, pattern);
+        // Continue mode (engine forced_continue): past the last pinned code the
+        // planner writes on and may end the song, up to the usual ceiling.
+        const cont = params.mm3ForceContinue === true;
         // Entry 0 is the un-emitted iteration, so I codes render I-1 frames.
         // The engine derives max_frames/duration from the array itself
         // (mm3-request.h), so nothing needs overriding here.
@@ -739,11 +743,15 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
           + `(${sem.length - 1} frames — codes pinned, AR compute still runs`
           + (semanticOnly ? `; semantic only${biasSet ? `, force bias ${bias}` : ', hard pin'}`
               + (pattern ? `, ${sem.filter(c => c === -1).length} free frames` : '') : '')
+          + (cont ? '; then the planner continues and ends the song' : '')
           + ')',
         );
-        return semanticOnly
-          ? { forced_semantic: sem, ...(biasSet ? { lm_force_bias: bias } : {}) }
-          : { forced_semantic: sem, forced_acoustic: ac };
+        return {
+          ...(semanticOnly
+            ? { forced_semantic: sem, ...(biasSet ? { lm_force_bias: bias } : {}) }
+            : { forced_semantic: sem, forced_acoustic: ac }),
+          ...(cont ? { forced_continue: true } : {}),
+        };
       })() : {}),
       ...(guidePath ? (() => {
         const num = (v: unknown) => (String(v ?? '').trim() === '' ? NaN : Number(v));
@@ -1532,7 +1540,12 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
       }
       const contentType = takeRes.headers.get('content-type') || 'audio/wav';
       const ext = contentType.includes('wav') ? 'wav' : 'bin';
-      const filename = `${uuidv4()}.${ext}`;
+      const baseTitle = captionTitle(job.params.title, req.caption);
+      // Takes are siblings, not versions, so they are numbered rather than
+      // left silently identical — four rows with the same name in the library
+      // is indistinguishable from a bug. The file carries the same title.
+      const title: string = nTakes > 1 ? `${baseTitle} (take ${takeIdx + 1})` : baseTitle;
+      const filename = libraryAudioFilename(title, ext);
       const filepath = path.join(config.data.audioDir, filename);
       fs.writeFileSync(filepath, audioBuffer);
       const audioUrl = `/audio/${filename}`;
@@ -1571,11 +1584,6 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
 
       // ── Persist ──
       const captionLine = req.caption.split('\n').map(s => s.trim()).find(s => s.length > 0) || '';
-      const baseTitle: string = job.params.title || captionLine.substring(0, 60) || 'Untitled';
-      // Takes are siblings, not versions, so they are numbered rather than
-      // left silently identical — four rows with the same name in the library
-      // is indistinguishable from a bug.
-      const title: string = nTakes > 1 ? `${baseTitle} (take ${takeIdx + 1})` : baseTitle;
       const style: string = job.params.caption || job.params.style || '';
       const trackParams = {
         ...job.params,
@@ -1657,6 +1665,8 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
           if (masteredUrl) {
             log('INFO', `[MM3] Post-processing produced ${masteredUrl} in ${ppMs} ms`);
           }
+        } else {
+          ppQuality = scoreRawTracks([audioUrl], log)[0];
         }
       } catch (ppErr: any) {
         // Non-fatal, exactly as on the ACE side: a failed post stage must never

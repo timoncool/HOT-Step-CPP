@@ -57,7 +57,7 @@ Pick the backend from the Generation engine box at the top of the sidebar; it ap
 | Freeform prompt | A plain style sentence plus lyrics; language comes from the lyrics. Include BPM/key in caption (on by default) ends the sentence with the trained BPM and key tail, taken from Song Info or the dataset caption. |
 | Model-ended songs | The composer decides the length, up to a Max Song Length of 6 minutes by default and 15 at most. |
 | Chain of Thought | Full lead sheet (default), Melody only, or Off. Off skips the lead sheet but runs guidance, so it is the slowest mode. |
-| Lead sheet preview | Plans the score only and shows it as staff notation with playback and a health verdict; continue, re-plan or cancel. You can also paste your own ABC lead sheet. |
+| Lead sheet preview | Plans the score only and shows it as staff notation with playback and a health verdict; continue, re-plan or cancel. Paste an ABC lead sheet, choose its tempo for the caption and lyric timing, and sync mismatched Song Info key and BPM from the score. |
 | Cover Studio | Transcribes a source into a reviewed ABC lead sheet, or accepts pasted ABC or imported MusicXML with a lyric verse fallback, then composes from that score. SheetSage2 is optional when you provide the score. |
 | Batch Size and Noise Variations | Several songs in one pass, or the same composed song rendered from different noise. |
 | Composer sampling | Composer temperature, Top-P, Top-K, Min-P and repetition controls, plus CFG Plausibility, CFG in Log-Probabilities and CFG Rescale. Composer Top-K 0 (unlimited) with a temperature above 1.0 is clamped to 1.0, with a warning. |
@@ -130,7 +130,7 @@ Everything runs on a copy of the render, in a fixed order, under one master swit
 | Final normalizer | LUFS targets for streaming, broadcast or club playback with a look-ahead peak limiter. |
 | Whisper lyrics | Word-level lyric transcription, guided by your lyrics, optionally on an isolated vocal. |
 | Cover art | 1024 x 1024 cover with FLUX.2-klein-4B from the song's subject or lyrics, after or alongside the chain. |
-| Quality evaluator | Spectral scoring of the unprocessed or processed audio, shown as a badge in the Library. |
+| Quality evaluator | Raw and post-processed audio scores appear in Library badges with a component breakdown. Higher scores are better. |
 | Tiled decoder | A postprocess plugin can replace the built-in VAE decode. |
 
 ## Auto-Gen
@@ -157,12 +157,12 @@ Full manual control of caption, lyrics and music parameters. ACE-Step songs play
 |---|---|
 | Style and lyrics | Caption, section-tagged lyrics, negative prompt, instrumental toggle and song info. |
 | Wildcards | `{a\|b\|c}` syntax in caption and lyrics, expanded in place or at generate time from the seed. |
-| Style presets | Twelve one-sentence ensemble descriptions, each instrumentation plus mood, written straight into the caption from the Presets button by the Style Description. |
+| Style presets | Built-in ensemble descriptions and named, server-saved user presets shared by both Create layouts, with rename, overwrite and delete. |
 | Style genre picker | A Genres button beside Presets adds a genre from the built-in dictionary to the end of the caption, so styles can be stacked. |
 | LoRA trigger box | Prepends a trigger word for adapters that do not record one, without repeating it on reuse. |
 | Beat I/O | Asks for a clean percussive intro and outro of 1 to 8 bars for DJ mixing. |
 | Generate with AI | A configured LLM writes caption, lyrics, title and metadata from a genre and subject. |
-| Compose Caption | MiniMax-Music3 Structured Caption from a plain description, with genre routing and warnings. |
+| Compose Caption | Builds an editable MiniMax-Music3 Structured Caption and keeps the original style description available across engines. |
 | Caption source | On MiniMax-Music3 and YuE2, borrow a training dataset's caption: nearest tempo, a named track, or your own. |
 | Latent import | Continue from a saved `.latent` file, with its embedded metadata. |
 | Backend-aware fields | BPM, duration, key, time signature, vocal gender and language show only where the active backend uses them. |
@@ -189,10 +189,10 @@ Every render and import lands here. Details: [Library](docs/user/studios/library
 | Track menu | Run or remove post-processing, edit in Custom-Gen, playlist, download, the ABC lead sheet of a YuE2 track, send to Cover Studio, metadata, Export Params (JSON preset), Retranscribe Lyrics, cover art, A/B slots, delete. |
 | Upload into Library | Imports WAV, MP3, FLAC, M4A, MP4, AAC, OGG, Opus, WebM and AIFF, with optional post-processing. |
 | Metadata editor | Title, artist, album, year, genre, BPM, key, comment, lyrics and cover image; some fields are embed-only. |
-| Measure BPM and key | Estimate a track's original audio with Essentia on the CPU, compare saved and measured values, and confirm before replacing metadata. [Details](docs/user/studios/library.md#measure-bpm-and-key) |
+| Measure BPM and key | Measure the original audio in the background, see which detector supplied each estimate, and confirm before saving. [Details](docs/user/studios/library.md#measure-bpm-and-key) |
 | Editable cover-art prompt | Generate or regenerate cover art from a pre-filled, editable prompt. |
 | A/B compare | Pin two tracks, play them against each other, and open a parameter diff. |
-| Song details | Backend chip, per-backend "How it was made" breakdown, prompt and lyrics. |
+| Song details | Backend chip, per-backend "How it was made" breakdown with rounded MM3 Flow CFG, prompt and lyrics. |
 | Cover lyric drift | Measures sung section timing against vocal notes; sections without lyrics or vocal notes show Instrumental / N/A and leave the scoring count. |
 | Streaming rows | A MiniMax-Music3 render in progress shows in the list and plays before its file exists. |
 | Tagged downloads | Metadata and cover art embedded in downloaded files, in the format chosen in Settings. |
@@ -252,7 +252,7 @@ Details: [Cover Studio](docs/user/studios/cover-studio.md)
 | Target artist (ACE-Step) | Fills the style description from an artist profile, or drafts one with an LLM, and loads a matching album adapter preset. |
 | Structure Fidelity (ACE-Step) | Controls how closely the output follows the source arrangement. |
 | Source Preservation and noise method (ACE-Step) | Starts from source audio with Classic or Full Denoise noise methods. |
-| MiniMax-Music3 cover | Launders the source into a reusable plank with steps, seed and source caption controls, then covers its semantic codes under a target caption. Launder settings appear in song facts. |
+| MiniMax-Music3 cover | Launders the source into a reusable plank with steps, seed and source caption controls, then covers its semantic codes under a target caption. Continue after the pinned part lets the planner write on from a trimmed opening and end the song itself. Launder settings appear in song facts. |
 | NoFSQ mode (ACE-Step) | Skips FSQ quantisation in the cover path. |
 | Tempo and pitch (ACE-Step) | 0.5x to 2x tempo and -12 to +12 semitones, with the target key shown. |
 | Timbre reference (ACE-Step) | A second reference track for the DiT's timbre conditioning. |
@@ -296,11 +296,11 @@ Split a track into stems, or have the DiT regenerate parts. Details: [Stem Separ
 
 ## Compare
 
-A/B listening sessions for songs already in the Library, on every backend: shared playhead, instant take switching, loop regions, level match, loudness and spectral metrics, a difference trace and 1 to 5 scoring. Details: [Compare](docs/user/studios/compare-studio.md)
+A/B listening sessions for Library songs and their Raw and PP versions, with a shared playhead, loop regions, an overlaid spectrum, Raw level match and metrics, a difference trace and 1 to 5 scoring. Details: [Compare](docs/user/studios/compare-studio.md)
 
 | Feature | What it does |
 |---|---|
-| Sessions | Pick two or more songs from a Library search, or select them in the Library and press Compare. Sessions can be named and grouped, and archive themselves once every take is scored. |
+| Sessions | Pick multiple songs or a single song with Raw and PP audio. Sessions can be named and grouped, and archive themselves once every take is scored. |
 | Shared playhead | Every take plays from the same position; Space plays or pauses and 1 to 9 switch takes. |
 | A/B switch | Set A and Set B put two takes in quick-switch slots, and B or Tab flips between them. |
 | Loop | Drag across a waveform to set a loop, with In, Out and Clear loop. |
@@ -379,7 +379,7 @@ Audio-to-MIDI transcription on its own native engine, with the song's tempo, tim
 
 ## Training Studio
 
-Build datasets from your own audio and train adapters on your GPU, for ACE-Step, MiniMax-Music3, YuE2, HeartMuLa and Stable Audio 3. Preview and apply plain-text caption replacements across selected tracks. Check Tensor-core unlock status in Workers. Details: [Training Studio](docs/user/studios/training-studio.md), [ACE-Step training](docs/user/training/ace-step.md), [MiniMax-Music3 training](docs/user/training/minimax-music3.md), [YuE2 training](docs/user/training/yue2.md), [HeartMuLa training](docs/user/training/heartmula.md), [Stable Audio 3 training](docs/user/training/sa3.md), [Training internals](docs/dev/training-internals.md)
+Build datasets from your own audio, export them as ZIP files, and train adapters on your GPU, for ACE-Step, MiniMax-Music3, YuE2, HeartMuLa and Stable Audio 3. Preview and apply plain-text caption replacements across selected tracks. Check Tensor-core unlock status in Workers. Details: [Training Studio](docs/user/studios/training-studio.md), [ACE-Step training](docs/user/training/ace-step.md), [MiniMax-Music3 training](docs/user/training/minimax-music3.md), [YuE2 training](docs/user/training/yue2.md), [HeartMuLa training](docs/user/training/heartmula.md), [Stable Audio 3 training](docs/user/training/sa3.md), [Training internals](docs/dev/training-internals.md)
 
 | Feature | What it does |
 |---|---|
@@ -388,14 +388,15 @@ Build datasets from your own audio and train adapters on your GPU, for ACE-Step,
 | Local captioning | MOSS-Music-8B-Instruct and NVIDIA Music Flamingo in native GGML (`ace-caption`), in ACE-Step or MM3 caption formats, plus section-tagged lyric transcription. |
 | Review grid | Spreadsheet editing of every track with bulk actions and scoped re-labels. |
 | Dataset build | Writes a Side-Step-compatible `dataset.json` with trigger placement and genre ratio. |
+| Checkpoint previews | MiniMax-Music3 and YuE2 keep **Rendering...** visible when you switch tabs. [Details](docs/user/studios/training-studio.md#tips-and-limits) |
 | Training backend | The active global backend drives the phase tabs, dataset chips, Train page and checkpoint previews; a running job keeps its target. [Details](docs/user/studios/training-studio.md) |
 | Preprocess and codes | Encodes audio for ACE-Step, or RVQ codes for MiniMax-Music3 with an optional cover-laundering pass. |
-| ACE-Step adapters | Planner LM adapters (0.6B, 1.7B, 4B) and DiT adapters, as LoRA or LoKr. There are no automatic checkpoint previews; Audition compares adapters and saved milestones. |
+| ACE-Step adapters | Planner LM adapters (0.6B, 1.7B, 4B) and DiT adapters, as LoRA or LoKr. The DiT card renders checkpoint previews: the base, every N steps and the saved adapter, pausing training and resuming it exactly. [Details](docs/user/training/ace-step.md#checkpoint-previews) |
 | MiniMax-Music3 adapters | Planner LM LoRA trained from RVQ codes, at a BF16 training precision about 2.6x faster than FP32 by default. |
 | HeartMuLa adapters | A native backbone LoRA trained on the 3B model, with HeartCodec preparation, recipe presets, a default 30-epoch budget capped at 480 updates, a durable multi-dataset queue, Prepare-then-Train chains, scoped cache reset and checkpoint Review. Needs a CUDA build and about 12 GB of VRAM. [Details](docs/user/training/heartmula.md) |
 | HeartMuLa checkpoint previews | Training pauses every N steps, renders a full song from the saved checkpoint, with the tags and lyrics taken from the dataset, then resumes; the base model and the final adapter are rendered too. [Details](docs/user/training/heartmula.md#checkpoint-previews) |
 | MiniMax-Music3 checkpoint previews | Render previews during training pauses the trainer at checkpoints to render samples beside the base model, then resumes it. The previews sit in the same checkpoint ladder as YuE2's, kept after a reload, with YuE2's blind rungs, rung and album scores, Render more, and Use this checkpoint, which records the dataset's pick, sets the LM adapter and any existing album presets to that step, and offers cleanup even without an album preset. [Details](docs/user/training/minimax-music3.md#picking-a-checkpoint) |
-| YuE2 adapters | Five-stage chain with Perform all stages, Joint Training of the AR and NAR pair as LoKr (the default), LoRA or DoRA with Prodigy, AdamW or Muon, checkpoint losses averaged over the last 20 logged steps, a visible live loss graph, and Review entries for unscored runs even without previews. |
+| YuE2 adapters | Five-stage chain with Perform all stages, native yue2.cpp GGUF bases, Joint Training of the AR and NAR pair as LoKr (the default), LoRA or DoRA with Prodigy, AdamW or Muon, checkpoint losses averaged over the last 20 logged steps, a visible live loss graph, and Review entries for unscored runs even without previews. |
 | YuE2 run review | Checkpoint previews render full artist takes. Train keeps completed charts without replaying them again; finished and approved runs leave "Scored or finished". Delete run confirms removal of the joint run folder, checkpoints, previews and MP3 cache; archived logs and checkpoints saved outside that folder stay. Live runs cannot be deleted. Ladder playback uses cached MP3, with WAV fallback. [Details](docs/user/studios/training-studio.md) |
 | YuE2 training GPU | Choose an NVIDIA card per Joint Training job, or use the GPU selected in Settings. [Details](docs/user/training/yue2.md#recommended-settings) |
 | YuE2 held-out planner gate | Optional in Joint Training: hold a few songs out, score the planner on them as it trains, and freeze it when that loss stops improving so the decoder can train on. Charts show the readings, smoothed comparisons and freeze point. The card shows the held-out songs before Start. Off by default; the settings are starting points, not validated ones. [Details](docs/user/training/yue2.md#recommended-settings) |
@@ -412,10 +413,9 @@ Build datasets from your own audio and train adapters on your GPU, for ACE-Step,
 | Target-loss stopping | Stop on a loss target instead of a step count, and continue a stopped run. |
 | Live monitoring | Loss chart, stats and milestone checkpoint badges. Finished YuE2 joint charts recover from disk after a restart; missing history shows an unavailable message. |
 | YuE2 training charts | Separate AR planner and NAR decoder panels, metric explanations, More series controls and run-configured stop readings across joint, separate and Refine runs. [Details](docs/user/training/yue2.md#reading-the-training-charts) |
-| Audition | Same-seed A/B of base and adapter planner, optionally rendered through the DiT. |
 | Adapter scoring | Evaluation passes put an artist-match score in the planner adapter picker. |
 | YuE2 Review | The YuE2 phases are Dataset, Prepare, Optimise, Train and Review. Review lists the checkpoint ladders awaiting your scores and opens faster with one run catalogue read per request for all datasets; score them by ear and a scoreboard ranks the rungs by likeness, corruption and re-plans. Refine, which pushed a planner adapter up KL rungs, is no longer a tab and opens only from Review for ladders made with the earlier recipe. |
-| Batch pipeline | Import multiple folders and run label, build, preprocess and train unattended; Train multiple (YuE2 and MiniMax-Music3) chains each dataset's stages with one recipe. |
+| Batch pipeline | Import multiple folders and run label, build, preprocess and train unattended; Train multiple (YuE2 and MiniMax-Music3) chains each dataset's stages with one recipe. Past runs can be run again, opened as a log, deleted (record only, or with the datasets they created) or cleared when failed. |
 | Send to Lyric Studio | Export a dataset's artist and album with its trained adapters as a preset. |
 
 ## Settings

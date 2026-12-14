@@ -18,6 +18,7 @@ import { ModelManagerModal } from '@/components/model-manager/ModelManagerModal'
 import { ModelsDropdown, ModelsBadge } from './ModelsDropdown';
 import { BackendModelsDropdown, BackendModelsBadge } from './BackendModelsDropdown';
 import { AdaptersDropdown, AdaptersBadge } from './AdaptersDropdown';
+import { Sa3AdapterBadge, Sa3AdapterDropdown } from './Sa3AdapterDropdown';
 import { Mm3LmAdapterDropdown, Mm3LmAdapterBadge } from './Mm3LmAdapterDropdown';
 import { Yue2LmAdapterDropdown, Yue2LmAdapterBadge } from './Yue2LmAdapterDropdown';
 import { HeartmulaAdapterDropdown, HeartmulaAdapterBadge } from './HeartmulaAdapterDropdown';
@@ -175,11 +176,9 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
   // section reads as a bug. Their contents are still capability-gated inside.
   const showAdapters = true;
   const showPostProcessing = true;
-  const adaptersSupported = capabilities ? capabilities.features.adapters : assumeAce;
-  // A backend can have adapters without having ACE's adapter STACK: MM3's are
-  // runtime LM LoRAs with their own strength dials and nothing else from that
-  // UI (no merge/runtime modes, no per-section masking, no DiT group scales).
-  // So the cluster has a third state between "ACE's panel" and "not yet".
+  const aceAdaptersSupported = assumeAce && (capabilities?.features.adapters ?? true);
+  const isSa3 = activeBackendId === 'sa3';
+  // LM adapters have their own controls and request or engine-state settings.
   const lmAdaptersSupported = !!capabilities && capabilities.features.lmAdapters === true;
   // ...and a second split inside that third state. MM3's LM LoRA rides on the
   // generation request (dials are live per render); YuE2's is merged into the
@@ -189,6 +188,20 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
   const lmAdaptersAreEngineState = lmAdaptersSupported
     && capabilities.features.lmAdapterSelectable === true;
   const heartmulaAdapters = lmAdaptersAreEngineState && activeBackendId === 'heartmula';
+  const adapterBadge = isSa3
+    ? <Sa3AdapterBadge />
+    : aceAdaptersSupported ? <AdaptersBadge />
+    : heartmulaAdapters ? <HeartmulaAdapterBadge />
+    : lmAdaptersAreEngineState ? <Yue2LmAdapterBadge />
+    : lmAdaptersSupported ? <Mm3LmAdapterBadge />
+    : <UnsupportedBadge />;
+  const adapterPanel = isSa3
+    ? <Sa3AdapterDropdown />
+    : aceAdaptersSupported ? <AdaptersDropdown />
+    : heartmulaAdapters ? <HeartmulaAdapterDropdown />
+    : lmAdaptersAreEngineState ? <Yue2LmAdapterDropdown />
+    : lmAdaptersSupported ? <Mm3LmAdapterDropdown />
+    : <NotYetPanel feature="Adapters" />;
   // Post-processing is NOT all-or-nothing. The VST chain, reference mastering
   // and StableStep read the sample rate from the audio rather than assuming
   // ACE's 48 kHz, so they work for any backend; only PP-VAE re-encode and
@@ -397,25 +410,13 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
             id="adapters"
             label={t('globalBar.adapters')}
             icon={<Plug size={14} />}
-            badge={adaptersSupported ? <AdaptersBadge />
-                 : heartmulaAdapters ? <HeartmulaAdapterBadge />
-                 : lmAdaptersAreEngineState ? <Yue2LmAdapterBadge />
-                 : lmAdaptersSupported ? <Mm3LmAdapterBadge />
-                 : <UnsupportedBadge />}
+            badge={adapterBadge}
             accentColor="emerald"
             isOpen={openSection === 'adapters'}
             onOpen={() => handleOpen('adapters')}
             onClose={() => handleClose('adapters')}
           >
-            {adaptersSupported
-              ? <AdaptersDropdown />
-              : heartmulaAdapters
-              ? <HeartmulaAdapterDropdown />
-              : lmAdaptersAreEngineState
-              ? <Yue2LmAdapterDropdown />
-              : lmAdaptersSupported
-              ? <Mm3LmAdapterDropdown />
-              : <NotYetPanel feature="Adapters" />}
+            {adapterPanel}
           </BarSection>
           </DiscoPulseWrapper>
           )}
@@ -599,24 +600,12 @@ export const GlobalParamBar: React.FC<{ onOpenMobileNav?: () => void; onOpenMobi
               <SheetSection
                 label={t('globalBar.adapters')}
                 icon={<Plug size={14} />}
-                badge={adaptersSupported ? <AdaptersBadge />
-                     : heartmulaAdapters ? <HeartmulaAdapterBadge />
-                     : lmAdaptersAreEngineState ? <Yue2LmAdapterBadge />
-                     : lmAdaptersSupported ? <Mm3LmAdapterBadge />
-                     : <UnsupportedBadge />}
+                badge={adapterBadge}
                 accentColor="emerald"
                 isOpen={sheetOpenSection === 'adapters'}
                 onToggle={() => toggleSheetSection('adapters')}
               >
-                {adaptersSupported
-                  ? <AdaptersDropdown />
-                  : heartmulaAdapters
-                  ? <HeartmulaAdapterDropdown />
-                  : lmAdaptersAreEngineState
-                  ? <Yue2LmAdapterDropdown />
-                  : lmAdaptersSupported
-                  ? <Mm3LmAdapterDropdown />
-                  : <NotYetPanel feature="Adapters" />}
+                {adapterPanel}
               </SheetSection>
               {showGeneration && (
                 <SheetSection

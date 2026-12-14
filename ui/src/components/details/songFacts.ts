@@ -16,7 +16,7 @@ import { formatPercent } from '@/utils/format/format';
 import { plural } from '@/utils/format/plural';
 import { isPresent } from '@/utils/guards';
 
-export type Backend = 'ace' | 'minimax-m3' | 'yue2' | 'sa3' | 'heartmula';
+export type Backend = 'ace' | 'minimax-m3' | 'yue2' | 'sa3' | 'heartmula' | 'flash';
 
 export interface Fact {
   label: string;
@@ -40,6 +40,7 @@ export const BACKEND_LABELS: Record<Backend, string> = {
   'yue2': 'YuE2',
   'sa3': 'Stable Audio 3',
   'heartmula': 'HeartMuLa',
+  'flash': 'ACE Music Flash',
 };
 
 export function songBackend(song: Song): Backend {
@@ -49,7 +50,13 @@ export function songBackend(song: Song): Backend {
   if (raw === 'yue2') return 'yue2';
   if (raw === 'sa3' || raw === 'stable-audio-3') return 'sa3';
   if (raw === 'heartmula') return 'heartmula';
+  if (raw === 'flash') return 'flash';
   return 'ace';
+}
+
+export function flashScore(song: Song): string {
+  const score = params(song)?.flashScore;
+  return songBackend(song) === 'flash' && typeof score === 'string' ? score : '';
 }
 
 function params(song: Song): any {
@@ -190,7 +197,8 @@ function mm3Facts(gp: any): FactGroup[] {
 
   const render: Fact[] = [];
   add(render, 'Steps', num(mm3.steps ?? gp.mm3Steps));
-  add(render, 'Flow CFG', num(mm3.cfg_flow));
+  const flowCfg = mm3.cfg_flow;
+  add(render, 'Flow CFG', num(typeof flowCfg === 'number' ? Number(flowCfg.toFixed(3)) : flowCfg));
   if (mm3.max_frames) add(render, 'Max frames', num(mm3.max_frames), { mono: true });
   if (mm3.prompt_tokens) add(render, 'Prompt tokens', num(mm3.prompt_tokens), { mono: true });
   if (mm3.sample_rate) add(render, 'Sample rate', `${Math.round(Number(mm3.sample_rate) / 1000)} kHz`);
@@ -308,6 +316,7 @@ function yue2Facts(gp: any): FactGroup[] {
   if (gp.yue2NarSolver || req.ode_method) add(render, 'Solver', pretty(String(gp.yue2NarSolver || req.ode_method)));
   if (gp.yue2NarScheduler || req.scheduler) add(render, 'Schedule', pretty(String(gp.yue2NarScheduler || req.scheduler)));
   add(render, 'CFG scale', num(y.cfg_scale ?? gp.yue2CfgScale));
+  if (y.cfg_lyrics !== undefined) add(render, 'Lyrics CFG', num(y.cfg_lyrics));
   if (gp.yue2NarCacheRatio) add(render, 'NAR cache', num(gp.yue2NarCacheRatio));
   if (y.vae_variant || gp.yue2VaeVariant) add(render, 'VAE', pretty(String(y.vae_variant || gp.yue2VaeVariant)));
   if (y.instrumental !== undefined) add(render, 'Vocals', y.instrumental ? 'Instrumental' : 'Sung');
@@ -461,6 +470,20 @@ export function buildFactGroups(song: Song): FactGroup[] {
     case 'yue2': groups = yue2Facts(gp); break;
     case 'sa3': groups = sa3Facts(gp); break;
     case 'heartmula': groups = heartmulaFacts(gp); break;
+    case 'flash': {
+      const plan: Fact[] = [];
+      add(plan, 'Tempo', num(gp.flashPlan?.bpm));
+      add(plan, 'Key', gp.flashPlan?.keyscale);
+      add(plan, 'Metre', gp.flashPlan?.timesignature);
+      add(plan, 'Planned length', formatDuration(gp.flashPlan?.duration));
+      const settings: Fact[] = [];
+      add(settings, 'LM depth', num(gp.flashDepth));
+      add(settings, 'Seed', num(gp.seed), { mono: true });
+      groups = [];
+      if (plan.length) groups.push({ title: 'Flash plan', facts: plan });
+      if (settings.length) groups.push({ title: 'Generation', facts: settings });
+      break;
+    }
     default: groups = aceFacts(gp);
   }
   return cover.length ? [{ title: 'Cover Studio', facts: cover }, ...groups] : groups;

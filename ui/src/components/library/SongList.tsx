@@ -850,7 +850,9 @@ function qualityColor(score: number): string {
 
 const QualityBadge: React.FC<{ song: Song }> = ({ song }) => {
   const { t } = useTranslation();
-  const scores = parseQualityScores(song.quality_scores);
+  const parsed = parseQualityScores(song.quality_scores);
+  const scores = parsed && (song.masteredAudioUrl || song.mastered_audio_url
+    ? parsed : { ...parsed, mastered: undefined });
   // No hook may sit below this early return: a song that gains or loses
   // quality data would change the component's hook count.
   if (!scores) return null;
@@ -867,9 +869,9 @@ const QualityBadge: React.FC<{ song: Song }> = ({ song }) => {
       <span className="mb-1 block text-[10px] font-bold text-zinc-700 dark:text-zinc-300">{label}</span>
       <span className="block space-y-0.5">
         {metric(t('library.quality.overall', 'Overall'), q.score)}
-        {metric(t('library.quality.metallic', 'Metallic'), q.metallic)}
-        {metric(t('library.quality.wordCuts', 'Word Cuts'), q.wordCuts)}
-        {metric(t('library.quality.noise', 'Noise'), q.noise)}
+        {metric(t('library.quality.metallic', 'Metallic sound score'), q.metallic)}
+        {metric(t('library.quality.wordCuts', 'Word continuity'), q.wordCuts)}
+        {metric(t('library.quality.noise', 'Noise / hiss score'), q.noise)}
       </span>
     </span>
   );
@@ -886,12 +888,12 @@ const QualityBadge: React.FC<{ song: Song }> = ({ song }) => {
     </span>
   );
 
-  const hasBoth = !!scores.unmastered && !!scores.mastered;
   // One card for both scores, as the old tooltip did: raw and processed are
   // judged against each other, so showing only the hovered badge's numbers
   // loses the comparison that made the pair useful.
   const info = (
     <>
+      <span className="block text-zinc-500">{t('library.quality.higherIsBetter', 'Higher scores are better.')}</span>
       {scores.unmastered && detail(t('library.quality.unmastered', 'Unmastered'), scores.unmastered)}
       {scores.mastered && detail(t('library.quality.mastered', 'Mastered'), scores.mastered)}
     </>
@@ -902,11 +904,11 @@ const QualityBadge: React.FC<{ song: Song }> = ({ song }) => {
       <span className="relative inline-flex items-center gap-1">
         {scores.unmastered && badge(
           scores.unmastered,
-          `${hasBoth ? `${t('library.quality.raw', 'Raw')}: ` : ''}${formatPercent(scores.unmastered.score)}`,
+          `${t('library.quality.raw', 'Raw')}: ${formatPercent(scores.unmastered.score)}`,
         )}
         {scores.mastered && badge(
           scores.mastered,
-          `${hasBoth ? `${t('library.quality.pp', 'PP')}: ` : ''}${formatPercent(scores.mastered.score)}`,
+          `${t('library.quality.pp', 'PP')}: ${formatPercent(scores.mastered.score)}`,
         )}
       </span>
     </ParamLabel>
@@ -1849,8 +1851,8 @@ const SongTable: React.FC<SongTableProps> = ({
               seed: <span className="text-zinc-500 font-mono truncate block">{gp?.seed ?? '—'}</span>,
               lmSeed: <span className="text-zinc-500 font-mono truncate block">{gp?.lmSeed ?? '—'}</span>,
               steps: <span className="text-zinc-500 font-mono">{gp?.inferenceSteps ?? '—'}</span>,
-              cfg: <span className="text-zinc-500 font-mono">{gp?.guidanceScale ?? '—'}</span>,
-              shift: <span className="text-zinc-500 font-mono">{gp?.shift ?? '—'}</span>,
+              cfg: <span className="text-zinc-500 font-mono">{typeof gp?.guidanceScale === 'number' ? String(Number(gp.guidanceScale.toFixed(3))) : gp?.guidanceScale ?? '—'}</span>,
+              shift: <span className="text-zinc-500 font-mono">{typeof gp?.shift === 'number' ? String(Number(gp.shift.toFixed(3))) : gp?.shift ?? '—'}</span>,
               solver: <span className="text-zinc-500 truncate block" title={gp?.inferMethod || ''}>{gp?.inferMethod || '—'}</span>,
               scheduler: <span className="text-zinc-500 truncate block" title={gp?.scheduler || ''}>{gp?.scheduler || '—'}</span>,
               guidanceMode: <span className="text-zinc-500 truncate block" title={gp?.guidanceMode || ''}>{gp?.guidanceMode || '—'}</span>,

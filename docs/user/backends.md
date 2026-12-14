@@ -1,14 +1,15 @@
 # Generation backends
 
-HOT-Step CPP registers five music models, which the app calls backends: ACE-Step 1.5,
-MiniMax-Music3, YuE2, Stable Audio 3 and HeartMuLa. HeartMuLa is registered for
+HOT-Step CPP registers six music models, which the app calls backends: ACE-Step 1.5,
+MiniMax-Music3, YuE2, Stable Audio 3, HeartMuLa and ACE Music v1 Flash. HeartMuLa is registered for
 integration testing; its native engine routes are still pending. Backends run inside the same C++/GGML engine
 process, so switching between them changes which model's weights are loaded, not which
 program is running. Each one turns a text description into stereo audio, but they
 build it differently, accept different inputs, and work with different parts of the app.
 ACE-Step 1.5, MiniMax-Music3 and YuE2 sing the lyrics you give them; Stable Audio 3
 renders from the caption alone.
-Their capability manifests also declare which Create and Lyric Studio caption source
+Create hides lyrics, vocal controls and the typed adapter trigger for Stable Audio 3;
+its DoRA adapter picker remains available. Their capability manifests also declare which Create and Lyric Studio caption source
 picker applies (`none`, MM3 tracks, or YuE2 dataset).
 ACE-Step 1.5 is the default and the only backend that supports every studio.
 YuE2 also supports Cover Studio, through a reviewed lead sheet rather than audio
@@ -237,7 +238,16 @@ What sets it apart:
   which makes it the slowest mode, not the fastest.
 - Preview the score first (off by default) plans the lead sheet only, shows it with
   playback, and lets you continue, re-plan with a new seed, or cancel before any audio
-  is rendered. You can also paste your own ABC lead sheet to render from.
+  is rendered. You can edit the ABC and the lyrics side by side in the sheet; Continue
+  renders both and copies the edited lyrics back to the Create panel. You can also paste
+  your own ABC lead sheet to render from.
+- Tempo source defaults to the UI or preset BPM for the caption; lyric timing uses the
+  score's Q: lines and ignores inline changes. Choose Score Q: to use its opening tempo
+  in the caption and inline changes for lyric timing. This moves the bar grid and lyric
+  timing; YuE2 may not follow tempo changes in the audio. Without a readable opening Q:,
+  the caption falls back to the UI or preset BPM. An instrumental score has no lyric
+  schedule, so only its caption BPM changes. Drift, section matching and vocal cadence
+  analysis still use the single-tempo grid, and unvoiced scores cannot build a schedule.
 - Lyric Timing (Lead sheet section) ties each sung lyric block to its score section's
   first Vocal note, once a score and lyrics are supplied. Off is the default. Soft
   nudges the composer toward that timing. Hard hides a section's lyrics, and optionally
@@ -373,6 +383,7 @@ Dials that change the song plan:
 - Style words in the prompt.
 - Seed, Composer Temperature, Top-K, Top-P, Min-P and repetition penalty.
 - Composer CFG, and its refinements in the Composer section: CFG Plausibility (guide only plausible frames), CFG in Log-Probabilities and CFG Rescale. All three only act when CFG is not 1, which means Chain of Thought off or a set CFG Scale.
+- Lyrics CFG (dual guidance). Blank is off. A number gives the lyrics their own guidance strength, and CFG Scale then guides only the style. It adds a third composer stream (the prompt with an empty lyrics section), which costs about a third more composer cache and some speed. YuE2-RS-FTW 4.6B was tuned at CFG Scale 2.4 with Lyrics CFG 1.6. It turns off Lyric Timing and the three CFG refinements above.
 - In Cover Studio, Follow source: the source recording's own semantic codes steer the composer ([Cover Studio](studios/cover-studio.md)).
 
 Dials that change how closely the rendering follows the plan (experimental):
@@ -399,6 +410,15 @@ The packs:
 | YuE2 Recommended | Q8_0 | ~4.6 GB |
 | YuE2 Full Precision | BF16 | ~7.9 GB |
 | YuE2 INT8 ConvRot (CUDA) | ConvRot checkpoint plus the Q8_0 GGUF; needs an NVIDIA GPU with BF16 support (Ampere or newer) | ~8.5 GB |
+
+The Ruach Studio fine-tunes have packs of their own. YuE2-RS-FTW 4.6B (~5.4 GB) is a
+larger model, 38 layers against the 3B's 28, so it needs about 1 GB more VRAM and renders
+more slowly. Its GGUFs are the files Ruach Studio released for yue2.cpp, used as they are;
+a GGUF you download yourself works when you rename it `yue2-lm-<name>-<quant>.gguf` (for
+example `yue2-lm-rs-ftw-4.6b-Q8_0.gguf`) in the `yue2` folder. To pick the full-precision
+GGUF, choose **rs-ftw-4.6b** under **Language Model**, then **bf16** under **Quantization**.
+Newly installed GGUFs appear when the model list refreshes. The INT8 ConvRot option is
+listed as **rs-ftw-4.6b INT8 ConvRot (CUDA)**.
 
 Training packs (Artist (AR) Training, Joint Training, Minted Regulariser) are separate.
 See [Training YuE2 adapters](training/yue2.md).
@@ -560,6 +580,34 @@ and, with `samplerPluginsEnabled`, the shared `inferMethod`, `scheduler`, `guida
 `heartmulaGlobalModel`, `heartmulaLocalModel`, `heartmulaFlowModel`,
 `heartmulaScalarDecoderModel` and `heartmulaAdapter`. Engine request fields and
 validation bounds are defined in the [engine contract](../../engine/docs/HEARTMULA_CONTRACT.md).
+
+## ACE Music v1 Flash
+
+ACE Music v1 Flash writes a plan (tempo, key, metre, length), an optional ABC score and
+then the music itself, and renders 48 kHz stereo from that. It takes a caption and
+lyrics. You can set a duration or leave it on Auto and let the plan choose. It makes
+one song per request and supports seeds.
+
+- **LM depth** (1 to 3, default 2) is how many times the language model runs its
+  looped middle block. More passes cost time.
+- **Play While Rendering** (on by default) starts playback while the language model
+  is still writing, so audio begins after the first 30-second window. It keeps all
+  three models in VRAM at once. Turn it off to render the whole song in one pass; the
+  same seed gives slightly different audio either way.
+- The finished song's details show the plan and, when the planner wrote playable bars,
+  the ABC score.
+
+Flash has no adapters, post-processing, Cover Studio or other studios yet; the
+sidebar lists only what it can use. Install the "ACE Music v1 Flash" pack from the
+Model Manager. It needs the language model, the DiT and the decoder, about 10.4 GB.
+Two smaller packs quantize the language model and the DiT: "(Q8_0)", about 6.9 GB
+and closest to the full pack, and "(Q4_K_M)", about 5.1 GB, which drifts further
+from the full-precision render of the same seed. With more than one installed,
+pick the files under Models in the generation bar; with none picked, Flash uses
+the largest installed.
+The weights use the ACE Music v1 Flash Community License: commercial use is allowed
+under USD 500k annual revenue, and apps must credit [ACE Music](https://acemusic.ai),
+which HOT-Step shows while Flash is selected and on the About page.
 
 ## Related
 

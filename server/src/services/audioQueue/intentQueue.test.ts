@@ -13,6 +13,7 @@ function harness(db = new Database(':memory:')) {
   db.exec('CREATE TABLE IF NOT EXISTS songs (id TEXT PRIMARY KEY, user_id TEXT, title TEXT)');
   const submits: Array<{ body: Record<string, unknown>; userId: string }> = [];
   const cancels: string[] = [];
+  const switches: string[] = [];
   const jobs = new Map<string, Job>();
   let active = 'yue2';
   let next = 0;
@@ -31,11 +32,12 @@ function harness(db = new Database(':memory:')) {
     getJob: id => jobs.get(id),
     cancelJob: id => { cancels.push(id); const j = jobs.get(id); if (!j) return false; j.status = 'cancelled'; return true; },
     activeEngine: () => active,
+    switchEngine: id => { switches.push(id); active = id; return true; },
     isEngine: id => ['ace', 'minimax-m3', 'yue2'].includes(id),
     now: () => 1000 + submits.length,
   };
   return {
-    db, deps, submits, cancels, jobs,
+    db, deps, submits, cancels, jobs, switches,
     queue: new AudioIntentQueue(deps),
     setActive: (id: string) => { active = id; },
     hold: () => { let open!: () => void; gate = new Promise(r => { open = r; }); return () => { gate = null; open(); }; },
@@ -257,15 +259,51 @@ test('backend switch between enqueue and run: the item waits for its engine and 
   assert.equal(h.queue.get(item.id).waiting, null);
 });
 
-test('a switch racing the submit (409) puts the item back to wait; nothing ran', async () => {
+test('a wrong-engine 409 fails once with its visible reason', async () => {
   const h = harness();
   const { item } = h.queue.enqueue({ idempotencyKey: 'k', request: req() }, 'u');
-  h.setReply(() => ({ ok: false, status: 409, body: { error: "Expected backend 'yue2' but the active backend is 'ace'" } }));
+  const error = "Expected backend 'yue2' but the active backend is 'ace'";
+  h.setReply(() => ({ ok: false, status: 409, body: { error, expectedBackend: 'yue2', activeBackend: 'ace' } }));
+  await h.queue.tick();
   await h.queue.tick();
   const it = h.queue.get(item.id);
-  assert.equal(it.status, 'pending');
-  assert.match(it.waiting!, /Expected backend/);
+  assert.equal(it.status, 'failed');
+  assert.equal(it.error, error);
   assert.equal(it.jobId, null);
+  assert.equal(h.submits.length, 1);
+});
+
+test('a batch across engines drains with no further enqueue, whatever way each job ends (GH #414)', async () => {
+  const h = harness();
+  const engines = ['yue2', 'yue2', 'yue2', 'minimax-m3', 'yue2', 'yue2', 'minimax-m3', 'minimax-m3', 'ace', 'minimax-m3'];
+  assert.ok(engines.length > MAX_IN_FLIGHT);
+  engines.forEach((engine, i) => h.queue.enqueue({ idempotencyKey: `k${i}`, request: req({ seed: i, expectedBackend: engine }) }, 'u'));
+  const ends = ['succeeded', 'failed', 'cancel'];
+  let n = 0;
+  for (let pass = 0; pass < 20; pass++) {
+    await h.queue.tick();
+    for (const it of h.queue.list('submitted')) {
+      const end = ends[n++ % ends.length];
+      if (end === 'cancel') h.queue.cancel(it.id); else h.jobs.get(it.jobId!)!.status = end;
+    }
+  }
+  assert.deepEqual(h.queue.list().filter(it => !['succeeded', 'failed', 'cancelled'].includes(it.status)), []);
+  assert.deepEqual(h.switches, ['minimax-m3', 'ace']);
+  assert.deepEqual(h.submits.map(s => s.body.expectedBackend), [
+    'yue2', 'yue2', 'yue2', 'yue2', 'yue2', 'minimax-m3', 'minimax-m3', 'minimax-m3', 'minimax-m3', 'ace']);
+});
+
+test('the queue never switches away from an engine the user picked', async () => {
+  const h = harness();
+  const a = h.queue.enqueue({ idempotencyKey: 'a', request: req() }, 'u').item;
+  const b = h.queue.enqueue({ idempotencyKey: 'b', request: req({ expectedBackend: 'minimax-m3' }) }, 'u').item;
+  await h.queue.tick();
+  h.setActive('ace');                                  // by hand, while yue2 renders
+  h.jobs.get(h.queue.get(a.id).jobId!)!.status = 'succeeded';
+  await h.queue.tick();
+  await h.queue.tick();
+  assert.deepEqual(h.switches, []);
+  assert.match(h.queue.get(b.id).waiting!, /minimax-m3 engine; ace is active/);
 });
 
 test('a request with no engine is pinned to the one active at enqueue', () => {

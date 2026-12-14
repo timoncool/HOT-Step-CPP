@@ -25,7 +25,11 @@ import { selectYue2Audio, YUE2_AUDIO_EXTS, yue2SeparationAudioDir } from '../ser
 //   GET    /pipeline/:id                                — one pipeline
 //   DELETE /pipeline/:id                                — cancel a pipeline
 //   POST   /pipeline/:id/pause                          — hold at the next stage boundary
-//   POST   /pipeline/:id/resume                         — continue a paused OR ended/cancelled pipeline
+//   POST   /pipeline/clear-failed                       — delete the listed ids' records (failed only)
+//   DELETE /pipeline/:id/record[?datasets=1]            — delete an ended run's record (+ the datasets it created)
+//   POST   /pipeline/:id/clone                          — run again as a new pipeline
+//   GET    /pipeline/:id/log                            — text of the run's job logs
+//   POST   /pipeline/:id/resume                        — continue a paused OR ended/cancelled pipeline
 //   GET    /defaults                                    — stored per-stage defaults
 //   PUT    /defaults                                    — set per-stage defaults
 //   GET    /jobs                                        — active + finished jobs
@@ -82,15 +86,13 @@ import { selectYue2Audio, YUE2_AUDIO_EXTS, yue2SeparationAudioDir } from '../ser
 //   GET    /datasets/:id/sa3-previews?run=              — SA3 checkpoint-preview records
 //   POST   /datasets/:id/sa3-previews/render            — render or retry one captured SA3 step
 //   GET    /datasets/:id/sa3-previews/audio?run=&file=  — one SA3 preview WAV (Range aware)
+//   POST   /datasets/:id/sa3-snapshots/publish          — publish one captured step to the SA3 adapter list
 //   GET    /datasets/:id/train-dit                      — DiT adapter / variant status
-//   GET    /previews/:previewId/:slot                   — stream a codes preview (Range aware)
-//   POST   /datasets/:id/audition                       — start an A/B codes-audition job
-//   GET    /datasets/:id/audition                       — recent previews for a dataset
-//   POST   /datasets/:id/samples/:sampleId/audition     — SYNC decode of a sample's stored codes
 
 import { Router, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import { randomInt } from 'crypto';
 import { fileURLToPath } from 'url';
 import { config, getFFmpegPath, PORTABLE_MODE, PROJECT_ROOT } from '../config.js';
 import { engineReady } from '../engineState.js';
@@ -111,7 +113,7 @@ import { listDatasetsWithAssets } from '../services/training/datasetAssets.js';
 import { createDatasetFromFolder, DatasetCreateError } from '../services/training/datasetCreate.js';
 import { detailFor, syncCounters } from '../services/training/datasetDetail.js';
 import {
-  cancelPipeline, getPipeline, hasActivePipeline, listPipelines, pausePipeline, pipelineRunsElsewhere, PIPELINE_STAGES,
+  cancelPipeline, clearFailedPipelines, clonePipeline, deletePipeline, getPipeline, pipelineLogText, hasActivePipeline, listPipelines, pausePipeline, pipelineRunsElsewhere, PIPELINE_STAGES,
   resumePipeline, startPipeline,
 } from '../services/training/pipelineRunner.js';
 import { getTrainingDefaults, setTrainingDefaults } from '../services/training/trainingDefaults.js';
@@ -174,7 +176,7 @@ import { isCheckpointLadder, jointRunForAdapter, listYue2AitkRuns, listYue2AitkR
 import { deleteYue2Run } from '../services/training/yue2Mirror.js';
 import { clearPreparedCaches, listPreparedCaches, YUE2_CORE_CACHE } from '../services/training/preparedDataReset.js';
 import { jointCaptionTracks } from '../services/training/yue2AitkCaptions.js';
-import { listYue2JointPreviews, resolveYue2JointPreview, parseYue2JointPreviewOptions, renderYue2JointPreview, yue2JointPreviewMp3 } from '../services/training/yue2JointPreview.js';
+import { listYue2JointPreviews, resolveYue2JointPreview, parseYue2JointPreviewOptions, renderYue2JointPreview, yue2JointPreviewMp3, yue2PreviewTrack, yue2SourcePreviewTrack } from '../services/training/yue2JointPreview.js';
 import { runOnGpuLane } from '../services/generation/gpuLane.js';
 import { evictOtherFamilies } from '../services/generation/residency.js';
 import { listYue2RungScores, scoreYue2Rung, yue2RungScoresCsv, getYue2AlbumScore, scoreYue2Album } from '../services/training/yue2RungScores.js';
@@ -194,7 +196,7 @@ import { buildGpuEnv, selectedGpuMemoryMB } from '../services/gpuDevices.js';
 import * as queue from '../services/training/labelingQueue.js';
 import { listSa3Runs, resolveSa3Run, sa3Readiness, sa3RunById, SA3_RUN_ID, type Sa3Run } from '../services/training/trainSa3Runner.js';
 import { listSa3PreviewRecords, parseSa3PreviewSettings, renderSa3Previews, sa3PreviewAudioPath, SA3_PREVIEW_DEFAULTS } from '../services/training/sa3Preview.js';
-import { sa3SnapshotSteps } from '../services/training/sa3Snapshots.js';
+import { publishSa3Snapshot, sa3SnapshotSteps } from '../services/training/sa3Snapshots.js';
 import type { Sa3PreviewListResponse } from '../contracts/training.js';
 import {
   buildYue2AitkPrepareArgs, validateYue2AitkPrepareOptions,
@@ -220,16 +222,16 @@ import {
 import {
   adapterDitRoot, ditRunDirFor, readTrainDitStatus,
 } from '../services/training/trainDitStatus.js';
+import {
+  ACE_DIT_PREVIEW_DEFAULTS, aceDitCheckpointDir, aceDitCheckpointSteps, aceDitPreviewAudioPath, listAceDitPreviews,
+  parseAceDitPreviewOptions, readAceDitRunPrompt, renderAceDitPreview, resolveAceDitPreviewPrompt,
+} from '../services/training/aceDitPreview.js';
+import { trainDitLivePace, updateTrainDitParams } from '../services/training/trainDitRunner.js';
 import { hasWeights, lmAdapterRoots } from '../services/training/adapterLayout.js';
 import { adoptExistingDatasetJson } from '../services/training/datasetBuilder.js';
 import {
   getActiveModels, resolveTrainingDit, setActiveModels,
 } from '../services/training/activeModels.js';
-import {
-  deleteDatasetPreviews, isPreviewFileKey, isPreviewId, listPreviews, previewsRoot,
-  prunePreviews, resolvePreviewFile,
-} from '../services/training/auditionStore.js';
-import { AuditionError, decodeStoredCodes } from '../services/training/auditionService.js';
 import {
   commitLyricStudioExport, LyricStudioExportError, previewLyricStudioExport,
   refreshYue2PresetsForJointCheckpoint,
@@ -239,18 +241,18 @@ import { getGenerations, getLyricsSet } from '../db/lireekDb.js';
 import { trainingOp, TrainingOperationFailure, trainingOperationsRouter } from '../services/training/operations.js';
 // Training operation domains register themselves at import (operations.ts).
 import '../services/training/recipes/operations.js';
-import '../services/training/review/operations.js';
+import { withReviewMutation } from '../services/training/review/operations.js';
 import '../services/training/yue2PreparationOperations.js';
+import { yue2InstrumentalFlagsStale } from '../services/training/yue2PreparationPipeline.js';
 import { deleteMm3Run, mm3Ladder, mm3ReviewRows, renderMm3LadderTake, setMm3ReviewComplete } from '../services/training/mm3Ladder.js';
 import { listAllMm3RungScores, mm3RungScoresCsv } from '../services/training/mm3Review.js';
 import { mm3RunOrigin } from '../services/training/yue2Mirror.js';
 import type {
-  AuditionListResponse, AuditionOptions, AuditionSideSpec,
   BulkSetInput, CaptionOptions, CreateDatasetInput, FieldSource, GeniusOptions, LabelOptions, LmSize, NormaliseLyricsOptions,
   LyricStudioExportInput, Mm3PreviewOptions,
   PatchSampleInput, PipelineFolderSpec, PipelineLabelOptions, PipelineStage,
   PreprocessCompat, PreprocessDtype, PreprocessNormalize, PreprocessOptions,
-  TrainingCapabilities, TrainingDatasetRow, TrainingDefaults, TrainingSample,
+  TrainingCapabilities, TrainingDatasetRow, TrainingDefaults, TrainingSample, Yue2JointPreviewOptions,
   Yue2AlignmentOptions,
   DitAdapterType, TrainDitOptions, TrainDitStage, TrainLmOptions, TrainLmStage,
 } from '../services/training/types.js';
@@ -562,64 +564,6 @@ router.get('/jobs/:jobId/stream', async (req: Request, res: Response) => {
   }
 });
 
-// ── Codes-audition preview streaming (codes-preview §3.2) ────────────────
-//
-// Declared here, in the static-first-segment block, per [DS] §2 — `/previews`
-// cannot collide with `/datasets/:id`, but the house rule is the house rule.
-//
-// The served path is BUILT SERVER-SIDE from two validated tokens (a uuid v4 and
-// `base|adapter`) and re-checked with isInside(previewsRoot(), file). No
-// client-supplied path ever reaches fs.
-//
-// Range handling is a verbatim clone of the sample-audio route below with
-// sample.audioPath swapped for the validated preview path. Deliberately NOT
-// refactored into a shared helper: the sample route is outside this plan's
-// editable set and a shared helper would drag it in.
-router.get('/previews/:previewId/:slot', (req: Request, res: Response) => {
-  try {
-    const previewId = req.params.previewId;
-    const slot = req.params.slot;   // 'base' | 'adapter' | '<slot>-render'
-    if (!isPreviewId(previewId) || !isPreviewFileKey(slot)) {
-      res.status(404).json({ error: 'Preview not found' });
-      return;
-    }
-    const file = resolvePreviewFile(previewId, slot);
-    if (!file || !isInside(previewsRoot(), file) || !fs.existsSync(file)) {
-      res.status(404).json({ error: 'Preview not found' });
-      return;
-    }
-
-    const stat = fs.statSync(file);
-    const mime = MIME_BY_EXT[path.extname(file).toLowerCase()] || 'application/octet-stream';
-    res.setHeader('Content-Type', mime);
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'no-store');
-
-    const range = req.headers.range;
-    if (range) {
-      const m = /bytes=(\d*)-(\d*)/.exec(range);
-      if (m) {
-        const start = m[1] ? parseInt(m[1], 10) : 0;
-        const end = m[2] ? parseInt(m[2], 10) : stat.size - 1;
-        if (Number.isFinite(start) && start < stat.size && end >= start) {
-          const last = Math.min(end, stat.size - 1);
-          res.status(206);
-          res.setHeader('Content-Range', `bytes ${start}-${last}/${stat.size}`);
-          res.setHeader('Content-Length', last - start + 1);
-          fs.createReadStream(file, { start, end: last }).pipe(res);
-          return;
-        }
-      }
-    }
-
-    res.setHeader('Content-Length', stat.size);
-    fs.createReadStream(file).pipe(res);
-  } catch (err: any) {
-    console.error(`[Training] Preview stream failed: ${err.message}`);
-    if (!res.headersSent) res.status(500).json({ error: err.message });
-  }
-});
-
 // ── Batch pipeline (batch-pipeline §2.2) — declared before /datasets/:id ──
 
 router.post('/pipeline', (req: Request, res: Response) => {
@@ -745,6 +689,70 @@ router.post('/pipeline/:id/pause', (req: Request, res: Response) => {
     res.json({ ok: true });
   } catch (err: any) {
     console.error(`[Training] Pipeline pause failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// History clean-up. DELETE /pipeline/:id/record drops the history record only;
+// ?datasets=1 also deletes the datasets this run CREATED (never a reused one):
+// app-owned data under data/training/datasets/, never the user's audio folders.
+router.post('/pipeline/clear-failed', (req: Request, res: Response) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((x: unknown): x is string => typeof x === 'string') : [];
+    res.json({ removed: clearFailedPipelines(ids) });
+  } catch (err: any) {
+    console.error(`[Training] Clear failed pipelines failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/pipeline/:id/record', (req: Request, res: Response) => {
+  try {
+    const id = req.params.id as string;
+    const elsewhere = pipelineRunsElsewhere(id);
+    if (elsewhere) { res.status(409).json({ error: elsewhere }); return; }
+    // Check every dataset BEFORE deleting anything, so a block leaves it whole.
+    const doomed: NonNullable<ReturnType<typeof repo.getDataset>>[] = [];
+    if (req.query.datasets === '1') {
+      for (const item of getPipeline(id)?.items ?? []) {
+        if (!item.datasetId || item.reusedExisting) continue;
+        const ds = repo.getDataset(item.datasetId);
+        if (!ds) continue;
+        const block = datasetDeleteBlock(ds);
+        if (block) { res.status(409).json({ error: `${item.name}: ${block}` }); return; }
+        doomed.push(ds);
+      }
+    }
+    const out = deletePipeline(id);
+    if (out.result === 'not_found') { res.status(404).json({ error: 'Pipeline not found' }); return; }
+    if (out.result === 'active') { res.status(409).json({ error: 'Pipeline is still running; cancel it first' }); return; }
+    for (const ds of doomed) purgeDataset(ds);
+    res.json({ ok: true, datasetsDeleted: doomed.length });
+  } catch (err: any) {
+    console.error(`[Training] Pipeline delete failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/pipeline/:id/clone', (req: Request, res: Response) => {
+  try {
+    const out = clonePipeline(req.params.id as string);
+    if (out.result === 'not_found') { res.status(404).json({ error: 'Pipeline not found' }); return; }
+    if (out.result === 'busy') { res.status(409).json({ error: 'A pipeline is already running' }); return; }
+    res.status(202).json({ pipeline: out.pipeline });
+  } catch (err: any) {
+    console.error(`[Training] Pipeline clone failed: ${err.message}`);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/pipeline/:id/log', (req: Request, res: Response) => {
+  try {
+    const text = pipelineLogText(req.params.id as string);
+    if (text === null) { res.status(404).json({ error: 'Pipeline not found' }); return; }
+    res.type('text/plain; charset=utf-8').send(text);
+  } catch (err: any) {
+    console.error(`[Training] Pipeline log failed: ${err.message}`);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1056,6 +1064,25 @@ router.post('/datasets/:id/rescan', async (req: Request, res: Response) => {
   }
 });
 
+type DatasetRow = NonNullable<ReturnType<typeof repo.getDataset>>;
+
+/** Why `ds` cannot be deleted now, or null. */
+function datasetDeleteBlock(ds: DatasetRow): string | null {
+  if (queue.activeJobForDataset(ds.id)) return 'A job is running for this dataset';
+  if (isInside(datasetDir(ds.slug), ds.sourceDir)) {
+    return 'Dataset source is inside its private cache; move the source before deleting this dataset';
+  }
+  return null;
+}
+
+/** D20: the DB row and data/training/datasets/<slug>/ only. The user's audio,
+ *  sidecars and dataset.json are their files and are never touched. */
+function purgeDataset(ds: DatasetRow): void {
+  repo.deleteDataset(ds.id);
+  deleteLabels(ds.slug);
+  console.log(`[Training] Deleted dataset ${ds.slug} (source folder untouched: ${ds.sourceDir})`);
+}
+
 router.delete('/datasets/:id', (req: Request, res: Response) => {
   try {
     const ds = repo.getDataset(req.params.id as string);
@@ -1063,20 +1090,12 @@ router.delete('/datasets/:id', (req: Request, res: Response) => {
       res.status(404).json({ error: 'Dataset not found' });
       return;
     }
-    if (queue.activeJobForDataset(ds.id)) {
-      res.status(409).json({ error: 'A job is running for this dataset' });
+    const block = datasetDeleteBlock(ds);
+    if (block) {
+      res.status(409).json({ error: block });
       return;
     }
-    if (isInside(datasetDir(ds.slug), ds.sourceDir)) {
-      res.status(409).json({ error: 'Dataset source is inside its private cache; move the source before deleting this dataset' });
-      return;
-    }
-    // D20: the DB row and data/training/datasets/<slug>/ only. The user's audio,
-    // sidecars and dataset.json are their files and are never touched.
-    repo.deleteDataset(ds.id);
-    deleteLabels(ds.slug);
-    deleteDatasetPreviews(ds.id);
-    console.log(`[Training] Deleted dataset ${ds.slug} (source folder untouched: ${ds.sourceDir})`);
+    purgeDataset(ds);
     res.json({ ok: true });
   } catch (err: any) {
     console.error(`[Training] Delete dataset failed: ${err.message}`);
@@ -1409,7 +1428,7 @@ function pickTargets(
 }
 
 /** Per-dataset exclusivity, relaxed for labelling (Rob, 2026-09-09). A running
- *  TRAINER (LM/DiT/MM3 trainers, audition, calibrations) reads captions and
+ *  TRAINER (LM/DiT/MM3 trainers, calibrations) reads captions and
  *  lyrics once at load and never writes them, so a cloud captioner, Genius or
  *  Essentia can run beside it in the network lane. Anything that needs the
  *  engine or the card (MOSS, the legacy /understand step) stays blocked, and so
@@ -1426,7 +1445,7 @@ function pickTargets(
 // it in place. Neither opens a sidecar — the aligner's lyrics come out of the
 // manifest, not the .txt the labeller writes — so a cloud captioner beside them
 // cannot lose an edit. `yue2-ar-train` joins for `yue2-nar-train`'s reason.
-const TRAINER_KINDS = new Set<string>(['train-lm', 'train-dit', 'sa3-train', 'mm3-train-lm', 'yue2-nar-train', 'yue2-tokenize', 'yue2-align', 'yue2-ar-train', 'audition', 'lm-calibrate', 'dit-calibrate']);
+const TRAINER_KINDS = new Set<string>(['train-lm', 'train-dit', 'sa3-train', 'mm3-train-lm', 'yue2-nar-train', 'yue2-tokenize', 'yue2-align', 'yue2-ar-train', 'lm-calibrate', 'dit-calibrate']);
 function labelBlockedBy(datasetId: string, needsEngine: boolean): ReturnType<typeof queue.activeJobForDataset> {
   const active = queue.activeJobForDataset(datasetId);
   if (!active) return undefined;
@@ -4220,6 +4239,13 @@ router.post('/datasets/:id/yue2-joint-train', async (req: Request, res: Response
     // keeps the existing AITK recipe fast while making the checkpoint contract
     // fully recorded for runs that choose it.
     const preview = parseYue2JointPreviewOptions(b.preview, saveEvery);
+    if (preview.enabled && preview.previewSampleId) {
+      const samples = await buildSamples(ds);
+      const found = automatic
+        ? selectYue2Audio(samples).files.some(sample => sample.sampleId === preview.previewSampleId)
+        : yue2PreviewTrack(dataset, samples, preview.previewSampleId);
+      if (!found) { res.status(400).json({ error: 'The selected preview track is missing from the YuE2 dataset. Pick another track or prepare the dataset again.' }); return; }
+    }
     // Parallel ladders render at every checkpoint; a pause cadence would
     // segment the run for nothing, so it is cleared here.
     if (preview.enabled && preview.parallel) preview.everySteps = 0;
@@ -4672,6 +4698,15 @@ router.post('/datasets/:id/yue2-review-complete', (req: Request, res: Response) 
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
 });
 
+function cleanupStep(value: unknown): number | undefined {
+  if (value === undefined) return;
+  if ((typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value)))
+      || !Number.isSafeInteger(Number(value)) || Number(value) < 0) {
+    throw new Error('AR and NAR steps must be nonnegative integers');
+  }
+  return Number(value);
+}
+
 /** Cleanup around a chosen rung (Refine tab): GET the plan with sizes, POST
  * the chosen items. Refused while a job or pipeline is active for the dataset. */
 router.get('/datasets/:id/yue2-cleanup-plan', (req: Request, res: Response) => {
@@ -4680,7 +4715,8 @@ router.get('/datasets/:id/yue2-cleanup-plan', (req: Request, res: Response) => {
     if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
     const run = String(req.query.run ?? ''); const step = Number(req.query.step);
     if (!run || !Number.isInteger(step)) { res.status(400).json({ error: 'run and step are required' }); return; }
-    res.json(planYue2Cleanup({ id: ds.id, slug: ds.slug, sourceDir: ds.sourceDir, lyricsSetId: ds.lyricsSetId }, run, step));
+    res.json(planYue2Cleanup({ id: ds.id, slug: ds.slug, sourceDir: ds.sourceDir, lyricsSetId: ds.lyricsSetId }, run, step,
+      { arStep: cleanupStep(req.query.arStep), narStep: cleanupStep(req.query.narStep) }));
   } catch (err: any) { res.status(400).json({ error: err?.message || String(err) }); }
 });
 router.post('/datasets/:id/yue2-cleanup', async (req: Request, res: Response) => {
@@ -4692,8 +4728,13 @@ router.post('/datasets/:id/yue2-cleanup', async (req: Request, res: Response) =>
     const run = String(b.run ?? ''); const step = Number(b.step);
     if (!run || !Number.isInteger(step)) { res.status(400).json({ error: 'run and step are required' }); return; }
     const choice = { caches: b.caches === true, otherCheckpoints: b.otherCheckpoints === true, otherRuns: b.otherRuns === true, resume: b.resume === true, otherPreviews: b.otherPreviews === true };
-    const result = await runYue2Cleanup({ id: ds.id, slug: ds.slug, sourceDir: ds.sourceDir, lyricsSetId: ds.lyricsSetId }, run, step, choice,
-      { blind: b.blind === true, blindLabel: typeof b.blindLabel === 'string' ? b.blindLabel : undefined });
+    const result = await withReviewMutation(ds.id, () => runYue2Cleanup(ds, run, step, choice, {
+      arStep: cleanupStep(b.arStep), narStep: cleanupStep(b.narStep),
+      blind: b.blind === true, blindLabel: typeof b.blindLabel === 'string' ? b.blindLabel : undefined,
+      revalidate: () => {
+        if (queue.activeJobForDataset(ds.id) || hasActivePipeline()) throw new Error('A job or pipeline is queued or running for this dataset.');
+      },
+    }));
     console.log(`[Training] Cleanup around ${ds.slug} run ${run} step ${step}: ${result.done.join(', ') || 'nothing'} (${(result.freedBytes / 1048576).toFixed(0)} MiB)`);
     res.json(result);
   } catch (err: any) { res.status(400).json({ error: err?.message || String(err) }); }
@@ -4800,7 +4841,7 @@ router.get('/yue2-rung-scores/export', (req: Request, res: Response) => {
 
 /** POST /datasets/:id/yue2-joint-previews/render — render previews for one
  * checkpoint of a run on demand (the refine ladder). Body: { run, step,
- * seconds?, seed?, takes? }. Needs the engine up; runs on the GPU lane. */
+ * seconds?, seed?, randomSeed?, previewSampleId?, takes? }. Needs the engine up; runs on the GPU lane. */
 router.post('/datasets/:id/yue2-joint-previews/render', async (req: Request, res: Response) => {
   try {
     const ds = repo.getDataset(req.params.id as string);
@@ -4812,27 +4853,46 @@ router.post('/datasets/:id/yue2-joint-previews/render', async (req: Request, res
     const ckpt = run?.checkpoints.find(c => c.step === step);
     if (!run || !ckpt?.arPath || !ckpt.narPath) { res.status(400).json({ error: 'No complete checkpoint at that step in that run' }); return; }
     const seconds = Math.max(8, Math.min(360, Math.round(Number(b.seconds) || 180)));
-    const takes = Math.max(1, Math.min(4, Math.round(Number(b.takes) || 1)));
-    const prior = listYue2JointPreviews(run.output).find(p => p.kind === 'artist' && p.lyrics);
-    const seed = Number.isInteger(Number(b.seed)) ? Number(b.seed) : 424242;
-    // Take 1 is the fixed-seed take every rung shares; once the rung has it,
-    // Render adds random-seed takes only.
-    const hasFixed = listYue2JointPreviews(run.output).some(p => p.step === step && p.kind === 'artist' && p.seed === seed && p.status === 'done' && !!p.file);
+    const takes = b.randomSeed === false ? 1 : Math.max(1, Math.min(4, Math.round(Number(b.takes) || 1)));
+    if (b.randomSeed === false && (typeof b.seed !== 'number' || !Number.isInteger(b.seed) || b.seed < 0 || b.seed > 0xffffffff)) {
+      res.status(400).json({ error: 'Seed must be a whole number from 0 to 4294967295.' }); return;
+    }
+    if (b.previewSampleId !== undefined && (typeof b.previewSampleId !== 'string' || !b.previewSampleId.trim())) {
+      res.status(400).json({ error: 'Preview track must be a dataset sample ID.' }); return;
+    }
+    const runPreview = run.options.preview as Partial<Yue2JointPreviewOptions> | undefined;
+    const previews = listYue2JointPreviews(run.output);
+    const prior = previews.find(p => p.kind === 'artist' && !p.alternateTrack
+      && (runPreview?.previewSampleId ? p.caption !== undefined : !!p.lyrics));
+    const seed = Number.isInteger(Number(b.seed)) ? Number(b.seed) : runPreview?.seed ?? 424242;
+    const hasFixed = previews.some(p => p.step === step && p.kind === 'artist' && !p.alternateTrack && p.seed === seed && p.status === 'done' && !!p.file);
+    const fixedTakes = b.randomSeed === true || (b.randomSeed !== false && hasFixed) ? 0 : 1;
     const dataset = typeof run.options.dataset === 'string' ? run.options.dataset : undefined;
+    const alternate = typeof b.previewSampleId === 'string' ? b.previewSampleId : undefined;
+    const previewSampleId = alternate ?? runPreview?.previewSampleId;
+    const needsTrack = previewSampleId && (alternate || !prior);
+    const samples = needsTrack ? await buildSamples(ds) : [];
+    const track = previewSampleId && needsTrack ? yue2PreviewTrack(dataset, samples, previewSampleId)
+      ?? yue2SourcePreviewTrack(samples, previewSampleId, ds.customTag || ds.slug, run.options.method === 'fixed-recipe') : null;
+    if (needsTrack && !track) {
+      res.status(400).json({ error: 'The selected preview track is unavailable in this dataset.' }); return;
+    }
     const odeSteps = Number.isInteger(Number(b.odeSteps)) && Number(b.odeSteps) > 0 ? Math.min(64, Number(b.odeSteps)) : undefined;
     const narCacheRatio = typeof b.narCacheRatio === 'number' && b.narCacheRatio >= 0 && b.narCacheRatio <= 0.9 ? b.narCacheRatio : undefined;
-    const runPreview = run.options.preview as { arScale?: number; sampler?: unknown } | undefined;
     const { arScale, sampler } = parseYue2JointPreviewOptions({ arScale: b.arScale ?? runPreview?.arScale, sampler: b.sampler ?? runPreview?.sampler }, 0);
-    const options = { enabled: true, everySteps: 0, takes, arScale, ...(sampler ? { sampler } : {}), fixedTakes: hasFixed ? 0 : 1, seconds, seed, previewMaxFrames: seconds * 25, baseline: false, control: false,
+    const options = { enabled: true, everySteps: 0, takes, arScale, ...(sampler ? { sampler } : {}), fixedTakes, fixedRenderSeed: b.randomSeed === false, seconds, seed, previewMaxFrames: seconds * 25, baseline: false, control: false,
       ...(b.baselineOnly === true ? { baselineOnly: true } : {}),
       ...(odeSteps ? { odeSteps } : {}), ...(narCacheRatio !== undefined ? { narCacheRatio } : {}),
       // Without an override, a rung sings what the run's earlier previews sang
       // (a Lyric Studio generation or the dataset's lyrics), so the ladder compares like with like.
-      ...(typeof b.caption === 'string' && b.caption.trim() ? { caption: b.caption.trim() } : prior?.caption ? { caption: prior.caption } : {}),
-      ...(typeof b.lyrics === 'string' && b.lyrics.trim() ? { lyrics: b.lyrics.trim() } : prior?.lyrics ? { lyrics: prior.lyrics } : {}) };
+      ...(previewSampleId ? { previewSampleId } : {}),
+      ...(alternate && track ? { alternateTrack: track.name } : {}),
+      caption: (typeof b.caption === 'string' && b.caption.trim()) || (alternate ? track?.caption : prior?.caption ?? runPreview?.caption ?? track?.caption),
+      lyrics: (typeof b.lyrics === 'string' && b.lyrics.trim()) || (alternate ? track?.lyrics : prior?.lyrics ?? runPreview?.lyrics ?? track?.lyrics) };
     const last = await runOnGpuLane(async () => {
       await evictOtherFamilies('yue2');
-      return renderYue2JointPreview({ output: run.output, step, options, arAdapter: ckpt.arPath!, narAdapter: ckpt.narPath!, dataset });
+      const checkpoint = typeof run.options.checkpoint === 'string' ? run.options.checkpoint : undefined;
+      return renderYue2JointPreview({ output: run.output, step, options, arAdapter: ckpt.arPath!, narAdapter: ckpt.narPath!, checkpoint, dataset });
     }, { label: 'yue2 refine preview', family: 'yue2' });
     res.json({ run: run.jobId, step, previews: [last] });
   } catch (err: any) {
@@ -4955,7 +5015,8 @@ router.get('/datasets/:id/yue2-ar', (req: Request, res: Response) => {
           // An ACE cut while .yue2.txt planner captions sit beside the audio:
           // it trains on the ACE captions. The chains re-cut it (a manifest
           // rewrite; the latents are reused).
-          captionsStale: !!cache && cache.captionMode !== 'yue2' && countYue2Sidecars(ds.sourceDir).withYue2 > 0,
+          captionsStale: !!cache && ((cache.captionMode !== 'yue2' && countYue2Sidecars(ds.sourceDir).withYue2 > 0)
+            || yue2InstrumentalFlagsStale(manifestPath)),
         },
         tokenize: {
           // `codec_ids_present` is the engine's own flag and says the stage
@@ -6369,6 +6430,24 @@ router.post('/datasets/:id/sa3-previews/render', async (req: Request, res: Respo
   } catch (err: any) { res.status(500).json({ error: err.message }); }
 });
 
+/** Body: { run, step }. Copies snapshots/step-N.gguf into the SA3 adapter list
+ *  under a new name; the final step is published by the run itself. */
+router.post('/datasets/:id/sa3-snapshots/publish', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    if (typeof b.run !== 'string' || !b.run.trim()) { res.status(400).json({ error: 'Publishing a snapshot needs a run' }); return; }
+    const r = sa3PreviewRun(ds, b.run, res);
+    if (!r) return;
+    const step = Number(b.step);
+    if (!Number.isSafeInteger(step) || !sa3SnapshotSteps(r.dir).includes(step)) { res.status(400).json({ error: 'No captured snapshot at that step in that run' }); return; }
+    const published = publishSa3Snapshot(r.dir, step, `${r.run.adapterName}-${path.basename(r.dir)}`,
+      r.run.inferenceSha256 && `stabilityai/stable-audio-3-medium sha256:${r.run.inferenceSha256}`, r.run.modelsDir);
+    res.json({ published });
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
 router.get('/datasets/:id/sa3-previews/audio', (req: Request, res: Response) => {
   const ds = repo.getDataset(String(req.params.id));
   if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
@@ -7042,6 +7121,10 @@ router.post('/datasets/:id/train-dit', async (req: Request, res: Response) => {
       calibrate: body.calibrate === true,
       calibrateRepoint: body.calibrateRepoint !== false,
       attnBackend,
+      // Checkpoint previews (aceDitPreview.ts): only when the request asks, so
+      // the batch pipeline and older callers train exactly as before. The
+      // Training Studio form sends them on by default.
+      ...(resolvedStages.includes('train') && body.preview ? { preview: parseAceDitPreviewOptions(body.preview) } : {}),
     };
 
     const job = queue.startTrainDitJob(ds.id, opts);
@@ -7072,56 +7155,118 @@ router.get('/datasets/:id/train-dit', async (req: Request, res: Response) => {
   }
 });
 
-// ── Codes audition (codes-preview §3.2) ──────────────────────────────────
+// ── ACE-Step DiT checkpoint previews (aceDitPreview.ts) ──────────────────
+// The runner renders them while it trains; these list a run's takes, render
+// one more (any checkpoint, the base or the shipped adapter, with a chosen
+// track and seed), serve the audio, and change a running job's interval.
 
-const AUDITION_SLOTS: readonly string[] = ['base', 'adapter'];
-
-/**
- * C16 — stricter than the Create panel, which accepts any absolute path.
- *
- * An lmAdapter is either '' (base LM), a bare registry name, or a directory
- * INSIDE adapters/lm that actually holds an adapter_model.safetensors. The third
- * clause is what lets a milestone dir
- * (`<adapters>/lm/<name>-<size>/milestones/loss_<v>`) through while refusing an
- * arbitrary absolute path. A Training-Studio route has no reason to be as
- * permissive as the Create panel.
- */
-function auditionAdapterError(value: string): string | null {
-  if (value === '') return null;
-  // The regex alone accepts '.', '..', '...' and '-'. Both other adapter-name
-  // validators in this file (train-lm and train-dit) pair it with the
-  // safeAdapterName cross-check for exactly that reason; being the one looser
-  // validator in the file is how a future change to the engine's
-  // resolve_lm_adapter_path heuristic turns into a real traversal. Today it is
-  // contained — the engine only takes its path-fallback branch when the value
-  // holds a '/' or '\' — but C16 is this plan's stated security clause and it
-  // should not be the weakest of the three.
-  if (ADAPTER_NAME_RE.test(value)) {
-    return safeAdapterName(value) === value
-      ? null
-      : 'lmAdapter must match [A-Za-z0-9._-]{1,64} and cannot start with a dot';
+/** A DiT run dir: the asked one if it sits under the adapters root, else the
+ *  dataset's training job's, else its newest trained run. */
+function ditPreviewRun(ds: TrainingDatasetRow, asked: unknown): string | null {
+  const root = path.resolve(adapterDitRoot());
+  if (typeof asked === 'string' && asked.trim()) {
+    const dir = path.resolve(asked.trim());
+    const rel = path.relative(root, dir);
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(dir) ? dir : null;
   }
-  // Any planner-adapter root counts: the per-size lm-* dirs plus the legacy
-  // flat lm/ (adapterLayout.ts). Milestone dirs inside an adapter dir pass too.
-  const roots = lmAdapterRoots().map(r => r.dir);
-  const resolved = path.resolve(value);
-  const insideSome = roots.some(r => isInside(r, resolved) && path.resolve(r) !== resolved);
-  if (!insideSome) {
-    return `lmAdapter must be a registry name or a directory inside ${roots.join(' | ')}`;
-  }
-  // A LoKr adapter dir has NO adapter_model.safetensors — its weights live in
-  // lokr_weights.safetensors and there is deliberately no adapter_config.json
-  // (alpha rides the per-module tensors + __metadata__.lokr_config). Checking
-  // only the PEFT name rejected every LoKr adapter before the engine ever saw
-  // it; lm-adapter.h reads both layouts.
-  if (!hasWeights(resolved)) {
-    return `lmAdapter has no adapter_model.safetensors or lokr_weights.safetensors: ${resolved}`;
-  }
-  return null;
+  const active = queue.activeJobForDataset(ds.id);
+  if (active?.kind === 'train-dit') return (active.opts as { adapterDir?: string }).adapterDir ?? null;
+  const st = readTrainDitStatus(ds, {});
+  return st.adapterExists ? st.adapterDir : null;
 }
 
+function ditPreviewList(ds: TrainingDatasetRow, run: string | null) {
+  if (!run) return { run: null, prompt: null, checkpoints: [], previews: [], live: null };
+  const active = queue.activeJobForDataset(ds.id);
+  const pace = active?.kind === 'train-dit' && (active.opts as { adapterDir?: string }).adapterDir === run ? trainDitLivePace.get(active.id) : undefined;
+  return {
+    run, prompt: readAceDitRunPrompt(run), checkpoints: aceDitCheckpointSteps(run),
+    previews: listAceDitPreviews(run).map(({ file, ...p }) => ({ ...p,
+      audioUrl: p.status === 'done' && file && aceDitPreviewAudioPath(run, file)
+        ? `/api/training/datasets/${encodeURIComponent(ds.id)}/dit-previews/audio?run=${encodeURIComponent(run)}&file=${encodeURIComponent(file)}`
+        : null })),
+    live: pace ? { jobId: active!.id, previewEvery: pace.every, parallel: pace.parallel } : null,
+  };
+}
+
+router.get('/datasets/:id/dit-previews', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const run = ditPreviewRun(ds, req.query.run);
+    if (req.query.run && !run) { res.status(404).json({ error: 'DiT run not found' }); return; }
+    res.json(ditPreviewList(ds, run));
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+/** Body { run, step, final?, previewSampleId?, seed?, randomSeed? }: one take
+ *  of a checkpoint (step 0 = the base, final = the adapter the run ships). */
+router.post('/datasets/:id/dit-previews/render', async (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const run = ditPreviewRun(ds, b.run);
+    if (!run || typeof b.run !== 'string') { res.status(404).json({ error: 'DiT run not found' }); return; }
+    const step = Number(b.step);
+    const final = b.final === true;
+    if (!final && (!Number.isSafeInteger(step) || (step !== 0 && !aceDitCheckpointSteps(run).includes(step)))) {
+      res.status(400).json({ error: 'That run has no saved checkpoint at that step' }); return;
+    }
+    const prompt = readAceDitRunPrompt(run);
+    if (!prompt) { res.status(400).json({ error: 'That run has no preview prompt; it was trained without previews' }); return; }
+    const seed = b.randomSeed === true ? undefined : Number(b.seed ?? prompt.seed);
+    if (seed !== undefined && (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff)) { res.status(400).json({ error: 'Seed must be a whole number from 0 to 4294967295' }); return; }
+    let take = prompt, alternateTrack: string | undefined;
+    if (typeof b.previewSampleId === 'string' && b.previewSampleId.trim()) {
+      try {
+        take = resolveAceDitPreviewPrompt(ds, await buildSamples(ds), { ...ACE_DIT_PREVIEW_DEFAULTS, seconds: prompt.seconds, seed: prompt.seed }, b.previewSampleId.trim());
+      } catch (err: any) { res.status(400).json({ error: err.message }); return; }
+      alternateTrack = take.track ?? undefined;
+    }
+    let ditModel = '';
+    try { ditModel = String(JSON.parse(fs.readFileSync(path.join(run, 'dit_train_log.json'), 'utf8'))?.config?.dit_name ?? ''); } catch { /* engine default */ }
+    if (hasActivePipeline()) { res.status(409).json({ error: 'A pipeline is queued or running; previews wait until it ends.' }); return; }
+    if (isEngineSuspended() || !engineReady) { res.status(503).json({ error: 'The engine is not running; previews need it up' }); return; }
+    if (!queue.reserveGpuForPreview()) { res.status(409).json({ error: 'The GPU is busy with a training job or another preview; previews wait until it ends.' }); return; }
+    await queue.runReservedPreview(() => runOnGpuLane(() => renderAceDitPreview({
+      runDir: run, step: final ? Math.max(0, ...aceDitCheckpointSteps(run), ...listAceDitPreviews(run).filter(p => p.kind === 'final').map(p => p.step)) : step,
+      kind: final ? 'final' : step === 0 ? 'base' : 'step', ditModel,
+      adapterDir: final ? run : step === 0 ? null : aceDitCheckpointDir(run, step), prompt: take, seconds: take.seconds,
+      seeds: [seed === undefined ? { seed: randomInt(0, 0x7fffffff), kind: 'random' } : { seed, kind: seed === prompt.seed && !alternateTrack ? 'fixed' : 'random' }],
+      alternateTrack,
+    }), { label: 'ACE checkpoint preview' }));
+    res.json(ditPreviewList(ds, run));
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+router.get('/datasets/:id/dit-previews/audio', (req: Request, res: Response) => {
+  const ds = repo.getDataset(String(req.params.id));
+  if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+  try {
+    const run = ditPreviewRun(ds, req.query.run);
+    const file = run && typeof req.query.file === 'string' ? aceDitPreviewAudioPath(run, req.query.file) : null;
+    if (!file) { res.status(404).json({ error: 'Preview audio not found' }); return; }
+    res.type('audio/wav').sendFile(file, { dotfiles: 'allow' });
+  } catch (err: any) { res.status(500).json({ error: err.message }); }
+});
+
+/** PATCH /datasets/:id/train-dit/:jobId/params — body { previewEvery }: the
+ *  preview interval of the run training now; taken up between steps. */
+router.patch('/datasets/:id/train-dit/:jobId/params', (req: Request, res: Response) => {
+  try {
+    const ds = repo.getDataset(String(req.params.id));
+    if (!ds) { res.status(404).json({ error: 'Dataset not found' }); return; }
+    const active = queue.activeJobForDataset(ds.id);
+    if (!active || active.kind !== 'train-dit' || active.id !== String(req.params.jobId)) { res.status(409).json({ error: 'That run is not training on this machine' }); return; }
+    const result = updateTrainDitParams(active, req.body ?? {});
+    if ('error' in result) { res.status(result.status).json({ error: result.error }); return; }
+    res.json(result);
+  } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
+});
+
 /**
- * The linked Lyric Studio album's generated lyrics, as audition prompts.
+ * The linked Lyric Studio album's generated lyrics.
  *
  * Link resolution: the persisted `lyrics_set_id` on the dataset row (written by
  * the export commit) wins; a never-linked dataset falls back to the export
@@ -7173,226 +7318,6 @@ router.get('/datasets/:id/ls-generations', async (req: Request, res: Response) =
   } catch (err: any) {
     console.error(`[Training] ls-generations failed: ${err.message}`);
     res.status(500).json({ error: err.message });
-  }
-});
-
-router.post('/datasets/:id/audition', async (req: Request, res: Response) => {
-  try {
-    const body = (req.body || {}) as AuditionOptions;
-
-    // A fresh server boot has an EMPTY model snapshot, and the audition's
-    // adapter-base derivation reads it (pickLmFor) — twice on 2026-08-29 a
-    // valid job died instantly with "needs a 4B LM base, but none is
-    // installed" because nothing had refreshed the cache yet. Same pre-flight
-    // the preprocess/train routes already do.
-    if (!getModelSnapshot().cachedAt && !isEngineSuspended()) await refreshModelSnapshot();
-
-    // ── 1. dataset + queue ───────────────────────────────────────────────
-    const ds = repo.getDataset(req.params.id as string);
-    if (!ds) {
-      res.status(404).json({ error: 'Dataset not found' });
-      return;
-    }
-    if (queue.activeJobForDataset(ds.id)) {
-      res.status(409).json({ error: 'A job is already running for this dataset' });
-      return;
-    }
-
-    // ── 2. the engine must be UP — the opposite of every ace-train job ───
-    if (isEngineSuspended()) {
-      res.status(503).json({
-        error: 'Engine is stopped for a training run — audition needs ace-server up',
-      });
-      return;
-    }
-    // Suspended and down are different things, and this feature's own list
-    // response already reports them separately (engineReady, engineSuspended) so
-    // the client can tell them apart. Without this check a crashed ace-server
-    // whose 3 s respawn has not landed yields a 202 + jobId, and ~15 s later the
-    // job dies carrying the bare string 'fetch failed' — an error the user
-    // cannot act on, where an immediate 503 is actionable.
-    if (!engineReady) {
-      res.status(503).json({
-        error: 'Engine is not running — audition needs ace-server up',
-      });
-      return;
-    }
-
-    // ── 3. caption ───────────────────────────────────────────────────────
-    // An EMPTY caption is legal when a sampleId is supplied, and that is not a
-    // loophole — it is the only way §5.3's documented fallback can ever fire.
-    // C12(a) says a sample-sourced audition must use "the literal strings the
-    // trainer conditioned on", which is the lm_codes.jsonl row's caption, i.e.
-    // lm_apply_tag(sidecar caption, custom_tag, position) — the TAGGED string
-    // carrying the trigger word. The dataset sidecar caption the client can see
-    // is the UNTAGGED one; sending it would run the adapter's prompt without its
-    // trigger, both sides would emit near-identical plans, and the UI would
-    // report "the adapter had no effect" — the exact misattribution C14 exists
-    // to prevent. With an unconditional 400 here, resolveAuditionInputs' row
-    // fallback was dead code for this route.
-    const caption = typeof body.caption === 'string' ? body.caption.trim() : '';
-    const hasSampleId = typeof body.sampleId === 'string' && body.sampleId.trim() !== '';
-    if (!caption && !hasSampleId) {
-      res.status(400).json({ error: 'caption is required' });
-      return;
-    }
-    if (caption.length > 4000) {
-      res.status(400).json({ error: 'caption must be at most 4000 characters' });
-      return;
-    }
-
-    // ── 4. sides ─────────────────────────────────────────────────────────
-    const rawSides = Array.isArray(body.sides) ? body.sides : [];
-    if (rawSides.length < 1 || rawSides.length > 2) {
-      res.status(400).json({ error: 'sides must hold 1 or 2 entries' });
-      return;
-    }
-    const seenSlots = new Set<string>();
-    const sides: AuditionSideSpec[] = [];
-    for (const raw of rawSides) {
-      const slot = typeof raw?.slot === 'string' ? raw.slot : '';
-      if (!AUDITION_SLOTS.includes(slot)) {
-        res.status(400).json({ error: "every side needs a slot of 'base' or 'adapter'" });
-        return;
-      }
-      if (seenSlots.has(slot)) {
-        res.status(400).json({ error: 'sides must have distinct slots' });
-        return;
-      }
-      seenSlots.add(slot);
-
-      const label = typeof raw?.label === 'string' ? raw.label : '';
-      if (label.length > 64) {
-        res.status(400).json({ error: 'side label must be at most 64 characters' });
-        return;
-      }
-
-      // ── 5. adapter path safety (C16) ───────────────────────────────────
-      const lmAdapter = typeof raw?.lmAdapter === 'string' ? raw.lmAdapter.trim() : '';
-      const adapterFailure = auditionAdapterError(lmAdapter);
-      if (adapterFailure) {
-        res.status(400).json({ error: adapterFailure });
-        return;
-      }
-
-      sides.push({
-        slot: slot as AuditionSideSpec['slot'],
-        label,
-        lmAdapter,
-        lmAdapterScale: numOpt(raw?.lmAdapterScale, 1.0),
-      });
-    }
-
-    // ── 6. variantKey ────────────────────────────────────────────────────
-    const requestedVariant = typeof body.variantKey === 'string' ? body.variantKey.trim() : '';
-    if (requestedVariant && !variantExists(ds.slug, requestedVariant)) {
-      res.status(400).json({ error: `Unknown preprocess variant: ${requestedVariant}` });
-      return;
-    }
-
-    // ── 6b. DiT-adapter render name — same bar as the train-dit adapterName
-    // validator: the regex plus the safeAdapterName cross-check, because this
-    // string reaches path.join inside adapterDitDirFor. The resolved dir is
-    // then server-derived (never a client path), so this is the whole surface.
-    const rdaName = typeof (body as { renderDitAdapterName?: unknown }).renderDitAdapterName === 'string'
-      ? (body.renderDitAdapterName as string).trim()
-      : '';
-    if (rdaName && (!ADAPTER_NAME_RE.test(rdaName) || safeAdapterName(rdaName) !== rdaName)) {
-      res.status(400).json({
-        error: 'renderDitAdapterName must match [A-Za-z0-9._-]{1,64} and cannot start with a dot',
-      });
-      return;
-    }
-
-    // ── 7. numeric fields clamp silently in resolveAuditionInputs (§3.2.7).
-    // They never 400: an out-of-range temperature is a slider mishap, not a
-    // reason to refuse an audition.
-    const opts: AuditionOptions = {
-      ...body,
-      caption,
-      sides,
-      variantKey: requestedVariant || undefined,
-    };
-
-    const job = queue.startAuditionJob(ds.id, opts);
-    console.log(
-      `[Training] audition job ${job.id} queued — ${sides.length} side(s), dataset ${ds.slug}`);
-    res.status(202).json({ jobId: job.id });
-  } catch (err: any) {
-    console.error(`[Training] audition start failed: ${err.message}`);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-router.get('/datasets/:id/audition', (req: Request, res: Response) => {
-  try {
-    const ds = repo.getDataset(req.params.id as string);
-    if (!ds) {
-      res.status(404).json({ error: 'Dataset not found' });
-      return;
-    }
-    // Lazy prune (C11) — there is deliberately no boot hook.
-    prunePreviews();
-
-    const limit = numOpt(req.query.limit, 20);
-    const payload: AuditionListResponse = {
-      previews: listPreviews(ds.id, limit),
-      engineReady,
-      engineSuspended: isEngineSuspended(),
-    };
-    res.json(payload);
-  } catch (err: any) {
-    console.error(`[Training] audition list failed: ${err.message}`);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-/**
- * SYNCHRONOUS (C7) — stored codes straight through the detokenizer + VAE. There
- * is no /lm call, which is exactly why this is fast enough not to be a job.
- * If gate V4 ever measures a warm total over 10 s, promote it to the 'audition'
- * job kind (the runner already handles a single-sided decode-only job).
- */
-router.post('/datasets/:id/samples/:sampleId/audition', async (req: Request, res: Response) => {
-  try {
-    const ds = repo.getDataset(req.params.id as string);
-    if (!ds) {
-      res.status(404).json({ error: 'Dataset not found' });
-      return;
-    }
-    if (isEngineSuspended()) {
-      res.status(503).json({
-        error: 'Engine is stopped for a training run — audition needs ace-server up',
-      });
-      return;
-    }
-
-    const samples = await buildSamples(ds);
-    const sample = samples.find(s => s.sampleId === req.params.sampleId);
-    if (!sample) {
-      res.status(404).json({ error: 'Sample not found' });
-      return;
-    }
-
-    const format = (req.body || {}).format === 'mp3' ? 'mp3' : 'wav16';
-    res.json(await decodeStoredCodes(ds, sample.sampleId, format));
-  } catch (err: any) {
-    if (err instanceof AuditionError) {
-      res.status(err.status).json({ error: err.message });
-      return;
-    }
-    const message = err?.message || String(err);
-    // aceClient.codesDecode throws these two by exact text.
-    if (/timed out/i.test(message)) {
-      res.status(504).json({ error: 'Decode timed out after 90s' });
-      return;
-    }
-    if (/fetch failed|ECONNREFUSED|unreachable|aborted/i.test(message)) {
-      res.status(503).json({ error: `Engine unreachable: ${message}` });
-      return;
-    }
-    console.error(`[Training] sample audition failed: ${message}`);
-    res.status(500).json({ error: message });
   }
 });
 

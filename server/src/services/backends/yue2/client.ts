@@ -137,6 +137,7 @@ export interface Yue2Props {
     vae_legacy?: Yue2PropsFile;
     vae_dec2x?: Yue2PropsFile;
     vae_rs_x3?: Yue2PropsFile;
+    vae_rs_x3_v2?: Yue2PropsFile;
   };
   variants?: {
     lm?: Yue2LmVariants;
@@ -296,6 +297,9 @@ export interface Yue2SynthRequest {
   /** Optional override; unset = mode-dependent engine default
    *  (1.01 for cot=off, 1.0 otherwise, per protocol.py's own SongRequest). */
   cfg_scale?: number;
+  /** Dual guidance: the lyrics' own scale on the music tokens (cfg_scale
+   *  then guides the style). Absent = the single blend. */
+  cfg_lyrics?: number;
   ode_steps?: number;
   /** NAR midpoint-solver step-level velocity caching (0 = off/default,
    *  every ODE step computed for real; higher = faster, lower quality).
@@ -421,6 +425,7 @@ export interface Yue2SynthResponse {
   ode_steps?: number;
   nar_cache_ratio?: number;
   cfg_scale?: number;
+  cfg_lyrics?: number;
   vae_variant?: string;
   instrumental?: boolean;
   [k: string]: unknown;
@@ -472,6 +477,31 @@ async function yue2Post<T>(endpoint: string, body: unknown, timeoutMs: number): 
 let lastGoodProps: Yue2Props | null = null;
 let lastGoodAt = 0;
 
+async function addInstalledLmGgufs(props: Yue2Props): Promise<void> {
+  const root = props.models_dir;
+  const lm = props.variants?.lm;
+  if (!root || !lm) return;
+
+  // The engine snapshots its catalogue at discovery, but resolves an explicit
+  // LM type again when a render switches to it. Include files installed since
+  // discovery, using the same names and search order as the engine.
+  const known = new Set(lm.available.map(file => file.type));
+  for (const dir of [path.join(root, 'yue2'), root]) {
+    const names = await fs.promises.readdir(dir).catch(() => []);
+    const additions = await Promise.all(names.map(async filename => {
+      const type = /^yue2-lm-(.+)\.gguf$/.exec(filename)?.[1];
+      if (!type || known.has(type)) return;
+      const stat = await fs.promises.stat(path.join(dir, filename)).catch(() => undefined);
+      if (stat?.isFile() && stat.size > 0) return { type, filename, bytes: stat.size };
+    }));
+    for (const file of additions) {
+      if (!file) continue;
+      lm.available.push(file);
+      known.add(file.type);
+    }
+  }
+}
+
 /** GET /yue2/props with a short timeout and a last-known-good fallback — same
  *  contract as mm3Props(): a timeout here almost always means a YuE2
  *  generation is running and holding an engine-side lock, not that the
@@ -481,6 +511,7 @@ export async function yue2Props(timeoutMs = TIMEOUT_PROPS): Promise<Yue2PropsRes
     const res = await fetch(`${base()}/yue2/props`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(await yue2ErrorMessage(res, 'GET /yue2/props'));
     const props = await res.json() as Yue2Props;
+    await addInstalledLmGgufs(props);
     lastGoodProps = props;
     lastGoodAt = Date.now();
     return { props, stale: false, fetchedAt: lastGoodAt };
@@ -514,8 +545,8 @@ export function yue2AssetReason(props: Yue2Props | null, file: Yue2PropsFile | u
 }
 
 /** The engine's VAE variants (YUE2_VAE_VARIANT_NAME in engine/src/yue2/yue2-model.h).
- *  rs-x3 is Ruach Studio's YuE2-VAE-RS x3 decoder. */
-export const YUE2_VAE_VARIANTS = ['standard', 'legacy', 'dec2x', 'rs-x3'] as const;
+ *  rs-x3 is Ruach Studio's YuE2-VAE-RS x3 decoder (v1); rs-x3-v2 is its second release. */
+export const YUE2_VAE_VARIANTS = ['standard', 'legacy', 'dec2x', 'rs-x3', 'rs-x3-v2'] as const;
 export type Yue2VaeVariant = typeof YUE2_VAE_VARIANTS[number];
 export const isYue2VaeVariant = (v: unknown): v is Yue2VaeVariant =>
   (YUE2_VAE_VARIANTS as readonly unknown[]).includes(v);
@@ -523,7 +554,10 @@ export const isYue2VaeVariant = (v: unknown): v is Yue2VaeVariant =>
 export const yue2VaeFile = (props: Yue2Props | null | undefined, v: Yue2VaeVariant): Yue2PropsFile | undefined =>
   props?.files?.[`vae_${v.replace(/-/g, '_')}` as keyof NonNullable<Yue2Props['files']>];
 
-export type Yue2AssetPick = Pick<Yue2SynthRequest, 'lm_type' | 'plan_only' | 'semantic_only'> & { vae_variant?: string };
+/** A ConvRot LM type: 'convrot' (the 3B) or '<variant>-convrot' (yue2_<variant>_int8_convrot.safetensors). */
+export const yue2IsConvRot = (lm: string): boolean => lm === 'convrot' || lm.endsWith('-convrot');
+
+export type Yue2AssetPick =Pick<Yue2SynthRequest, 'lm_type' | 'plan_only' | 'semantic_only'> & { vae_variant?: string };
 
 /** Validate the captured pick, before planning can spend any GPU time. */
 export function yue2ValidateAssets(props: Yue2Props | null, pick: Yue2AssetPick): void {
@@ -532,10 +566,12 @@ export function yue2ValidateAssets(props: Yue2Props | null, pick: Yue2AssetPick)
     if (reason) throw new Error(`Cannot start generation: YuE2 ${label} ${reason.charAt(0).toLowerCase()}${reason.slice(1)}`);
   };
   const lm = pick.lm_type;
-  if (lm === 'convrot') {
+  if (lm && yue2IsConvRot(lm)) {
     // ConvRot still uses the GGUF for configuration and tokenization.
     requireAsset('base LM', props?.files?.lm);
-    requireAsset('ConvRot LM', props?.files?.convrot);
+    const variant = props?.variants?.lm?.available.find(v => v.type === lm);
+    requireAsset('ConvRot LM', props?.variants?.lm?.selected === lm || (lm === 'convrot' && !variant) ? props?.files?.convrot
+      : variant ? { found: true, name: variant.filename } : { found: false });
   } else if (lm && props?.variants?.lm) {
     const variant = props.variants.lm.available.find(v => v.type === lm);
     const file = props.variants.lm.selected === lm ? props.files?.lm

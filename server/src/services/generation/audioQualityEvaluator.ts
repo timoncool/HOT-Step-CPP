@@ -5,7 +5,7 @@
 //
 // Three metrics (matching original weights):
 //   1. Metallic Sound  (40%) — spectral rolloff at 85th percentile
-//   2. Word Cuts       (40%) — spectral flux discontinuities (z-score)
+//   2. Word continuity (40%) — spectral flux discontinuities (z-score)
 //   3. Noise / Hiss    (20%) — zero-crossing rate
 //
 // NOTE: Scoring curves have been recalibrated from the original step-function
@@ -230,8 +230,10 @@ function scoreMetallic(frames: Float64Array[], sampleRate: number, nFft: number)
 // ── Metric 2: Word Cuts (Spectral Flux) ─────────────────────────────────────
 //
 // Continuous scoring using sigmoid on both severe and moderate cut percentages.
-// Severe (z>4.0): sigmoid centered at 0.04%  (k=100)
-// Moderate (z>3.0): sigmoid centered at 0.5% (k=6)
+// Drum hits contribute to the same flux outliers as discontinuities. These
+// curves allow for those transients and still penalize frequent outliers.
+// Severe (z > 4): midpoint at 2% of frames (k=2)
+// Moderate (3 < z <= 4): midpoint at 3% of frames (k=1.5)
 // Combined: 60% severe score + 40% moderate score
 
 interface WordCutsResult {
@@ -274,7 +276,7 @@ function scoreWordCuts(frames: Float64Array[]): WordCutsResult {
   const stdFlux = Math.sqrt(variance / numFlux);
 
   if (stdFlux < 1e-6) {
-    return { score: 0.0, severeCuts: -1, moderateCuts: 0, severePct: 0, moderatePct: 0 };
+    return { score: 0.5, severeCuts: 0, moderateCuts: 0, severePct: 0, moderatePct: 0 };
   }
 
   // Count severe (z > 4.0) and moderate (3.0 < z ≤ 4.0) discontinuities
@@ -290,8 +292,8 @@ function scoreWordCuts(frames: Float64Array[]): WordCutsResult {
   const moderatePct = (moderate / numFlux) * 100;
 
   // Continuous sigmoid scoring
-  const severeScore = sigmoid(severePct, 0.04, 100);
-  const moderateScore = sigmoid(moderatePct, 0.5, 6);
+  const severeScore = sigmoid(severePct, 2, 2);
+  const moderateScore = sigmoid(moderatePct, 3, 1.5);
   const score = severeScore * 0.6 + moderateScore * 0.4;
 
   return { score, severeCuts: severe, moderateCuts: moderate, severePct, moderatePct };
@@ -299,23 +301,62 @@ function scoreWordCuts(frames: Float64Array[]): WordCutsResult {
 
 // ── Metric 3: Noise / Hiss (Zero-Crossing Rate) ────────────────────────────
 //
-// Gaussian curve centered at 0.065 (ideal ZCR for music at 48kHz).
-// σ = 0.02 → narrow ideal zone, steep falloff for extremes.
-// Scores: 0.065=1.0, 0.045=0.78, 0.035=0.33, 0.10=0.44, 0.15=0.01
+// A Gaussian scores the track's ZCR. Sign changes alone carry no information
+// about amplitude, so a fading diffuse reverb can look like a steady hiss.
+const NOISE_SCORING = {
+  idealZcr: 0.065,
+  sigma: 0.02,
+  blockSeconds: 0.25,
+  minDecayBlocks: 4,
+  minDropDb: 1.5,
+} as const;
 
-function scoreNoise(samples: Float32Array): { score: number; zcr: number } {
+function scoreNoise(samples: Float32Array, sampleRate: number): { score: number; zcr: number } {
   if (samples.length < 2) return { score: 0.5, zcr: 0 };
 
+  const { idealZcr, sigma, blockSeconds, minDecayBlocks, minDropDb } = NOISE_SCORING;
+  const blockSize = Math.max(1, Math.round(sampleRate * blockSeconds));
+  const decayPowerRatio = 10 ** (-minDropDb / 10);
   let crossings = 0;
-  for (let i = 1; i < samples.length; i++) {
-    if ((samples[i] >= 0) !== (samples[i - 1] >= 0)) crossings++;
-  }
-  const zcr = crossings / (samples.length - 1);
+  let decayExcess = 0;
+  let previousPower = 0;
+  let runBlocks = 0;
+  let runExcess = 0;
+  for (let start = 0; start < samples.length;) {
+    let end = Math.min(start + blockSize, samples.length);
+    if (samples.length - end < blockSize / 2) end = samples.length;
 
-  // Gaussian scoring — peak at ideal ZCR, steep falloff
-  const ideal = 0.065;
-  const sigma = 0.02;
-  const score = Math.exp(-((zcr - ideal) * (zcr - ideal)) / (2 * sigma * sigma));
+    let power = 0;
+    let blockCrossings = 0;
+    for (let i = start; i < end; i++) {
+      const sample = samples[i];
+      power += sample * sample;
+      if (i > 0 && (sample >= 0) !== (samples[i - 1] >= 0)) blockCrossings++;
+    }
+    power /= end - start;
+    crossings += blockCrossings;
+
+    if (power > 0 && power <= previousPower * decayPowerRatio) {
+      runBlocks++;
+    } else {
+      if (runBlocks >= minDecayBlocks) decayExcess += runExcess;
+      runBlocks = 1;
+      runExcess = 0;
+    }
+    // Cap excess crossings only in runs with a sustained drop in level.
+    // A steady floor after the tail starts its own run and counts in full.
+    const blockPairs = end - Math.max(start, 1);
+    runExcess += Math.max(0, blockCrossings - idealZcr * blockPairs);
+    previousPower = power;
+    start = end;
+  }
+  if (runBlocks >= minDecayBlocks) decayExcess += runExcess;
+
+  const pairs = samples.length - 1;
+  const zcr = crossings / pairs;
+  // Keep the raw diagnostic and the low-ZCR side of the original curve.
+  const scoredZcr = zcr > idealZcr ? Math.max(idealZcr, (crossings - decayExcess) / pairs) : zcr;
+  const score = Math.exp(-((scoredZcr - idealZcr) ** 2) / (2 * sigma * sigma));
 
   return { score, zcr };
 }
@@ -349,7 +390,7 @@ export function evaluateAudioQuality(wavPath: string): QualityResult {
   const wc = scoreWordCuts(frames);
 
   // Metric 3: Noise (20%)
-  const ns = scoreNoise(samples);
+  const ns = scoreNoise(samples, sampleRate);
 
   // Weighted total
   const score = met.score * 0.40 + wc.score * 0.40 + ns.score * 0.20;

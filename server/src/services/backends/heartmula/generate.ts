@@ -3,10 +3,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { config } from '../../../config.js';
+import { libraryAudioFilename } from '../../library/audioFilename.js';
 import { getDb } from '../../../db/database.js';
 import { aceClient } from '../../aceClient.js';
 import { fadeWavFile, wavDurationSec } from '../../audioCrop.js';
-import { runPostProcessingChain } from '../../generation/postProcessing.js';
+import { runPostProcessingChain, scoreRawTracks } from '../../generation/postProcessing.js';
 import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../../logger.js';
 import { heartmulaClient } from './client.js';
 import type { HeartmulaCoverRequest, HeartmulaRequest } from './client.js';
@@ -196,7 +197,7 @@ export async function runHeartmulaGeneration(job: GenerationJob, ctx: Generation
       throw new Error('HeartMuLa returned an invalid WAV result');
     }
     stages.push({ name: 'HeartMuLa synth', ms: Math.round(performance.now() - started) });
-    const filename = `${randomUUID()}.wav`;
+    const filename = libraryAudioFilename(job.params.title || wire.tags.slice(0, 60), 'wav');
     const filepath = path.join(config.data.audioDir, filename);
     fs.writeFileSync(filepath, audio);
     // The frame cap cuts a cover at full level; fade it. A song that ended on audio EOS keeps its own ending.
@@ -221,6 +222,8 @@ export async function runHeartmulaGeneration(job: GenerationJob, ctx: Generation
         masteredUrl = pp.masteredUrls?.[0] || '';
         ppQuality = pp.qualityScores?.[0];
       } catch (err) { checkCancelled(); log('WARNING', `Post-processing failed: ${err instanceof Error ? err.message : String(err)}`); }
+    } else {
+      ppQuality = scoreRawTracks([audioUrl], log)[0];
     }
     checkCancelled();
     const songId = randomUUID();

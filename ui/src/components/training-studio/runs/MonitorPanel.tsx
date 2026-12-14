@@ -13,15 +13,16 @@
 // still holds: there is never more than one stream opener.
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Clock, Loader2, Pause, PauseCircle, Play, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Clock, FileText, Loader2, Pause, PauseCircle, Play, RotateCcw, Trash2, XCircle } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { pollWhile } from '@/queries/contract';
 import { trainingQueries } from '@/queries/training-data/queries';
 import { queryManager } from '@/queries/invalidation';
-import { PIPELINE_STAGES, type PipelineItem, type PipelineStage, type PipelineSummary } from '@/services/trainingApi';
+import { PIPELINE_STAGES, pipelineLogUrl, type PipelineItem, type PipelineStage, type PipelineSummary } from '@/services/trainingApi';
 import { useTrainingStore } from '@/stores/trainingStore';
 import { formatDayTime } from '@/utils/format/dateUtils';
+import { Toggle } from '@/components/shared/controls/Toggle';
 import { ConfirmDialog } from '@/components/shared/overlays/ConfirmDialog';
 import { PipelineStageProgress } from '@/components/training-studio/panels/PipelineStageProgress';
 import { CARD } from '@/components/training-studio/lib/yue2CardUi';
@@ -112,8 +113,15 @@ const StatusIcon: React.FC<{ status: PipelineSummary['status'] }> = ({ status })
 const RecentPipelineRow: React.FC<{ pipeline: PipelineSummary; resumeBlocked: boolean }> = ({ pipeline, resumeBlocked }) => {
   const { t } = useTranslation();
   const resumePipeline = useTrainingStore(s => s.resumePipeline);
+  const clonePipeline = useTrainingStore(s => s.clonePipeline);
+  const deletePipelineRecord = useTrainingStore(s => s.deletePipelineRecord);
+  const worker = useTrainingStore(s => s.trainingWorker);
   const [open, setOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [alsoDatasets, setAlsoDatasets] = useState(false);
+  // Datasets this run created; a reused one predates the run and is never offered.
+  const createdDatasets = pipeline.items.filter(i => i.datasetId && !i.reusedExisting).length;
 
   const doneItems = pipeline.items.filter(i => i.status === 'done').length;
   const failedItems = pipeline.items.filter(i => i.status === 'failed').length;
@@ -148,7 +156,56 @@ const RecentPipelineRow: React.FC<{ pipeline: PipelineSummary; resumeBlocked: bo
             {resuming ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />} {t('trainingStudio.monitor.resume')}
           </button>
         )}
+        <button
+          onClick={() => void clonePipeline(pipeline.id)}
+          disabled={resumeBlocked}
+          title={resumeBlocked ? t('trainingStudio.monitor.resumeBlocked') : t('trainingStudio.monitor.runAgainHint')}
+          className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors flex-shrink-0 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed bg-zinc-500/10 border-zinc-500/20 text-zinc-500 hover:bg-zinc-500/20"
+        >
+          <RotateCcw size={11} /> {t('trainingStudio.monitor.runAgain')}
+        </button>
+        <a
+          href={pipelineLogUrl(pipeline.id, { worker })}
+          target="_blank" rel="noreferrer"
+          title={t('trainingStudio.monitor.logHint')}
+          className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors flex-shrink-0 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed bg-zinc-500/10 border-zinc-500/20 text-zinc-500 hover:bg-zinc-500/20"
+        >
+          <FileText size={11} /> {t('trainingStudio.monitor.log')}
+        </a>
+        <button
+          onClick={() => { setAlsoDatasets(false); setConfirmDelete(true); }}
+          className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors flex-shrink-0 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed bg-red-500/10 border-red-500/20 text-red-500 hover:bg-red-500/20"
+        >
+          <Trash2 size={11} /> {t('trainingStudio.monitor.delete')}
+        </button>
       </div>
+
+      {confirmDelete && (
+        <div className="rounded-lg border border-red-500/30 bg-red-500/5 p-3 flex flex-col gap-2 text-xs text-zinc-700 dark:text-zinc-300">
+          <div className="font-semibold">{t('trainingStudio.monitor.deleteTitle')}</div>
+          <p>{t('trainingStudio.monitor.deleteRecordOnly')}</p>
+          {createdDatasets > 0 && (
+            <Toggle
+              size="sm"
+              accent="amber"
+              checked={alsoDatasets}
+              onChange={setAlsoDatasets}
+              label={t('trainingStudio.monitor.deleteDatasets', { count: createdDatasets })}
+            />
+          )}
+          <div className="flex gap-2">
+            <button
+              onClick={() => { setConfirmDelete(false); void deletePipelineRecord(pipeline.id, alsoDatasets); }}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors flex-shrink-0 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed bg-red-500/10 border-red-500/20 text-red-500 hover:bg-red-500/20"
+            >
+              {t('trainingStudio.monitor.deleteConfirm')}
+            </button>
+            <button onClick={() => setConfirmDelete(false)} className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors flex-shrink-0 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed border-zinc-500/20 text-zinc-500">
+              {t('common.cancel')}
+            </button>
+          </div>
+        </div>
+      )}
 
       {open && (
         <div className="divide-y divide-zinc-200 dark:divide-white/5">
@@ -250,9 +307,15 @@ export const MonitorPanel: React.FC = () => {
   const pipelinesLoading = pipelineQuery.isPending;
   const loadDatasets = useTrainingStore(s => s.loadDatasets);
   const [recentOpen, setRecentOpen] = useState(false);
+  const [hideFailed, setHideFailed] = useState(false);
+  // Ids captured when the dialog opens: the poll must not change what gets deleted.
+  const [clearIds, setClearIds] = useState<string[] | null>(null);
+  const clearFailedPipelines = useTrainingStore(s => s.clearFailedPipelines);
 
   const activePipeline = pipelines.find(p => p.status === 'running' || p.status === 'paused') ?? null;
   const recent = pipelines.filter(p => p.id !== activePipeline?.id);
+  const failedCount = recent.filter(p => p.status === 'failed').length;
+  const shown = hideFailed ? recent.filter(p => p.status !== 'failed') : recent;
 
   // Poll only while something is running; once it drops out, catch up the
   // dataset list once so freshly-created datasets appear without a reload.
@@ -301,13 +364,29 @@ export const MonitorPanel: React.FC = () => {
             {recentOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             {t('trainingStudio.monitor.recent', { count: recent.length })}
           </button>
+          {recentOpen && failedCount > 0 && (
+            <div className="flex items-center gap-4 text-[11px] text-zinc-500">
+              <Toggle size="sm" checked={hideFailed} onChange={setHideFailed} label={t('trainingStudio.monitor.hideFailed')} />
+              <button onClick={() => setClearIds(recent.filter(p => p.status === 'failed').map(p => p.id))} className="text-red-500 hover:underline">
+                {t('trainingStudio.monitor.clearFailed', { count: failedCount })}
+              </button>
+            </div>
+          )}
           {recentOpen && (
             <div className="flex flex-col gap-2">
-              {recent.map(p => <RecentPipelineRow key={p.id} pipeline={p} resumeBlocked={!!activePipeline} />)}
+              {shown.map(p => <RecentPipelineRow key={p.id} pipeline={p} resumeBlocked={!!activePipeline} />)}
             </div>
           )}
         </div>
       )}
+      <ConfirmDialog
+        isOpen={clearIds !== null}
+        title={t('trainingStudio.monitor.clearFailed', { count: clearIds?.length ?? 0 })}
+        message={t('trainingStudio.monitor.clearFailedConfirm', { count: clearIds?.length ?? 0 })}
+        danger
+        onConfirm={() => { const ids = clearIds ?? []; setClearIds(null); void clearFailedPipelines(ids); }}
+        onCancel={() => setClearIds(null)}
+      />
     </div>
   );
 };

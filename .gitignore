@@ -33,6 +33,7 @@ logs/
 
 # Restart marker (transient, created by /api/restart)
 .restart-requested
+.server-install-requested
 
 # Engine build artifacts
 engine/acestep.cpp/
@@ -81,6 +82,8 @@ models/onnx/dit-stream/
 tools/*
 !tools/update-gate/
 !tools/mm3-refiner/
+!tools/flash-corpus/
+!tools/flash-quant-ladder.mjs
 tools/mm3-refiner/artifacts/
 !tools/prod/
 !tools/cg

@@ -358,6 +358,16 @@
       ]
     },
     {
+      "id": "yue2-rs-ftw-4-6b",
+      "family": "yue2",
+      "name": "YuE2-RS-FTW 4.6B (Ruach Studio)",
+      "description": "Ruach Studio's YuE2-RS-FTW-4.6B (Q8_0 LM, 38 layers) plus the standard VAE (fine-tunes render without the companion decoder adapter). Larger and slower than the 3B packs: about 1 GB more weights than a 3B Q8_0, and a KV cache a third bigger. ~5.4 GB total. License: CC BY-NC-SA 4.0 (the fine-tune's own licence, share-alike), unlike the CC BY-NC of the base YuE2 packs. Credit: Ruach Studio, goldhub/YuE2-RS-FTW-4.6B.",
+      "fileIds": [
+        "yue2-lm-rs-ftw-4.6b-Q8_0",
+        "yue2-vae-standard-f32"
+      ]
+    },
+    {
       "id": "yue2-compact-imatrix",
       "family": "yue2",
       "name": "YuE2 Compact (imatrix)",
@@ -541,6 +551,39 @@
         "dettato-grouper",
         "dettato-drums",
         "muscriptor-beat-this"
+      ]
+    },
+    {
+      "id": "flash-recommended",
+      "family": "flash",
+      "name": "ACE Music v1 Flash",
+      "description": "ACE Music v1 Flash, a generation backend of its own: a looped Qwen3.5 LM, a flow-matching DiT and a convolutional decoder, 48 kHz stereo from a caption and lyrics. BF16 LM and DiT plus the F16 decoder, ~10.4 GB total. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "fileIds": [
+        "flash-lm-bf16",
+        "flash-dit-bf16",
+        "flash-decoder-f16"
+      ]
+    },
+    {
+      "id": "flash-balanced",
+      "family": "flash",
+      "name": "ACE Music v1 Flash (Q8_0)",
+      "description": "ACE Music v1 Flash with the LM and DiT at Q8_0 (importance matrix) and the F16 decoder, ~6.9 GB total instead of ~10.4 GB, closest to the full-precision pack. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "fileIds": [
+        "flash-lm-q8_0",
+        "flash-dit-q8_0",
+        "flash-decoder-f16"
+      ]
+    },
+    {
+      "id": "flash-compact",
+      "family": "flash",
+      "name": "ACE Music v1 Flash (Q4_K_M)",
+      "description": "ACE Music v1 Flash with the LM and DiT at Q4_K_M (importance matrix) and the F16 decoder, ~5.1 GB total, for smaller GPUs. Same songs in style, with more drift from the full-precision render for a given seed. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "fileIds": [
+        "flash-lm-q4_k_m",
+        "flash-dit-q4_k_m",
+        "flash-decoder-f16"
       ]
     }
   ],
@@ -6606,6 +6649,104 @@
       ]
     },
     {
+      "id": "yue2-lm-rs-ftw-4.6b-BF16",
+      "filename": "yue2-lm-rs-ftw-4.6b-bf16.gguf",
+      "role": "yue2",
+      "family": "yue2",
+      "subdir": "yue2",
+      "repoPath": "YuE2-RS-FTW-4.6B-BF16.gguf",
+      "displayName": "YuE2-RS-FTW 4.6B LM (BF16)",
+      "scale": null,
+      "variant": "lm",
+      "quant": "BF16",
+      "sizeBytes": 9179529344,
+      "sha256": "9cc8ee351c25691dcdadb00463213c19778b95955d7fa9ce81c70482710792ab",
+      "repo": "goldhub/YuE2-RS-FTW-4.6B",
+      "description": "YuE2 autoregressive language model, 4.6B. Source precision, as released. Needs one of the VAE decoders below; this file is ~9.2 GB. Ruach Studio's YuE2-RS-FTW-4.6B: YuE2-3B grown to 38 layers in both towers and trained further, as released in yue2.cpp's native GGUF layout (goldhub/YuE2-RS-FTW-4.6B), loaded as is. Licensed CC BY-NC-SA 4.0 (share-alike), not the CC BY-NC of the base YuE2 files. Credit: Ruach Studio, and m-a-p for YuE2-3B.",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE-YuE2-RS-FTW",
+          "repoPath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "yue2-lm-rs-ftw-4.6b-Q8_0",
+      "filename": "yue2-lm-rs-ftw-4.6b-q8_0.gguf",
+      "role": "yue2",
+      "family": "yue2",
+      "subdir": "yue2",
+      "repoPath": "YuE2-RS-FTW-4.6B-Q8_0.gguf",
+      "displayName": "YuE2-RS-FTW 4.6B LM (Q8_0)",
+      "scale": null,
+      "variant": "lm",
+      "quant": "Q8_0",
+      "sizeBytes": 4880144704,
+      "sha256": "58705d9cbb406b136275850a6a8d51a95c9d65f34941644b2f74573b13da1785",
+      "repo": "goldhub/YuE2-RS-FTW-4.6B",
+      "description": "YuE2 autoregressive language model, 4.6B. 8-bit, as released; norms and biases stay F32. Needs one of the VAE decoders below; this file is ~4.9 GB. Ruach Studio's YuE2-RS-FTW-4.6B: YuE2-3B grown to 38 layers in both towers and trained further, as released in yue2.cpp's native GGUF layout (goldhub/YuE2-RS-FTW-4.6B), loaded as is. Licensed CC BY-NC-SA 4.0 (share-alike), not the CC BY-NC of the base YuE2 files. Credit: Ruach Studio, and m-a-p for YuE2-3B.",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE-YuE2-RS-FTW",
+          "repoPath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "yue2-lm-rs-ftw-4.6b-Q6_K",
+      "filename": "yue2-lm-rs-ftw-4.6b-Q6_K.gguf",
+      "role": "yue2",
+      "family": "yue2",
+      "subdir": "yue2",
+      "repoPath": "YuE2-RS-FTW-4.6B-Q6_K.gguf",
+      "displayName": "YuE2-RS-FTW 4.6B LM (Q6_K)",
+      "scale": null,
+      "variant": "lm",
+      "quant": "Q6_K",
+      "sizeBytes": 3769449792,
+      "sha256": "45ace6c6c502cbb09347c5add901b7d078e9625ff9a5f37c00ee4a2bac752720",
+      "repo": "goldhub/YuE2-RS-FTW-4.6B",
+      "description": "YuE2 autoregressive language model, 4.6B. 6-bit K-quant, as released. Quant quality is not benchmarked here. Needs one of the VAE decoders below; this file is ~3.8 GB. Ruach Studio's YuE2-RS-FTW-4.6B: YuE2-3B grown to 38 layers in both towers and trained further, as released in yue2.cpp's native GGUF layout (goldhub/YuE2-RS-FTW-4.6B), loaded as is. Licensed CC BY-NC-SA 4.0 (share-alike), not the CC BY-NC of the base YuE2 files. Credit: Ruach Studio, and m-a-p for YuE2-3B.",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE-YuE2-RS-FTW",
+          "repoPath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "yue2-rs-ftw-4.6b-convrot-checkpoint",
+      "filename": "yue2_rs_ftw_4.6b_int8_convrot.safetensors",
+      "role": "yue2",
+      "family": "yue2",
+      "subdir": "yue2",
+      "repoPath": "comfyui/yue2_rs_ftw_4.6b_int8_convrot.safetensors",
+      "displayName": "YuE2-RS-FTW 4.6B INT8 ConvRot Checkpoint",
+      "scale": null,
+      "variant": "aitk-joint-trainer",
+      "quant": "INT8 ConvRot",
+      "sizeBytes": 4969432504,
+      "sha256": "32c533641b167e07fea60d5c7a78db996d68a37d4cf7e34d08d1927bf9d3b089",
+      "repo": "goldhub/YuE2-RS-FTW-4.6B",
+      "description": "The 4.6B as an INT8 ConvRot single file, for Joint Training and CUDA generation (pick rs-ftw-4.6b INT8 ConvRot in the YuE2 LM picker, or as the Joint Training base). Generation also needs a YuE2 LM GGUF for configuration and text tokenization (the 4.6B GGUF when installed) and a VAE GGUF. Requires a CUDA build and an NVIDIA GPU with BF16 support (Ampere or newer). Ruach Studio's YuE2-RS-FTW-4.6B: YuE2-3B grown to 38 layers in both towers and trained further, as released in yue2.cpp's native GGUF layout (goldhub/YuE2-RS-FTW-4.6B), loaded as is. Licensed CC BY-NC-SA 4.0 (share-alike), not the CC BY-NC of the base YuE2 files. Credit: Ruach Studio, and m-a-p for YuE2-3B.",
+      "tags": [
+        "training",
+        "generation",
+        "cuda",
+        "convrot",
+        "aitk"
+      ],
+      "companions": [
+        {
+          "filename": "LICENSE-YuE2-RS-FTW",
+          "repoPath": "LICENSE"
+        }
+      ]
+    },
+    {
       "id": "yue2-vae-standard-f32",
       "filename": "yue2-vae-standard-f32.gguf",
       "role": "yue2",
@@ -6672,6 +6813,28 @@
         }
       ],
       "sha256": "bdb864875e952d0c9c162694888fce6ff1220faede44f7b93b8230430b1e86e9"
+    },
+    {
+      "id": "yue2-vae-rs-x3-v2-f32",
+      "filename": "yue2-vae-rs-x3-v2-f32.gguf",
+      "role": "yue2",
+      "family": "yue2",
+      "subdir": "yue2",
+      "displayName": "YuE2 VAE — RS x3 v2 (Ruach Studio, F32)",
+      "scale": null,
+      "variant": "vae-rs-x3-v2",
+      "quant": "F32",
+      "sizeBytes": 1067787744,
+      "repo": "scragnog/YuE2-GGUF",
+      "description": "Ruach Studio's second YuE2-VAE-RS x3 release: the same three-times-larger decoder as RS x3, from a second training branch with a gentler weight on the highs. Against RS x3 (v1) it leaves less of Standard's 100 Hz ripple and a weaker 6 kHz line, and keeps a little less energy at 4-8 kHz; the rest measures about the same. Same latents as Standard, so it decodes any YuE2 song; pick it as the VAE Decoder (rs-x3-v2) in YuE2 mode, beside RS x3. Carries Standard's encoder unchanged. F32 only, as released; slower and heavier than Standard (about 0.8 GB more VRAM). Credit: Viktor Zhuromskyy / Ruach Studio, goldhub/YuE2-VAE-RS-x3 (DOI 10.5281/zenodo.24167962), an adaptation of m-a-p's YuE2-Vae. Licensed CC BY-NC 4.0, as YuE2-Vae: non-commercial use; credit YuE2 and m-a-p, and Ruach Studio for VAE-RS. ~1.07 GB.",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE-YuE2-VAE-RS-x3",
+          "repoPath": "LICENSE-YuE2-VAE-RS-x3"
+        }
+      ],
+      "sha256": "279120f4006f55d1322af2b277108535490cfb2ec84d6823565aa7a0e99093d3"
     },
     {
       "id": "yue2-tok-f16",
@@ -10810,6 +10973,152 @@
         {
           "filename": "NOTICE",
           "repoPath": "NOTICE"
+        }
+      ]
+    },
+    {
+      "id": "flash-lm-bf16",
+      "filename": "flash-lm-bf16.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash LM (BF16)",
+      "variant": "lm",
+      "quant": "BF16",
+      "sizeBytes": 4119343648,
+      "sha256": "4b3ca74a262cc76c337c5b029f7aa22817dfac113ebf31b298a7927b5674ec64",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "Looped Qwen3.5-2B language model: writes the plan, the optional ABC score and the music tokens. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [
+        "recommended"
+      ],
+      "companions": [
+        {
+          "filename": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "flash-dit-bf16",
+      "filename": "flash-dit-bf16.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash DiT (BF16)",
+      "variant": "dit",
+      "quant": "BF16",
+      "sizeBytes": 5930142496,
+      "sha256": "a19ba7c26667d0d0046e96777841cf5aec7bb13b1e500980a9a7d80fa564996a",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "2B flow-matching DiT: turns music tokens into 25 fps latents, in 30.72 s windows. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [
+        "recommended"
+      ],
+      "companions": [
+        {
+          "filename": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "flash-decoder-f16",
+      "filename": "flash-decoder-f16.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash decoder (F16)",
+      "variant": "decoder",
+      "quant": "F16",
+      "sizeBytes": 362271648,
+      "sha256": "084bc05be3790bc7331104c9a826e98eded162091c18c59bef93eacbf7cedbc2",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "Convolutional decoder with iSTFT: latents to 48 kHz stereo audio. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [
+        "recommended"
+      ],
+      "companions": [
+        {
+          "filename": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "flash-lm-q8_0",
+      "filename": "flash-lm-Q8_0.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash LM (Q8_0)",
+      "variant": "lm",
+      "quant": "Q8_0",
+      "sizeBytes": 2833527520,
+      "sha256": "bf0a757e9536f35a18ae35e0d3e519a93b5485b4b1c42ed4ce883cf9e8943fef",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "Looped Qwen3.5-2B language model, Q8_0 with an importance matrix. The tied embedding and head, the loop state and the delta nets' decay inputs stay F16/F32. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "flash-dit-q8_0",
+      "filename": "flash-dit-Q8_0.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash DiT (Q8_0)",
+      "variant": "dit",
+      "quant": "Q8_0",
+      "sizeBytes": 3712404544,
+      "sha256": "2dba3a269ebe149c5b5247d657ab8c8626da3ccbbb9ac566f989136485d50a40",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "2B flow-matching DiT, Q8_0 with an importance matrix. The text tables, input/output projections and the delta nets' decay inputs stay F16/F32. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "flash-lm-q4_k_m",
+      "filename": "flash-lm-Q4_K_M.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash LM (Q4_K_M)",
+      "variant": "lm",
+      "quant": "Q4_K_M",
+      "sizeBytes": 2194256608,
+      "sha256": "d9dc20aa51569242a0b133ddc424be4c6ce78da2ee9e1dd55c5163470e9b7659",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "Looped Qwen3.5-2B language model, Q4_K_M with an importance matrix. The tied embedding and head, the loop state and the delta nets' decay inputs stay F16/F32. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE"
+        }
+      ]
+    },
+    {
+      "id": "flash-dit-q4_k_m",
+      "filename": "flash-dit-Q4_K_M.gguf",
+      "role": "flash",
+      "family": "flash",
+      "subdir": "flash",
+      "displayName": "ACE Music Flash DiT (Q4_K_M)",
+      "variant": "dit",
+      "quant": "Q4_K_M",
+      "sizeBytes": 2587733056,
+      "sha256": "fbd5aaad41cf119e668eb09823c45e0c8f90b4955a47acdcebc883bf726480c1",
+      "repo": "scragnog/ACE-Music-V1-Flash-GGUF",
+      "description": "2B flow-matching DiT, Q4_K_M with an importance matrix. The text tables, input/output projections and the delta nets' decay inputs stay F16/F32. Weights: ACE Music v1 Flash Community License (commercial use allowed under USD 500k annual revenue; the app shows the required \"ACE Music\" credit).",
+      "tags": [],
+      "companions": [
+        {
+          "filename": "LICENSE"
         }
       ]
     }

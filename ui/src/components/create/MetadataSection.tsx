@@ -16,10 +16,13 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Slider } from '@/components/shared/controls/Slider';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
+import { KEY_SIGNATURES, keyLabel, keyOption } from '@/utils/abc/keyScale';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { VOCAL_LANGUAGES } from '@/constants/languages';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useBackendStore } from '@/stores/backendStore';
+import { useGlobalParamsStore } from '@/stores/globalParamsStore';
+import { abcMismatch } from './abcMismatch';
 
 /** UI-side ceiling, unchanged from before capability gating existed. Used
  *  whenever the active backend's manifest hasn't defined a duration max yet
@@ -31,14 +34,6 @@ const DEFAULT_DURATION_MAX = 240;
  *  chip look like it had done nothing. */
 const DURATION_ON_LEAVING_AUTO = 120;
 
-const KEY_SIGNATURES = [
-  '', 'C major', 'C minor', 'C# major', 'C# minor',
-  'D major', 'D minor', 'D# major', 'D# minor',
-  'E major', 'E minor', 'F major', 'F minor',
-  'F# major', 'F# minor', 'G major', 'G minor',
-  'G# major', 'G# minor', 'A major', 'A minor',
-  'A# major', 'A# minor', 'B major', 'B minor',
-];
 
 const TIME_SIGNATURES = ['', '4/4', '3/4', '6/8', '2/4'];
 
@@ -80,6 +75,9 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
   // place in the trained style sentence, so they are dead knobs there. BPM and
   // Key stay: they compose into that sentence's trained tail.
   const yue2Mode = useBackendStore(s => s.activeBackendId) === 'yue2';
+  const abc = useGlobalParamsStore((s: any) => s.backendParams?.yue2Abc ?? '');
+  const cot = useGlobalParamsStore((s: any) => s.backendParams?.yue2Cot ?? 'full');
+  const mismatch = abcMismatch(typeof abc === 'string' ? abc : '', keyScale, bpm);
   // Clamp to the active backend's manifest when it defines one (§4.2/§4.5) —
   // never a hardcoded ACE-only ceiling. capabilities?.core.duration.max is
   // undefined while loading, so DEFAULT_DURATION_MAX (the prior hardcoded
@@ -112,6 +110,15 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
     <div className="space-y-3 pt-3 border-t border-zinc-200 dark:border-white/5">
       <h4 className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">{t('metadataSection.musicParameters')}</h4>
 
+      {yue2Mode && cot !== 'off' && (mismatch.keyDiffers || mismatch.bpmDiffers) && (
+        <div className="text-xs text-amber-700 dark:text-amber-300" role="status">
+          {t('metadataSection.abcMismatch', 'The lead sheet key or tempo differs from Song Info.')} {' '}
+          <button type="button" className="underline hover:no-underline" onClick={() => {
+            if (mismatch.scoreKey) onKeyScaleChange(mismatch.scoreKey);
+            if (mismatch.scoreBpm) onBpmChange(mismatch.scoreBpm);
+          }}>{t('metadataSection.useAbcMetadata', 'Use ABC key/BPM')}</button>
+        </div>
+      )}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(150px,100%),1fr))] gap-3">
         {/* BPM */}
         <div>
@@ -168,10 +175,10 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
           <StyledSelect
             accent="pink"
             size="sm"
-            value={keyScale}
+            value={keyOption(keyScale)}
             onChange={onKeyScaleChange}
             className="w-full"
-            options={KEY_SIGNATURES.map(k => ({ value: k, label: k || t('metadataSection.auto') }))}
+            options={KEY_SIGNATURES.map(k => ({ value: k, label: keyLabel(k) || t('metadataSection.auto') }))}
           />
         </div>
 
@@ -199,7 +206,7 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
 
         {/* Vocal Gender — written into the caption's Vocal Details in MM3 mode,
             and nowhere at all on YuE2 */}
-        {!tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
+        {capabilities?.core.vocals !== false && !tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
         <div>
           <ParamLabel
             label={t('metadataSection.vocalGender')}
@@ -230,7 +237,7 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
       {/* Language — YuE2 infers it from the lyrics; there is no field for it.
           Kept outside the two-column grid so it stays full width without
           forcing a second column in a narrow Create panel. */}
-      {!tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
+      {capabilities?.core.vocals !== false && !tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
       <div>
         <ParamLabel
           label={mm3Mode ? t('metadataSection.lyricsLanguage') : t('metadataSection.vocalLanguage')}

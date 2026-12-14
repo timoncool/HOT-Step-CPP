@@ -55,12 +55,16 @@ If the song record is missing, the queue shows the title captured at submission.
 Grid cards, list rows and table titles show small parameter badges. YuE2 shows
 the saved AR adapter scale and VAE variant. ACE-Step shows CFG, solver and
 model quantization when the model filename identifies it. MiniMax-Music3 shows
-flow CFG, adapter scale and model quantization when recorded. Stable Audio 3
-shows its saved guidance and sampler. Missing values stay hidden; settings
+flow CFG, adapter scale and model quantization when recorded. The track's
+**How it was made** panel displays Flow CFG with up to three decimal places.
+Stable Audio 3 shows its saved guidance and sampler. Missing values stay hidden; settings
 from another backend's panel do not appear. A track scored by the Quality
 Evaluator (see [Generation](../generation.md)) also shows its score as a
-percentage, Raw and PP when both versions were scored; hover it for the
-metallic, word-cut and noise scores.
+percentage, with Raw and PP badges when both versions were scored. Hover
+or focus a badge to see the overall score and its metallic sound, word
+continuity and noise components. Higher scores are better. The scores come
+from audio signal measurements. Existing badges show the stored scores until
+scoring runs again.
 
 Cover Studio's **Covering band** label appears as a Tag line under the title
 in grid cards and table titles, and beneath the description in list rows.
@@ -335,11 +339,24 @@ for the track.
 
 ### Measure BPM and key
 
-Choose **Measure BPM and key** in a track's menu, then start the measurement
-in the dialog. Essentia estimates tempo and key from the original audio on
-the CPU, including tracks made with YuE2 or MM3. It uses the existing
-Essentia extractor, with no Beat This! or SheetSage2 download or GPU work.
-If Essentia is missing, the dialog reports it and saves nothing.
+Choose **Measure BPM and key** in a track's menu. The dialog starts with
+your defaults from **Settings → General**. Choose the BPM and key detectors
+and the detector device for this run, then start the measurement on the
+original audio. Beat This! measures BPM and SheetSage2 measures key by default.
+Both models are available in Model Manager.
+
+- **Auto** uses the GPU when the shared lane is free and switches to the CPU
+  immediately when the lane is busy.
+- **GPU** waits for the shared lane. The dialog shows the queue position.
+  After 10 minutes in the queue, the measurement falls back to Essentia.
+- **CPU** runs the selected models without entering the GPU queue.
+
+Essentia always runs on the CPU. It also measures a field if the selected model
+can't produce an estimate. The results show which detector supplied each value.
+
+Choose **Continue in background** to close the dialog and keep working. When
+the measurement finishes, a notification tells you to reopen **Measure BPM
+and key** for that track.
 
 The dialog shows the saved values beside the measured estimates. Only
 **Replace saved values** writes the result, through the same metadata save
@@ -350,6 +367,19 @@ Saved results appear in lists and exports. Planned generation tempo stays
 unchanged, and nothing runs automatically after a render.
 
 ## Download and export
+
+On the computer running HOT-Step, open the track menu and choose **Show in
+Explorer** on Windows or **Reveal in Finder** on macOS to select the audio file.
+On Linux, **Show in File Manager** opens the folder containing the file.
+**Copy file path** copies the absolute path so you can paste it into another app.
+Both actions use the mastered version when the track has one and the original
+otherwise. Open HOT-Step through localhost to use these actions. From another
+device on the LAN, use **Download**.
+
+New tracks are saved as `<title>_<id>.wav`, so you can tell them apart in the
+folder. The title part is lowercase ASCII with dashes (`my-song_1a2b….wav`),
+and a title with no Latin letters or digits gives just `<id>.wav`. Tracks made
+before this change keep their old `<id>.wav` names.
 
 A track's Download action uses the format, bitrate, and preferred version
 (original / mastered / both) set on the Settings page. There is no

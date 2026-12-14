@@ -5,6 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { aceClient, type AceRequest } from '../../aceClient.js';
 import { getDb } from '../../../db/database.js';
 import { config } from '../../../config.js';
+import { libraryAudioFilename } from '../../library/audioFilename.js';
 import { precomputePeaks } from '../../audio/peaks.js';
 import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../../logger.js';
 import { autoTrimSilence } from '../../autoTrim.js';
@@ -19,7 +20,7 @@ import { degeneratePlanReason } from '../../generation/planGuard.js';
 import { aceLmSongsPerPass, planLmPasses, trackFromPlan } from './lmBatch.js';
 import { claimLmFollowers, isAceSourceTask, needsAceLm, runSharedLmPass, songsOf, type LmFollower } from './lmCoalesce.js';
 import { loadSourceAudio, loadSourceLatent, applyTempoAndPitch, loadTimbreReference } from '../../generation/sourceAudio.js';
-import { runPostProcessingChain, normalizePpParams } from '../../generation/postProcessing.js';
+import { runPostProcessingChain, normalizePpParams, scoreRawTracks } from '../../generation/postProcessing.js';
 import { getCachedLatent, saveCachedLatent } from '../../generation/sourceLatentCache.js';
 import { releaseMinimaxVramForAce } from '../minimax/generate.js';
 import { pollUntilDone as importedPoller } from '../../generation/pollUntilDone.js';
@@ -896,7 +897,8 @@ export async function runAceGeneration(
       const contentType = audioRes.headers.get('content-type') || 'audio/mpeg';
       const ext = contentType.includes('wav') ? 'wav' : 'mp3';
 
-      const filename = `${uuidv4()}.${ext}`;
+      // Same expression as the row title below, so file and Library agree.
+      const filename = libraryAudioFilename(job.params.title || lmResults[0]?.caption?.substring(0, 60) || 'Untitled', ext);
       const filepath = path.join(config.data.audioDir, filename);
       fs.writeFileSync(filepath, audioBuffer);
       audioUrls.push(`/audio/${filename}`);
@@ -1238,7 +1240,7 @@ export async function runAceGeneration(
       if (ppResult.timing && ppResult.timing.length > 0) {
         timing.push(...ppResult.timing);
       }
-      ppQualityScores = ppResult.qualityScores;
+      ppQualityScores = ppParams.postProcessingEnabled === false ? scoreRawTracks(audioUrls, log) : ppResult.qualityScores;
     } catch (err: any) {
       logGeneration(job.id, 'WARNING', `[Post-Processing] Chain failed: ${err.message}`);
     }

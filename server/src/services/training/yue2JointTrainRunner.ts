@@ -4,6 +4,7 @@
 import fs from 'fs';
 import path from 'path';
 import { emitProgress, finishJob, isCancelled, pushEvent, type TrainingJob } from './labelingQueue.js';
+import type { TrainingStreamEvent } from './types.js';
 import { buildGpuEnv, selectedGpuMemoryMB } from '../gpuDevices.js';
 
 const PARALLEL_PREVIEW_MIN_VRAM_MB = 28 * 1024;
@@ -11,7 +12,7 @@ import { log, runYue2AceTrain, YUE2_IDLE_MS, type RelayState } from './yue2Train
 import { checkpointRecords, isCheckpointLadder, listYue2AitkRuns, recordYue2AitkRun, yue2JointWeight } from './yue2AitkRuns.js';
 import { yue2JointStepLoss } from './yue2JointLoss.js';
 import { runYue2PlanCheck, type Yue2PlanCheckOptions } from './yue2PlanCheck.js';
-import { renderYue2JointPreview, listYue2JointPreviews, Yue2PreviewCleanupError } from './yue2JointPreview.js';
+import { renderYue2JointPreview, listYue2JointPreviews, Yue2PreviewCleanupError, yue2PreviewTrack } from './yue2JointPreview.js';
 import { yue2Unload } from '../backends/yue2/client.js';
 import { yue2StyleNormsForRun } from '../backends/yue2/scoreHealth.js';
 import { ensureYue2PreparedDataset } from './yue2AutoPrepare.js';
@@ -19,13 +20,14 @@ import { selectYue2Audio, yue2StagedNames } from './yue2AudioStaging.js';
 import { FIXED_RECIPE_CAPTION_GRAMMAR } from './fixedRecipeCaption.js';
 import { YUE2_JOINT_FIXED_RECIPE_DROPOUTS } from '../../contracts/trainingRecipes.js';
 import { getDataset } from './datasetsRepo.js';
+import { buildSamples } from './datasetScan.js';
 import { getDb } from '../../db/database.js';
 import { config } from '../../config.js';
-import { availableYue2Bases, yue2AdapterHome, yue2ModelDir, yue2TrainCompanion } from './yue2Train.js';
+import { availableYue2Bases, yue2AdapterHome, yue2LmTypeOfCheckpoint, yue2ModelDir, yue2TrainCompanion } from './yue2Train.js';
 import { engineGpuBackend, type EngineGpuBackend } from './aceTrain.js';
-import { CALIBRATION_REFERENCE_MINUTES, type Yue2Calibration, archiveYue2TrainLogs, noteYue2TrainLog } from './datasetProfile.js';
+import { CALIBRATION_REFERENCE_MINUTES, type Yue2Calibration, archiveYue2TrainLogs, listYue2TrainLogs, noteYue2TrainLog } from './datasetProfile.js';
 
-// ── Base checkpoint: ConvRot or any installed yue2-lm GGUF ────────────────
+// ── Base checkpoint: ConvRot or a trainer-compatible YuE2 GGUF ────────────
 //
 // The joint trainer takes either the raw ConvRot checkpoint (CUDA only: its
 // linears are the CONVROT8 op) or a yue2-lm-*.gguf, on any backend. ConvRot
@@ -40,12 +42,31 @@ export function yue2ConvRotCheckpoint(): string {
 
 export interface Yue2JointBase { id: string; file: string; bytes: number; convrot: boolean; runnable: boolean }
 
+/** Every installed yue2_<name>_int8_convrot.safetensors, with the engine's LM
+ *  type as id: 'convrot' for the 3B, '<name>-convrot' (underscores as dashes)
+ *  otherwise. Mirrors yue2_enumerate_convrot in engine/src/yue2/yue2-model.h. */
+export function yue2ConvRotCheckpoints(): { id: string; file: string }[] {
+  let names: string[] = [];
+  try { names = fs.readdirSync(yue2ModelDir()); } catch { return []; }
+  return names.flatMap(n => {
+    if (!n.endsWith('_int8_convrot.safetensors')) return [];
+    const id = yue2LmTypeOfCheckpoint(n);
+    if (!id) return [];
+    return [{ id, file: path.join(yue2ModelDir(), n) }];
+  }).sort((a, b) => Number(b.id === YUE2_JOINT_CONVROT) - Number(a.id === YUE2_JOINT_CONVROT) || a.id.localeCompare(b.id));
+}
+
 export function yue2JointBases(backend: EngineGpuBackend = engineGpuBackend()): Yue2JointBase[] {
   const convrotRuns = backend === 'cuda' || backend === 'unknown';
   const out: Yue2JointBase[] = [];
-  const cr = yue2ConvRotCheckpoint();
-  if (fs.existsSync(cr)) out.push({ id: YUE2_JOINT_CONVROT, file: cr, bytes: fs.statSync(cr).size, convrot: true, runnable: convrotRuns });
-  for (const b of availableYue2Bases()) out.push({ id: b.id, file: b.file, bytes: b.bytes, convrot: false, runnable: true });
+  for (const c of yue2ConvRotCheckpoints()) {
+    let bytes = 0;
+    try { bytes = fs.statSync(c.file).size; } catch { continue; }
+    out.push({ id: c.id, file: c.file, bytes, convrot: true, runnable: convrotRuns });
+  }
+  for (const { id, file, bytes } of availableYue2Bases()) {
+    out.push({ id, file, bytes, convrot: false, runnable: true });
+  }
   return out;
 }
 
@@ -609,33 +630,62 @@ function validateOptions(o: ResolvedYue2JointTrainOptions): string | null {
 interface TrainClock { byStep: Map<number, number> }
 function trainClockTotal(c: TrainClock): number { let t = 0; for (const v of c.byStep.values()) t += v; return t; }
 
-/** Seed the clock from the run being resumed: every train.jsonl under that
- *  run's root (the segment logs too), steps up to the resume step only. */
-export function seedTrainClock(resume: string | undefined, resumeStep: number): TrainClock {
-  const clock: TrainClock = { byStep: new Map() };
-  if (!resume || resumeStep <= 0) return clock;
-  let root = path.dirname(path.dirname(resume));  // .../checkpoint-stepN/optimizer.resume -> segment or run dir
-  if (path.basename(path.dirname(root)) === 'segments') root = path.dirname(path.dirname(root));
-  const logs: string[] = [];
-  const walk = (dir: string, depth: number) => {
-    let entries: fs.Dirent[] = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of entries) {
-      const full = path.join(dir, e.name);
-      if (e.isFile() && e.name === 'train.jsonl') logs.push(full);
-      else if (e.isDirectory() && depth < 2 && (e.name === 'segments' || /^segment-\d+$/.test(e.name))) walk(full, depth + 1);
-    }
+function resumeSource(resume: string) {
+  const checkpoint = path.dirname(path.resolve(resume));
+  const dir = path.dirname(checkpoint);
+  const match = path.basename(path.dirname(dir)) === 'segments' && /^segment-(\d+)$/.exec(path.basename(dir));
+  return {
+    root: match ? path.dirname(path.dirname(dir)) : dir,
+    segment: match ? Number(match[1]) : 0,
+    step: Number(/^checkpoint-step(\d+)$/.exec(path.basename(checkpoint))?.[1] ?? 0),
   };
-  walk(root, 0);
-  for (const log of logs.sort()) {
+}
+
+/** An absent field on an older or imported run is unknown. */
+function recordedCompanion(resume: string): string | null | undefined {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(resumeSource(resume).root, 'run.json'), 'utf8'));
+    const saved: unknown = record.options?.companion;
+    if (saved === null || typeof saved === 'string') return saved;
+  } catch { /* manual resumes can lack a run record */ }
+  return undefined;
+}
+
+type JointStepMetric = Extract<TrainingStreamEvent, { type: 'metric' }> & { step: number };
+
+/** Replay up to the chosen checkpoint, excluding segments that came after it
+ *  even when they retrained some of the same step numbers. */
+export function yue2JointResumeHistory(resume: string, totalSteps: number, ts: number): JointStepMetric[] {
+  const { root, segment, step: resumeStep } = resumeSource(resume);
+  if (!resumeStep) return [];
+  const byStep = new Map<number, JointStepMetric>();
+  let logs: ReturnType<typeof listYue2TrainLogs>;
+  try { logs = listYue2TrainLogs(root); } catch { return []; }
+  let budget = 64 * 1024 * 1024;
+  for (const { file, seg } of logs) {
+    if (path.dirname(file) !== root) {
+      const match = /^segment-(\d+)$/.exec(seg);
+      if (!match || Number(match[1]) > segment) continue;
+    }
     let text = '';
-    try { text = fs.readFileSync(log, 'utf8'); } catch { continue; }
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size > budget) continue;
+      budget -= stat.size;
+      text = fs.readFileSync(file, 'utf8');
+    } catch { continue; }
     for (const line of text.split(/\r?\n/)) {
-      const e = parseYue2JointEvent(line, 0);
-      if (e?.stage === 'joint' && e.step !== undefined && e.step <= resumeStep && e.stepMs !== undefined) clock.byStep.set(e.step, e.stepMs);
+      const event = parseYue2JointEvent(line, totalSteps);
+      if (event?.stage !== 'joint' || event.step === undefined || event.step > resumeStep) continue;
+      const { stage: _stage, step, ...metrics } = event;
+      byStep.set(step, { type: 'metric', metric: 'step', ts, step, ...metrics });
     }
   }
-  return clock;
+  let trainMs = 0;
+  return [...byStep.values()].sort((a, b) => a.step - b.step).map(metric => {
+    trainMs += metric.stepMs ?? 0;
+    return { ...metric, trainMs };
+  });
 }
 
 /** Decoder-only checkpoint thinning (reconKeepDelta), tracked outside
@@ -659,7 +709,7 @@ export function reconKeepDecision(bestRecon: number | undefined, recon: number, 
   return { keep: false, bestRecon };
 }
 
-export function relayJsonLine(job: TrainingJob, line: string, state: RelayState, clock?: TrainClock, thinning?: ReconThinning): void {
+export function relayJsonLine(job: TrainingJob, line: string, state: RelayState, clock?: TrainClock, thinning?: ReconThinning, segmentOut?: string): void {
   const event = parseYue2JointEvent(line, state.totalSteps);
   if (!event) { log(job, 'info', line); return; }
   const raw = JSON.parse(line) as Record<string, unknown>;
@@ -699,7 +749,7 @@ export function relayJsonLine(job: TrainingJob, line: string, state: RelayState,
     log(job, 'info', `Joint training step ${step}${event.loss === undefined ? '' : ` loss ${event.loss}${event.decoderOnly ? ' (decoder)' : ''}`}`);
   } else if (stage === 'checkpoint' || stage === 'checkpoint_stage') {
     if (stage === 'checkpoint' && step !== undefined && opts) {
-      const saved = checkpointRecords(opts.outDir).find(c => c.step === step && c.arPath && c.narPath);
+      const saved = checkpointRecords(segmentOut ?? opts.outDir).find(c => c.step === step && c.arPath && c.narPath);
       if (saved) pushEvent(job, { type: 'metric', metric: 'milestone', ts: Date.now(), step,
         loss: state.lastLoss, path: saved.dir,
         ...(state.lastLossDecoderOnly ? { decoderOnly: true } : {}) });
@@ -786,7 +836,7 @@ function persistAitkCatalogue(
     recordYue2AitkRun({
       version: 1, jobId: opts.continuation?.jobId ?? job.id, datasetId: job.datasetId,
       datasetSlug: opts.datasetSlug ?? '', method: 'aitk', output: opts.outDir,
-      options: persisted as Record<string, unknown>, status,
+      options: { ...persisted, companion: opts.companion ?? null, latestJobId: job.id }, status,
       createdAt: opts.continuation?.createdAt ?? job.startedAt ?? Date.now(), updatedAt: Date.now(),
       ...(job.error ? { error: job.error } : {}), checkpoints: [],
     });
@@ -940,7 +990,12 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
   const o = opts!;
   const companion = yue2TrainCompanion(o.checkpoint);
   const baseVariant = yue2AdapterHome(o.checkpoint);
-  if (o.resume && o.companion !== companion) log(job, 'warn', `Companion decoder adapter differs from the run being resumed: was ${o.companion ?? 'not installed'}, now ${companion ?? 'not installed'}`);
+  if (o.resume) {
+    const previous = recordedCompanion(o.resume);
+    if (previous !== undefined && previous !== (companion ?? null)) {
+      log(job, 'warn', `Companion decoder adapter differs from the run being resumed: was ${previous ?? 'not installed'}, now ${companion ?? 'not installed'}`);
+    }
+  }
   o.companion = companion;
   if (o.plannerGate) {
     // Resolved against the manifest this run actually trains on. A resume
@@ -976,11 +1031,28 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
   try {
     log(job, 'info', `Starting YuE2 joint training (${o.device})`);
     nativeAttempted = true;
+    let resume = o.resume || '';
+    const resumeStep = resume ? resumeSource(resume).step : 0;
+    const clock: TrainClock = { byStep: new Map() };
+    if (resume) {
+      for (const metric of yue2JointResumeHistory(resume, o.steps, job.startedAt ?? job.createdAt)) {
+        if (metric.stepMs !== undefined) clock.byStep.set(metric.step, metric.stepMs);
+        pushEvent(job, metric);
+      }
+    }
     // Previews pause the run every N steps, or render alongside it at every
     // rung: a KL rung of a planner refinement, or, for a run without KL rungs
     // (base-matched, or Legacy without a refinement), every saved checkpoint,
     // which the relay fires onRung for (2026-09-27, Legacy 2026-10-06).
-    const preview = withGeneratedPreviewLyrics(job, o.preview?.enabled && (o.preview.everySteps > 0 || o.preview.parallel || (o.klCheckpointEvery ?? 0) > 0 || isCheckpointLadder(o)) ? o.preview : undefined);
+    let preview = o.preview?.enabled && (o.preview.everySteps > 0 || o.preview.parallel || (o.klCheckpointEvery ?? 0) > 0 || isCheckpointLadder(o)) ? o.preview : undefined;
+    if (preview?.previewSampleId) {
+      const ds = getDataset(job.datasetId);
+      const track = ds && yue2PreviewTrack(o.dataset, await buildSamples(ds), preview.previewSampleId);
+      if (!track) throw new Error('The selected preview track is missing from the prepared YuE2 dataset. Pick another track or prepare the dataset again.');
+      preview = { ...preview, caption: preview.caption || track.caption, lyrics: preview.lyrics || track.lyrics };
+    } else {
+      preview = withGeneratedPreviewLyrics(job, preview);
+    }
     // Plan checks pause the run like previews do; the pause cadence is the
     // check's while the planner is live, the preview's once it is frozen.
     const planCheck = o.planCheck && o.planCheck.every > 0 && (o.narExtraSteps ?? 0) > 0 ? o.planCheck : undefined;
@@ -1008,8 +1080,6 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
       baseFail = base.failRate;
       log(job, 'info', `Plan check: base planner fails ${base.failures}/${base.plans.length} plans on this prompt; stop when a checkpoint exceeds ${(baseFail + checkOpts.margin).toFixed(2)}`);
     }
-    let resume = o.resume || '';
-    const resumeStep = resume ? Number((/checkpoint-step(\d+)/.exec(resume) || [])[1] || 0) : 0;
     let step = resumeStep;
     let segmentNo = nextYue2JointSegment(o.outDir);
     let previewChain: Promise<void> = Promise.resolve();
@@ -1020,7 +1090,6 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
     // The first segment carries the caller's freeze (a resume from a chosen
     // checkpoint); later segments freeze only when a plan check says so.
     let freezeNext = !!(o.resume && o.freezePlannerNow);
-    const clock = seedTrainClock(resume, resumeStep);
     const thinning: ReconThinning | undefined = o.reconKeepDelta && o.reconKeepDelta > 0
       ? { keepDelta: o.reconKeepDelta, bestRecon: resume ? checkpointRecords(path.dirname(path.dirname(resume))).find(c => c.step === resumeStep)?.recon : undefined }
       : undefined;
@@ -1043,7 +1112,7 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
             if (o.continuation && listYue2JointPreviews(o.outDir).some(p => p.step === rungStep)) return;
             const ck = checkpointRecords(segmentOut).find(c => c.step === rungStep);
             if (!ck?.arPath || !ck.narPath) { log(job, 'warn', `Rung ${rungStep}: checkpoint incomplete, no preview`); return; }
-            try { await renderYue2JointPreview({ output: o.outDir, step: rungStep, options: preview, arAdapter: ck.arPath, narAdapter: ck.narPath, dataset: o.dataset, signal: job.controller.signal }); }
+            try { await renderYue2JointPreview({ output: o.outDir, step: rungStep, options: preview, arAdapter: ck.arPath, narAdapter: ck.narPath, checkpoint: o.checkpoint, dataset: o.dataset, signal: job.controller.signal }, { training: true }); }
             catch (err: any) { log(job, 'warn', `Preview at rung ${rungStep} failed; training continues: ${err?.message || err}`); }
           });
         };
@@ -1066,7 +1135,7 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
           if (['adapter.safetensors', 'optimizer.resume'].some(name => !fs.existsSync(path.join(checkpoint, name)))
             || !yue2JointWeight(checkpoint, 'ar') || !yue2JointWeight(checkpoint, 'nar')) return `Joint-training checkpoint-step${expect} is incomplete`;
           return null;
-        }, (line, current) => relayJsonLine(job, line, current, clock, thinning), state, o.spawnEnv, o.stopEngine !== false);
+        }, (line, current) => relayJsonLine(job, line, current, clock, thinning, segmentOut), state, o.spawnEnv, o.stopEngine !== false);
       if (intoOutDir) yue2StyleNormsForRun(o.outDir, o.dataset);
       if (isCancelled(job)) return;
       if (state.frozenAt !== undefined) plannerFrozen = true;
@@ -1095,7 +1164,7 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
       }
       job.phase = 'preview'; emitProgress(job);
       try {
-        await renderYue2JointPreview({ output: o.outDir, step: state.pausedAt, options: preview, arAdapter: ckpt.arPath, narAdapter: ckpt.narPath, dataset: o.dataset, signal: job.controller.signal });
+        await renderYue2JointPreview({ output: o.outDir, step: state.pausedAt, options: preview, arAdapter: ckpt.arPath, narAdapter: ckpt.narPath, checkpoint: o.checkpoint, dataset: o.dataset, signal: job.controller.signal }, { training: true });
       } catch (err: any) {
         if (err instanceof Yue2PreviewCleanupError) throw err;
         log(job, 'warn', `Preview at step ${state.pausedAt} failed; training will continue: ${err?.message || err}`);
@@ -1116,7 +1185,7 @@ export async function runYue2JointTrainJob(job: TrainingJob): Promise<void> {
       if (final?.arPath && final.narPath && !listYue2JointPreviews(o.outDir).some(p => p.step === final.step)) {
         job.phase = 'preview'; emitProgress(job);
         log(job, 'info', `Rendering final preview at step ${final.step} (no preview recorded at that step yet)`);
-        try { await renderYue2JointPreview({ output: o.outDir, step: final.step, options: preview, arAdapter: final.arPath, narAdapter: final.narPath, dataset: o.dataset, signal: job.controller.signal }); }
+        try { await renderYue2JointPreview({ output: o.outDir, step: final.step, options: preview, arAdapter: final.arPath, narAdapter: final.narPath, checkpoint: o.checkpoint, dataset: o.dataset, signal: job.controller.signal }, { training: true }); }
         catch (err: any) {
           if (err instanceof Yue2PreviewCleanupError) throw err;
           log(job, 'warn', `Final preview failed; checkpoint is intact: ${err?.message || err}`);

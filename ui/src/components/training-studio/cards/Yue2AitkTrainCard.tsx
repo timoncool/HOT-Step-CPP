@@ -37,6 +37,7 @@ import { StyledSelect } from '@/components/shared/controls/StyledSelect';
 import { Toggle } from '@/components/shared/controls/Toggle';
 import { PreviewField, TrainingPreviewSettings, TrainingCheckpointLadder, TrainingRunPicker, TrainingPresetChoice } from '@/components/training-studio/panels/TrainingPreviewPanel';
 import { TrainingRunPanel } from './Yue2StageCard';
+import { Yue2PreviewTrackPicker } from '@/components/training-studio/runs/Yue2PreviewTrackPicker';
 import { Yue2LadderReview } from '@/components/training-studio/runs/Yue2LadderReview';
 import { Yue2OptimizerFields } from '@/components/training-studio/panels/Yue2OptimizerFields';
 import { Yue2SplitChart } from '@/components/training-studio/charts/Yue2SplitChart';
@@ -137,7 +138,10 @@ function snapshotPresetSettings(form: Yue2JointTrainRequest, lyricTiming: boolea
   const settings: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(form)) {
     if (PRESET_EXCLUDED_KEYS.has(key as keyof Yue2JointTrainRequest) || value === undefined) continue;
-    settings[key] = value;
+    if (key === 'preview' && form.preview) {
+      const { previewSampleId: _track, ...preview } = form.preview;
+      settings[key] = preview;
+    } else settings[key] = value;
   }
   settings.lyricTiming = lyricTiming;
   return settings as Partial<Yue2JointTrainRequest>;
@@ -628,7 +632,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
       const recipe = { ...form, gpuUuid: runOn ? undefined : form.gpuUuid,
         device: runOn ? '' : defaultDevice === 'CUDA0' ? 'CUDA0' : form.device,
         autoCaption: autoCaption ?? (false as const), cursorWeight: timingWeight, dataset: '', output: '', resume: '',
-        ...(form.preview ? { preview: { ...defaultPreview(form.saveEvery), ...form.preview, sampler: yue2SamplerSnapshot(),
+        ...(form.preview ? { preview: { ...defaultPreview(form.saveEvery), ...form.preview, previewSampleId: undefined, sampler: yue2SamplerSnapshot(),
           everySteps: form.preview.parallel ? 0 : form.saveEvery, previewMaxFrames: Math.max(8, Math.min(360, form.preview.seconds || 300)) * 25 } } : {}) };
       if (runOn) {
         await dispatchMut.mutateAsync({ worker: runOn, datasetIds: batchDraft, lyricTiming: batchTiming, clearCache: batchClearCache, recipe });
@@ -713,22 +717,29 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
   // one, else the newest. Its previews are fetched for that run.
   const pickedLadderRun = useTrainingStore(s => s.refineLadderRun);
   const setPickedLadderRun = useTrainingStore(s => s.setRefineLadderRun);
-  // A job training on a worker has no local run record until the mirror's
-  // first pass lands it. While that's true, an explicit pick still wins, but
-  // there's no history to fall back to: an older local run must not silently
-  // stand in for the live one underway.
   const ladderJob = jointPipelineId ? pipelineJobQuery.data : job;
   const activeJob = ladderJob && isJointJob(ladderJob, datasetId) && (ladderJob.status === 'queued' || ladderJob.status === 'running') ? ladderJob : undefined;
-  const ladderRunRec = pickLadderRun(aitkRuns, pickedLadderRun, activeJob?.id, !!jointPipelineId);
+  // A continuation has a new queue job but keeps its original ladder ID.
+  // Match on the correct machine before using the mirrored or local record.
+  const runForJob = (id: string | undefined) => id ? aitkRuns.find(run => trainingWorker
+    ? run.origin?.worker === trainingWorker && (run.origin.remoteJobId === id || run.options.latestJobId === id)
+    : !run.origin && (run.jobId === id || run.options.latestJobId === id)) : undefined;
+  const jobRunId = runForJob(job?.id)?.jobId;
+  const localActiveRun = activeJob && !trainingWorker && runsQuery.data?.activeJob?.id === activeJob.id
+    ? aitkRuns.find(run => !run.origin && run.live) : undefined;
+  const activeRunId = (runForJob(activeJob?.id) || localActiveRun)?.jobId;
+  // An unmatched active job is still waiting for its own run record.
+  const ladderRunRec = pickLadderRun(aitkRuns, pickedLadderRun, activeJob ? activeRunId ?? activeJob.id
+    : jointPipelineId ? undefined : jobRunId, !!jointPipelineId);
   const newestRun = [...aitkRuns].sort(byNumber(x => x.createdAt, 'desc'))[0];
   const viewingPreviousRun = !!ladderRunRec && !!pickedLadderRun && (jointPipelineId && !activeJob
-    || !!activeJob && ladderRunRec.jobId !== activeJob.id
-    || !!newestRun && ladderRunRec.jobId !== newestRun.jobId);
+    || ladderRunRec.jobId !== (activeRunId ?? jobRunId ?? newestRun?.jobId));
   const ladderRunId = ladderRunRec?.jobId;
   const gateHistory = useQuery({ ...runQueries.gateHistory(datasetId, ladderRunId ?? ''), enabled: !!ladderRunId,
     refetchInterval: pollWhile(() => !!ladderRunRec?.live, 5000) });
-  const activeGateHistory = useQuery({ ...runQueries.gateHistory(datasetId, job?.id ?? ''),
-    enabled: !!job?.id && aitkRuns.some(r => r.jobId === job.id),
+  const chartRunId = jobRunId ?? (job?.id === activeJob?.id ? activeRunId : undefined);
+  const activeGateHistory = useQuery({ ...runQueries.gateHistory(datasetId, chartRunId ?? ''),
+    enabled: !!chartRunId,
     refetchInterval: pollWhile(() => job?.status === 'running', 5000) });
   const awaitingMirror = !ladderRunRec && !!activeJob && !!trainingWorker;
   const awaitingLadder = !ladderRunRec && (!!jointPipelineId || !!activeJob);
@@ -1187,22 +1198,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
                 : t('trainingStudio.yue2.method.autoCaptionNone', 'No captioner available: add a Gemini key in Settings → AI Services or install MOSS. Tracks without a .yue2.txt train on the long ACE caption.')}
             />
           </div>
-          {form.method === 'base-matched' && <div className="flex items-center gap-2 h-4">
-            <Toggle
-              size="sm"
-              accent="amber"
-              checked={form.calibrated === true}
-              disabled={!!resumeChoice || active || preparing || starting || yue2RunAllActive}
-              onChange={checked => setForm(previous => ({ ...previous, calibrated: checked }))}
-              aria-label={t('trainingStudio.yue2.method.calibrated', 'Dataset-Calibrated Training')}
-            />
-            <ParamLabel
-              label={t('trainingStudio.yue2.method.calibrated', 'Dataset-Calibrated Training')}
-              className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
-              info={t('trainingStudio.yue2.method.calibratedInfo', 'Experimental. Scales updates and the preset checkpoint interval by the dataset\'s audio minutes divided by 45, between 0.6 and 2 times. A checkpoint interval you enter stays as entered. Applies to new base-matched runs, including batches.')}
-            />
-          </div>}
-          {autoCaption && <div className="flex flex-col gap-2">
+          {autoCaption && <div className="flex flex-col gap-2 ml-6">
             <StyledSelect
               accent="amber"
               value={autoCaption.provider}
@@ -1222,6 +1218,21 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
               options={gemini.models.map(m => ({ value: m, label: m }))}
               className="w-full"
             />}
+          </div>}
+          {form.method === 'base-matched' && <div className="flex items-center gap-2 h-4">
+            <Toggle
+              size="sm"
+              accent="amber"
+              checked={form.calibrated === true}
+              disabled={!!resumeChoice || active || preparing || starting || yue2RunAllActive}
+              onChange={checked => setForm(previous => ({ ...previous, calibrated: checked }))}
+              aria-label={t('trainingStudio.yue2.method.calibrated', 'Dataset-Calibrated Training')}
+            />
+            <ParamLabel
+              label={t('trainingStudio.yue2.method.calibrated', 'Dataset-Calibrated Training')}
+              className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
+              info={t('trainingStudio.yue2.method.calibratedInfo', 'Experimental. Scales updates and the preset checkpoint interval by the dataset\'s audio minutes divided by 45, between 0.6 and 2 times. A checkpoint interval you enter stays as entered. Applies to new base-matched runs, including batches.')}
+            />
           </div>}
         </div>
       </div>
@@ -1325,7 +1336,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             onChange={value => set('base', value)}
             options={bases.filter(b => b.runnable).map(b => ({
               value: b.id,
-              label: `${b.convrot ? t('trainingStudio.yue2.method.baseConvrot', 'ConvRot int8') : `GGUF ${b.id}`} · ${formatDecimal((b.bytes / 1e9), 1)} GB`,
+              label: `${b.convrot ? `${t('trainingStudio.yue2.method.baseConvrot', 'ConvRot int8')}${b.id === 'convrot' ? '' : ` ${b.id.replace(/-convrot$/, '')}`}` : `GGUF ${b.id}`} ·${formatDecimal((b.bytes / 1e9), 1)} GB`,
             }))}
           />
         </label>
@@ -1724,7 +1735,14 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             !busy && form.preview.arScale !== LADDER_PREVIEW.arScale
               ? () => setForm(previous => ({ ...previous, preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, arScale: LADDER_PREVIEW.arScale } }))
               : undefined)}
-          <label className="flex flex-col gap-1 md:col-span-2">
+          {!batchDraft?.length && <Yue2PreviewTrackPicker datasetId={datasetId} className="md:col-span-2"
+            value={form.preview.previewSampleId ?? ''}
+            defaultLabel={t('trainingStudio.yue2.method.previewTrackAuto', 'Automatic (first sung track)')}
+            disabled={busy || !!form.resume}
+            onChange={previewSampleId => setForm(previous => ({ ...previous,
+              preview: { ...defaultPreview(previous.saveEvery), ...previous.preview, previewSampleId: previewSampleId || undefined },
+            }))} />}
+          {!form.preview.previewSampleId && <label className="flex flex-col gap-1 md:col-span-2">
             <ParamLabel label={t('trainingStudio.yue2.method.previewLyrics', 'Preview lyrics')}
               className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider"
               info={t('trainingStudio.yue2.method.previewLyricsInfo', 'Lyric Studio generation: the newest lyrics generated for this dataset\'s artist in Lyric Studio, so each rung sings a song it never trained on. Falls back to the dataset\'s lyrics when there are none. Dataset lyrics: the first sung track\'s own lyrics. Either way the caption comes from the dataset, because that is what training saw, and every rung of a run uses the same words.')}
@@ -1742,8 +1760,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
               ]}
               className="w-full"
             />
-          </label>
-          <p className="text-[11px] text-zinc-500 md:col-span-2">{t('trainingStudio.yue2.method.previewSongHint', 'The caption comes from the first sung track in this dataset. Caption and lyrics overrides below replace either choice.')}</p>
+          </label>}
           <Toggle
             accent="amber"
             size="sm"
@@ -1890,7 +1907,7 @@ export const Yue2AitkTrainCard: React.FC<{ datasetId: string; legacyManifest?: s
             options={[...aitkRuns].sort(byNumber(x => x.createdAt, 'desc')).map(r => ({ value: r.jobId,
               label: `${formatDateTime(r.createdAt)} · ${r.live ? t('trainingStudio.yue2.method.ladderLive', 'training') : r.status} · ${r.checkpoints.filter(c => c.arPath && c.narPath).length} ${t('trainingStudio.yue2.method.ladderRungs', 'rungs')}${r.origin ? ` · ${r.origin.worker}` : ''}` }))} />
         </div>}
-        {(ladderRunRec.jobId !== job?.id || !stepHistory.length) && !!gateHistory.data?.steps.length && <Yue2SplitChart points={gateHistory.data.steps} evals={gateHistory.data.readings} gateFrozenAt={gateHistory.data.frozenAt} options={ladderRunRec.options} />}
+        {(ladderRunRec.jobId !== chartRunId || !stepHistory.length) && !!gateHistory.data?.steps.length && <Yue2SplitChart points={gateHistory.data.steps} evals={gateHistory.data.readings} gateFrozenAt={gateHistory.data.frozenAt} options={ladderRunRec.options} />}
         {!ladderRunRec.checkpoints.some(c => c.arPath && c.narPath) && <p className="mt-2 text-xs text-zinc-500">{t('trainingStudio.yue2.method.emptyLadder', 'No complete checkpoints yet. Rungs appear here as they are saved.')}</p>}
         <p className="mt-1 text-[11px] text-zinc-500">{t('trainingStudio.yue2.method.ladderHint', 'Every saved checkpoint is a rung. Previews render while the run trains: by default one 300 s draft take of the dataset\'s first sung track per rung, on the same seed every rung, so the rungs sing roughly the same song and what changes between them is the training; compare rungs on it. Takes per checkpoint adds more, each on a new random seed: a song no other rung made, which shows how the checkpoint does on a fresh draw and catches failures the fixed seed happens to miss. A rung with no previews yet says so, and Render adds takes. Score likeness and corruption 1-5, then press Use this rung on your pick: it becomes the dataset\'s adapter and you can clean up the rest. Scores also feed the Review page and "Finish scored" for batches.')}</p>
         <Yue2LadderReview datasetId={datasetId} datasetName={datasets.find(d => d.id === datasetId)?.name} run={ladderRunRec} previews={jointPreviews}

@@ -442,6 +442,7 @@ are reported, not ignored.
 | `reuse_ar` | false | Reuse the previous planner output when every planner input matches |
 | `forced_frame_hiddens_file`, `save_frame_hiddens`, `frame_hiddens_save_path` | | Load or save the planner output as a `.mm3hiddens` file |
 | `forced_semantic`, `forced_acoustic` | | Replay captured codes; `forced_acoustic` has 7 entries per semantic entry. `forced_semantic` alone pins content and samples the acoustic codes from the caption. A `-1` entry is a free frame. Both arrays with no bias and no free frame replay in one teacher-forced pass instead of the frame loop (`MM3_FORCED_REPLAY=0` forces the loop) |
+| `forced_continue` | false | With `forced_semantic`: after the last pinned code (a code `>= 0`; trailing `-1` frames count as free) the LM samples freely with EOS allowed, up to `duration`, instead of stopping at the end of the array. Semantic-only or both arrays, single take. Refused when `duration` (or the LM context) leaves no free frame after the last pinned code. Absent or false = the forced length, unchanged |
 | `lm_force_bias` | absent | Semantic-only soft forcing, 0 to 1000: adds this to the forced code's guided logit and samples instead of pinning. Absent = hard pin. With a bias or a `-1` frame, `forced_acoustic` is refused |
 | `lm_guide_file`, `lm_guide_scale`, `lm_guide_k`, `lm_guide_outside`, `lm_guide_gate_file`, `lm_guide_trace_file` | absent, 0.5, 0, 0 | Source guide: a Y2GD file from `ace-train mm3-codes`/`mm3-launder --guide-k N` (top N encoder codes and log-softmax per frame). Each draw mixes `(1 - scale) * p_LM + scale * p_encoder` over the candidates (`yue2_guide_apply`). `lm_guide_k` 0 uses every candidate in the file; `lm_guide_outside` at -100 or below allows candidates only. The gate file is raw f32, one scale multiplier per frame. The trace file receives per-frame JSON (rank of the drawn code, overlap, LM mass on the candidates, gap, surprise). Length = guide frames, EOS masked. Exclusive with `forced_semantic` and `forced_frame_hiddens_file`. Scale 1 with k 1 reproduces the hard pin exactly |
 | `lm_depth_greedy`, `lm_state_fix` | false, 0 | Probes on guided frames, read only with `lm_guide_file`. `lm_depth_greedy` takes argmax acoustic codes. `lm_state_fix` moves the conditional hidden row until the drawn code is in its top 10: 1 = depth decoder input, 2 = emitted stream 0, 3 = both. The LM's KV cache never sees the moved row, but under 1 or 3 the acoustic codes it produces are fed back |
@@ -545,7 +546,9 @@ its own backend instance (`yue2-job.h`, the NAR lane) once the AR half has compo
 sealed the song, so the work thread can compose the next request meanwhile. The job's phase
 reads `nar` from the handoff. The lane is skipped, and the render runs inline, when
 `YUE2_NO_OVERLAP` is set, under ConvRot, with a Lua NAR solver or scheduler, or with less
-than `YUE2_OVERLAP_MIN_FREE_GB` (default 4) of free VRAM. Warm, unload and select-model wait
+than `YUE2_OVERLAP_MIN_FREE_GB` (default 4) of free VRAM. `GET /job` reports the choice as
+`nar_render` (`lane` or `inline`), and the server hands its GPU lane to the next YuE2 job only
+on `lane`. Warm, unload and select-model wait
 for a render in flight before touching weights.
 
 ### MM3 latent refiner request (`POST /mm3/refine`)
@@ -966,7 +969,11 @@ GET  /job?id=N                   Status: {"status", "phase", "phase_step",
                                  or cancelled. songs_done is a YuE2 batch's bit
                                  mask of songs that finished the running stage,
                                  0 otherwise. YuE2 jobs add end_reason,
-                                 stage_end_reasons, tracks and abc.
+                                 stage_end_reasons, tracks and abc, and once
+                                 composing ends nar_render: lane (the render
+                                 runs on the NAR lane and the next job may
+                                 compose) or inline (the render holds the
+                                 worker).
 GET  /job?id=N&result=1          Result. /lm and /understand: JSON array of
                                  AceRequest. /synth: one audio file, or
                                  multipart/mixed for a batch; the first track's
@@ -1077,6 +1084,10 @@ POST /mm3/voc-decode, /mm3/dit-forward, /mm3/flow-sample, /mm3/depth-frame,
                                  "caption" + "lyrics" (assembled like training)
                                  and "eos_trace": true (per-iteration EOS and
                                  emitted-code statistics for every take).
+                                 With eos_trace, "eos_watch": [codes] adds
+                                 watch_p to each take's trace: per iteration,
+                                 the raw conditional probability summed over
+                                 those semantic codes (repeats count once).
 
 GET  /yue2/props                 YuE2 files, config, what is loaded.
 POST /yue2/warm, /yue2/unload    Load or free YuE2 weights.
@@ -1323,6 +1334,41 @@ LoRA (`MM3TrainArgs.dora`). It takes the same `--cache`, `--models` and `--out`
 arguments as LoRA and needs the outputs of both `mm3-preprocess` and
 `mm3-condition`. This trainer is CLI-only: it is not an app training job or a DiT
 adapter capability.
+
+`ace-train train-dit` pauses for checkpoint previews (`train/dit-pause.h`):
+
+| Flag | Effect |
+|---|---|
+| `--pause-at <step>` | At the first optimizer-window boundary at or past the step, write the current weights to `<out>/checkpoints/step-N` (the same exporter as the run's adapter), the full state to `<out>/pause-state.bin`, print `{"type":"pause","step":N,"path":…,"state":…}` and exit 3. |
+| `--resume-state <file>` | Continue a paused run exactly: parameters and optimizer moments by name, the five RNG streams, the epoch position and history, and the paused run's resolved crop, depth, batch and segment plan (the fit is checked again; a lower-VRAM card refuses). Refuses `--overwrite`. |
+| `--checkpoint-every <n>` | Write `<out>/checkpoints/step-N` every n steps and keep training; prints `{"type":"checkpoint","step":N,"path":…}`. |
+| `--params-file <json>` / `--params-rev <n>` | Re-read `{rev, pause_at, checkpoint_every}` between windows; only a `rev` above `--params-rev` applies. |
+
+A run paused and resumed at any window matches the uninterrupted run step for step
+(losses, gradient norms, learning rates and the final adapter bytes) for LoRA and
+LoKr under AdamW, Muon and Prodigy.
+
+`ace-train flash-lm-train` trains an ACE Music Flash LM LoRA on songs rendered by
+`flash-corpus` (`manifest.jsonl` plus `tokens/<id>.npy`). CLI only, CUDA or any
+backend that passes its `supports_op` probe; there is no resume.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--lm <lm.gguf>` | required | Flash LM; also the tokenizer |
+| `--corpus <dir>` | required | `flash-corpus` output folder |
+| `--out <dir>` | required | Must be empty or new. Gets `songs.json` (train and held-out ids), `train_log.jsonl` and `adapter-stepNNNNNN.safetensors` |
+| `--match <text>` | all songs | Keep songs whose caption contains the text |
+| `--holdout <n>` | 3 | The last n matching songs by id stay out of training |
+| `--rank`, `--alpha` | 16, 16 | LoRA rank and alpha; the adapter's scale is alpha / rank |
+| `--lr`, `--wd`, `--warmup` | 1e-4, 0, 50 | AdamW rate, weight decay, linear warm-up steps |
+| `--steps`, `--save-every` | 2000, 250 | Optimizer steps (one window each) and the adapter save interval |
+| `--window`, `--chunk` | 512, 1024 | Trained tokens per step; prefix tokens per forward-only chunk |
+| `--depth` | 2 | Core loop visits, as the songs were rendered |
+| `--seed` | 1 | Song, offset and A-initialisation draws |
+
+An adapter file holds `blk.<block>.<tensor>.lora_a` (r, in) and `.lora_b` (out, r)
+in F32 plus `lora.scale`. `flash-corpus` prompt lines take optional `lora` (path)
+and `lora_scale` (multiplier, default 1) fields to render with it.
 
 ## Stable Audio 3 training CLI
 

@@ -340,6 +340,8 @@ enum class JobPhase : int {
     LOADING_REFINER    = 18,
     REFINE_CONDITION   = 19,
     REFINE_BRIDGE      = 20,
+    FLASH_SCORE        = 21,
+    FLASH_MUSIC        = 22,
 };
 
 static const char * job_phase_str(JobPhase p) {
@@ -365,6 +367,8 @@ static const char * job_phase_str(JobPhase p) {
         case JobPhase::LOADING_REFINER:    return "loading_refiner";
         case JobPhase::REFINE_CONDITION:   return "refine_condition";
         case JobPhase::REFINE_BRIDGE:      return "refine_bridge";
+        case JobPhase::FLASH_SCORE:        return "score";
+        case JobPhase::FLASH_MUSIC:        return "music";
     }
     return "unknown";
 }
@@ -395,6 +399,7 @@ struct Job {
     // JSON once the job is done. Empty for every other family and for a
     // cot=off render (no plan stage).
     std::string       result_abc;
+    std::string       result_flash_plan; // serialized plan metadata, published on completion
     // YuE2 batches (docs/plans/yue2/30-upstream-backports.md #6): one entry
     // per track of a multipart result, song-major, as a pre-built JSON array
     // string — [{"song":0,"variation":0,"seed":..,"noise_seed":..,
@@ -418,6 +423,11 @@ struct Job {
     std::atomic<uint32_t> songs_done{ 0 };
     // YuE2 batches: bit b set = song b left the batch (POST /job?drop_songs=).
     std::atomic<uint32_t> songs_dropped{ 0 };
+    // YuE2: where the render half runs, set once composing ends: 1 = the NAR
+    // lane (the work thread is free for the next job), 2 = inline on the work
+    // thread. 0 = not decided yet, and every other family. Emitted as
+    // "nar_render" so the server hands its GPU lane over only for a lane render.
+    std::atomic<int>      nar_render{ 0 };
 
     // memory ordering contract: result_body and result_mime are written
     // before status is stored (seq_cst). the client loads status (seq_cst)
@@ -526,6 +536,7 @@ static const char * job_status_str(int s) {
 // site is yue2_register_routes(svr, models_dir) next to mm3_register_routes().
 // Checked by verify-hooks.ps1.
 #include "yue2/yue2-server.h"
+#include "flash/flash-server.h"
 
 // HOT-STEP: HeartMuLa backend (engine/src/heartmula/). Same posture as yue2-server.h:
 // it needs the job system above, and reclaims idle MM3/YuE2 weights through their
@@ -3174,6 +3185,7 @@ static void handle_props(const httplib::Request &, httplib::Response & res) {
     add_names(models, "embedding", g_registry.text_enc);
     add_names(models, "dit", g_registry.dit);
     add_names(models, "vae", g_registry.vae);
+    add_names(models, "flash", g_registry.flash);
 
     // adapters: available adapter names
     yyjson_mut_val * adapters_arr = yyjson_mut_arr(doc);
@@ -3388,7 +3400,12 @@ int main(int argc, char ** argv) {
 
     // scan models directory (reads GGUF metadata only)
     fprintf(stderr, "[Server] Scanning models in %s\n", models_dir);
-    if (!registry_scan(&g_registry, models_dir)) {
+    const bool root_models = registry_scan(&g_registry, models_dir);
+    const std::string flash_dir = std::string(models_dir) + REGISTRY_SEP + "flash";
+    ModelRegistry flash_registry;
+    registry_scan(&flash_registry, flash_dir.c_str());
+    g_registry.flash.insert(g_registry.flash.end(), flash_registry.flash.begin(), flash_registry.flash.end());
+    if (!root_models && g_registry.flash.empty()) {
         // HOT-STEP: an MM3-only install (mm3-*.gguf in <models>/mm3/ or the
         // root) has nothing the ACE registry recognizes, but the server must
         // still boot to serve /mm3/*. Exiting here left the Node tier with a
@@ -3664,6 +3681,7 @@ int main(int argc, char ** argv) {
     // routes above for progress/result/cancel — no /yue2/job route exists).
     // No-op (routes report available:false) when no YuE2 weights are present.
     yue2_register_routes(svr, models_dir);
+    flash::register_routes(svr);
 
     // HOT-STEP: HeartMuLa backend, /heartmula/* (engine/docs/HEARTMULA_CONTRACT.md).
     // Progress, result and cancel ride the shared /job routes like YuE2.
@@ -3680,26 +3698,17 @@ int main(int argc, char ** argv) {
         return b + (y.owns_lock() ? yue2_vram_bytes(g_yue2) : 0);
     };
 
-    // HOT-STEP: GET /vram — GPU memory usage (CUDA only)
+    // HOT-STEP: GET /vram — GPU memory usage (CUDA and ROCm; zeros elsewhere)
     svr.Get("/vram", [](const httplib::Request &, httplib::Response & res) {
-#ifdef GGML_USE_CUDA
         size_t free_bytes = 0, total_bytes = 0;
-        cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes);
-        if (err != cudaSuccess) {
-            json_error(res, 500, cudaGetErrorString(err));
-            return;
-        }
-        size_t used_bytes = total_bytes - free_bytes;
+        backend_gpu_memory(&free_bytes, &total_bytes);  // zeros when not measurable
         char buf[256];
         snprintf(buf, sizeof(buf),
                  "{\"used_mb\":%.0f,\"total_mb\":%.0f,\"free_mb\":%.0f}",
-                 (double) used_bytes / (1024.0 * 1024.0),
+                 (double) (total_bytes - free_bytes) / (1024.0 * 1024.0),
                  (double) total_bytes / (1024.0 * 1024.0),
                  (double) free_bytes / (1024.0 * 1024.0));
         res.set_content(buf, "application/json");
-#else
-        res.set_content("{\"used_mb\":0,\"total_mb\":0,\"free_mb\":0}", "application/json");
-#endif
     });
 
     // List currently-resident GPU modules (manual-unload UI).
@@ -3829,8 +3838,12 @@ int main(int argc, char ** argv) {
         // get only the phase fields above). Read only meaningful
         // once status != running, same convention as result_body/result_mime.
         std::string body = phase_buf;
+        if (const int nr = job->nar_render.load()) {
+            body.pop_back();
+            body += nr == 1 ? ",\"nar_render\":\"lane\"}" : ",\"nar_render\":\"inline\"}";
+        }
         if (!job->result_end_reason.empty() || !job->result_stage_end_reasons.empty() || !job->result_abc.empty() ||
-            !job->result_tracks.empty()) {
+            !job->result_tracks.empty() || !job->result_flash_plan.empty()) {
             body.pop_back();  // drop the closing '}'
             if (!job->result_end_reason.empty()) {
                 body += ",\"end_reason\":\"" + job->result_end_reason + "\"";
@@ -3840,6 +3853,9 @@ int main(int argc, char ** argv) {
             }
             if (!job->result_tracks.empty()) {
                 body += ",\"tracks\":" + job->result_tracks;
+            }
+            if (!job->result_flash_plan.empty()) {
+                body += ",\"flash_plan\":" + job->result_flash_plan;
             }
             if (!job->result_abc.empty()) {
                 // ABC is free text (quotes, backslashes, newlines) — let
@@ -4169,10 +4185,12 @@ int main(int argc, char ** argv) {
                 std::string entry = csv.substr(pos, comma - pos);
                 pos = comma + 1;
                 if (entry.empty()) continue;
-                size_t colon = entry.rfind(':');
+                // name[:scale[:attn:mlp]] (sa3-dit-ggml.h)
+                size_t colon = entry.find(':');
                 std::string name  = (colon == std::string::npos) ? entry : entry.substr(0, colon);
-                float       scale = (colon == std::string::npos) ? 1.0f
-                                    : strtof(entry.c_str() + colon + 1, nullptr);
+                Sa3AdapterSpec sp;
+                sa3_adapter_parse_scales(colon == std::string::npos ? nullptr : entry.c_str() + colon + 1, sp);
+                const float scale = sp.scale;
                 // Name sanitation: bare filename stem only (no path traversal)
                 if (name.empty() || name.find('/') != std::string::npos ||
                     name.find('\\') != std::string::npos || name.find("..") != std::string::npos) {
@@ -4186,8 +4204,9 @@ int main(int argc, char ** argv) {
                     return;
                 }
                 adapter_specs.push_back({ path, scale });
+                sp.path = path;
                 if (!adapter_sig.empty()) adapter_sig += ";";
-                adapter_sig += path + "=" + std::to_string(scale);
+                adapter_sig += sa3_adapter_sig_entry(sp);
             }
             if (!adapter_specs.empty()) {
                 if (!have_gguf) {
@@ -4700,10 +4719,12 @@ int main(int argc, char ** argv) {
                 std::string entry = csv.substr(pos, comma - pos);
                 pos = comma + 1;
                 if (entry.empty()) continue;
-                size_t colon = entry.rfind(':');
+                // name[:scale[:attn:mlp]] (sa3-dit-ggml.h)
+                size_t colon = entry.find(':');
                 std::string name  = (colon == std::string::npos) ? entry : entry.substr(0, colon);
-                float       scale = (colon == std::string::npos) ? 1.0f
-                                    : strtof(entry.c_str() + colon + 1, nullptr);
+                Sa3AdapterSpec sp;
+                sa3_adapter_parse_scales(colon == std::string::npos ? nullptr : entry.c_str() + colon + 1, sp);
+                const float scale = sp.scale;
                 if (name.empty() || name.find('/') != std::string::npos ||
                     name.find('\\') != std::string::npos || name.find("..") != std::string::npos) {
                     json_error(res, 400, "Invalid adapter name");
@@ -4716,8 +4737,9 @@ int main(int argc, char ** argv) {
                     return;
                 }
                 adapter_specs.push_back({ path, scale });
+                sp.path = path;
                 if (!adapter_sig.empty()) adapter_sig += ";";
-                adapter_sig += path + "=" + std::to_string(scale);
+                adapter_sig += sa3_adapter_sig_entry(sp);
             }
             if (!adapter_specs.empty()) {
                 if (!have_gguf) {

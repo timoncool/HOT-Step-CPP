@@ -166,6 +166,7 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
     yue2_json_add_file(doc, files, "vae_legacy", g_yue2.vae_file[YUE2_VAE_LEGACY]);
     yue2_json_add_file(doc, files, "vae_dec2x", g_yue2.vae_file[YUE2_VAE_DEC2X]);
     yue2_json_add_file(doc, files, "vae_rs_x3", g_yue2.vae_file[YUE2_VAE_RS_X3]);
+    yue2_json_add_file(doc, files, "vae_rs_x3_v2", g_yue2.vae_file[YUE2_VAE_RS_X3_V2]);
 
     // Quant catalogue — what the UI's LM quant picker is built from. Mirrors
     // minimax/mm3-server.h's own "variants" block (add_role), scoped to just
@@ -192,7 +193,7 @@ static void yue2_handle_props(const httplib::Request &, httplib::Response & res)
                 selected = v.type;
             }
         }
-        if (g_yue2.lm_type_want == "convrot" && g_yue2.convrot_probe_ok) selected = "convrot";
+        if (yue2_is_convrot_type(g_yue2.lm_type_want) && g_yue2.convrot_probe_ok) selected = g_yue2.lm_type_want;
         yyjson_mut_obj_add_strcpy(doc, lm_v, "selected", selected.c_str());
         yyjson_mut_obj_add_strcpy(doc, lm_v, "requested", g_yue2.lm_type_want.c_str());
     }

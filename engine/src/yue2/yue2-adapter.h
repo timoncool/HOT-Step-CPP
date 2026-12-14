@@ -172,6 +172,7 @@
 #include "weight-source.h"
 #include "yue2-lm-name.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -1331,6 +1332,19 @@ static int yue2_adapter_merge_st(WeightCtx *                 wctx,
     // than dividing by zero.
     const int n_blocks = (int) gf_get_u32(gf, "yue2.block_count");
 
+    // A shallower adapter would merge too, onto the first layers of a deeper
+    // model (a 28-layer 3B adapter on the 38-layer 4.6B), and layer N of one
+    // is not layer N of the other. Same rule as the ConvRot path.
+    int depth = 0;
+    for (const auto & kv : targets) depth = std::max(depth, kv.second.block + 1);
+    if (n_blocks > 0 && depth > 0 && depth != n_blocks) {
+        if (err_out) {
+            *err_out = "adapter covers " + std::to_string(depth) + " layers but this YuE2 LM has " +
+                       std::to_string(n_blocks) + ": it was trained on a model of another size";
+        }
+        return -1;
+    }
+
     for (const auto & kv : targets) {
         const std::string &    gguf_name = kv.first;
         const Yue2LoraFactor & f         = kv.second;
@@ -1830,17 +1844,13 @@ static bool yue2_adapter_rebase_targets(const std::string & path, const Yue2LmAd
 }
 
 // W <- W + beta (S - W) for each named tensor staged in `wctx`, S read from the
-// GGUF at `home`. Call it before any merge into `wctx`, while the staged source
-// of every name is still gf's own bytes. Names `wctx` does not stage (the other
-// half) are skipped. Returns the number nudged, or -1 with `err` set.
-static int yue2_rebase_nudge(WeightCtx * wctx, const GGUFModel & gf, const std::string & home,
+// GGUF `hg` (opened by the caller, named `home` in messages). Call it before any
+// merge into `wctx`, while the staged source of every name is still gf's own
+// bytes. Names `wctx` does not stage (the other half) are skipped. Returns the
+// number nudged, or -1 with `err` set.
+static int yue2_rebase_nudge(WeightCtx * wctx, const GGUFModel & gf, const GGUFModel & hg, const std::string & home,
                              const std::vector<std::string> & names, float beta, ggml_backend_t backend,
                              std::string * err) {
-    GGUFModel hg = {};
-    if (!gf_load(&hg, home.c_str())) {
-        *err = "cannot open the home model " + home;
-        return -1;
-    }
     std::unordered_map<const void *, size_t> pending_idx;
     for (size_t i = 0; i < wctx->pending.size(); i++) {
         pending_idx[wctx->pending[i].src] = i;
@@ -1855,7 +1865,6 @@ static int yue2_rebase_nudge(WeightCtx * wctx, const GGUFModel & gf, const std::
         ggml_tensor * ms = ggml_get_tensor(hg.meta, name.c_str());
         if (!ms || !ggml_are_same_shape(ms, mw) || ggml_n_dims(mw) != 2) {
             *err = home + " has no '" + name + "' shaped like the loaded LM's";
-            gf_close(&hg);
             return -1;
         }
         const void *       s  = gf_get_data(hg, name.c_str());
@@ -1888,11 +1897,9 @@ static int yue2_rebase_nudge(WeightCtx * wctx, const GGUFModel & gf, const std::
         if (!adapter_merge_on_backend(wctx, pending_idx, w, wt, ne0, ne1, /*ds=*/nullptr, beta, backend,
                                       name.c_str(), build, /*promote_f32=*/false)) {
             *err = name + ": re-base failed after " + std::to_string(n) + " tensor(s)";
-            gf_close(&hg);
             return -1;
         }
         n++;
     }
-    gf_close(&hg);
     return n;
 }

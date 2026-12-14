@@ -8,7 +8,7 @@ import { useQuery } from '@tanstack/react-query';
 import {
   Zap, Download, Tag, Loader2, Settings2,
   ChevronRight, Save,
-  Key, Database, Globe, Gauge, Bug, RefreshCw, Disc3, Image as ImageIcon
+  Key, Database, Globe, Gauge, Bug, RefreshCw, Disc3, Info, Image as ImageIcon
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { FALLBACK_LANGUAGE, SUPPORTED_LANGUAGES } from '../../i18n';
@@ -20,6 +20,7 @@ import { SKIN_KEY, themesFor } from '../../themes/registry';
 import { useEnvSettingsForm } from './useEnvSettingsForm';
 import { DataFolderPanel } from './DataFolderPanel';
 import { WorkspaceArchivePanel } from './WorkspaceArchivePanel';
+import { MetadataMeasurementSettings } from '../library/MeasureMetadataDialog';
 import { MidiSoundFontSettings } from './MidiSoundFontSettings';
 import { SettingsBackupPanel } from './SettingsBackupPanel';
 import { UpdatesPanel } from './UpdatesPanel';
@@ -133,7 +134,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setBrowseKey(null);
   };
 
-  type TabId = 'general' | 'environment' | 'ai' | 'storage' | 'performance' | 'updates' | 'report';
+  type TabId = 'general' | 'environment' | 'ai' | 'storage' | 'performance' | 'updates' | 'report' | 'about';
   const [activeTab, setActiveTab] = useState<TabId>('general');
 
   const tabs: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
@@ -144,6 +145,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     { id: 'performance', label: 'Performance', icon: <Gauge size={15} className="settings-tab-icon" /> },
     { id: 'updates', label: t('settings.tabs.updates', 'Updates'), icon: <RefreshCw size={15} className="settings-tab-icon" /> },
     { id: 'report',      label: t('settings.tabs.report', 'Report an issue'), icon: <Bug size={15} className="settings-tab-icon" /> },
+    { id: 'about', label: t('settings.tabs.about', 'About'), icon: <Info size={15} className="settings-tab-icon" /> },
   ];
 
   return (
@@ -660,6 +662,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       {/* ═══════════════ GENERAL TAB ═══════════════ */}
       {activeTab === 'general' && (
       <>
+      <div className="settings-section">
+        <div className="settings-section-header">
+          <Gauge size={16} className="settings-section-icon" />
+          <span className="settings-section-title">{t('metadata.measure', 'Measure BPM and key')}</span>
+        </div>
+        <MetadataMeasurementSettings />
+      </div>
+
       {/* Language Section */}
       <div className="settings-section">
         <div className="settings-section-header">
@@ -697,7 +707,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             onChange={(v) => {
               const html = document.documentElement;
               if (v) html.setAttribute('data-skin', v); else html.removeAttribute('data-skin');
-              try { if (v) localStorage.setItem(SKIN_KEY, v); else localStorage.removeItem(SKIN_KEY); } catch { /* storage blocked: this session only */ }
+              try { localStorage.setItem(SKIN_KEY, v || 'none'); } catch { /* storage blocked: this session only */ }
               setSkin(v);
             }}
             defaultValue=""
@@ -886,6 +896,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
       {activeTab === 'report' && <ReportIssuePanel />}
       {activeTab === 'updates' && <UpdatesPanel />}
+      {activeTab === 'about' && (
+        <section className="settings-section">
+          <div className="settings-section-header">
+            <Info size={16} className="settings-section-icon" />
+            <h2 className="settings-section-title">{t('settings.tabs.about', 'About')} HOT-Step</h2>
+          </div>
+          <div className="setting-row">
+            <div>
+              <p className="setting-label">ACE Music Flash</p>
+              <a className="text-sm underline" href="https://acemusic.ai" target="_blank" rel="noreferrer">ACE Music</a>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* ═══════════════ STORAGE & DATA TAB ═══════════════ */}
       {activeTab === 'storage' && (

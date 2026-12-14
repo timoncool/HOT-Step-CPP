@@ -7,7 +7,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'react-toastify';
-import { Zap, ListPlus, Sparkles } from 'lucide-react';
+import { Zap, ListPlus, Sparkles, Music2, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { usePersistedState } from '@/hooks/usePersistedState';
 import { useGlobalParamsStore } from '@/context/GlobalParamsContext';
@@ -23,7 +23,6 @@ import { LatentImport } from '@/components/shared/songs/LatentImport';
 import { CoverArtSubjectSection } from '@/components/shared/songs/CoverArtSubjectSection';
 import { AiGenerateModal, type AiGenerateResult } from './AiGenerateModal';
 import { Mm3ComposeButton } from './Mm3ComposeButton';
-import { TrainingDraftBar } from './TrainingDraftBar';
 import { applyCreateDraft, createContentParams, createYue2AdapterSelection, createYue2Replay, liveBackendRefusal, missingYue2AdapterFolder } from './createContent';
 import { useStudioDraftMirror } from '@/services/studioDraftMirror';
 import { StudioDraftPicker } from '@/components/shared/overlays/StudioDraftPicker';
@@ -78,6 +77,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
 
   // ── Content (per-song) ──
   const [caption, setCaption] = usePersistedState('hs-caption', '');
+  const [mm3Composition, setMm3Composition] = usePersistedState<{ brief: string; caption: string } | null>('hs-mm3Composition', null);
   const [lyrics, setLyrics] = usePersistedState('hs-lyrics', '');
   const [negativePrompt, setNegativePrompt] = usePersistedState('hs-negative-prompt', '');
   const [instrumental, setInstrumental] = usePersistedState('hs-instrumental', false);
@@ -125,6 +125,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     ? resolveMm3Caption({ bpm, caption_mm3: mm3Sources!.customCaption }, mm3Sources!.tracks, mm3Sources!)
     : null;
   const mm3CaptionLocked = !!mm3Resolved && mm3Resolved.mode !== 'custom';
+  const matchingMm3Composition = mm3Composition?.brief === caption && typeof mm3Composition.caption === 'string'
+    ? mm3Composition : null;
+  const composedCaption = mm3Mode && !mm3CaptionLocked ? matchingMm3Composition?.caption : undefined;
+  const effectiveCaption = composedCaption?.trim() ? composedCaption : caption;
 
   // The resolved caption IS the caption: the request path sends `caption`
   // unchanged, so nothing server-side needs to know a source was picked. Also
@@ -351,7 +355,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // The form and its caption choices, mirrored into this browser's server draft.
   const activeBackendId = useBackendStore(s => s.activeBackendId);
   const draft = useStudioDraftMirror('create', token, {
-    'hs-caption': caption, 'hs-lyrics': lyrics, 'hs-negative-prompt': negativePrompt, 'hs-instrumental': instrumental,
+    'hs-caption': caption, 'hs-mm3Composition': matchingMm3Composition,
+    'hs-lyrics': lyrics, 'hs-negative-prompt': negativePrompt, 'hs-instrumental': instrumental,
     'hs-lora-trigger': loraTrigger, 'hs-beat-intro': beatIntro, 'hs-intro-bars': introBars,
     'hs-title': title, 'hs-artist': artist, 'hs-subject': subject, 'hs-bpm': bpm, 'hs-keyScale': keyScale,
     'hs-timeSignature': timeSignature, 'hs-duration': duration, 'hs-vocalLanguage': vocalLanguage,
@@ -365,22 +370,28 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   const refuseDraft = useMemo(() => liveBackendRefusal(() => useBackendStore.getState().activeBackendId,
     id => useBackendStore.getState().backends.find(b => b.id === id)?.displayName ?? id), []);
   const applyDraft = useCallback((body: { fields: Record<string, unknown> }) => {
+    if (!Object.hasOwn(body.fields, 'hs-mm3Composition')) setMm3Composition(null);
     applyCreateDraft(body, writePersistedState);
     const selection = yue2Ds.datasetId ? body.fields[`hs-yue2CaptionSource:ds:${yue2Ds.datasetId}`] : undefined;
     if (selection && typeof selection === 'object') setYue2Selection(selection as Yue2CaptionSelection);
-  }, [yue2Ds.datasetId]);
+  }, [yue2Ds.datasetId, setMm3Composition]);
   const yue2PreviewScore = useGlobalParamsStore((s: any) => !!s.backendParams?.yue2PreviewScore);
   const yue2AbcSupplied = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2Abc === 'string' && !!s.backendParams.yue2Abc.trim());
   const [scorePreview, setScorePreview] = useState<{ open: boolean; params: Partial<GenerationParams> | null; data: Yue2ScorePreviewData | null; error: string | null }>(
     { open: false, params: null, data: null, error: null });
-  const planScore = useCallback(async (params: Partial<GenerationParams>, freshSeed: boolean) => {
+  // Minimised: the sheet is hidden but the plan stays until Continue, Retry or Cancel.
+  const [scoreMin, setScoreMin] = useState(false);
+  const planScore = useCallback(async (params: Partial<GenerationParams>, freshSeed: boolean, typedSeed?: number) => {
     if (!token) return;
+    setScoreMin(false);
     setScorePreview({ open: true, params, data: null, error: null });
     try {
       // The plan and the render must share a seed for the render to be
       // reproducible from the sheet the user approved. Retry asks for a new
       // draw; the first attempt honours the global seed control.
-      const seedParams = freshSeed
+      const seedParams = typedSeed !== undefined
+        ? { ...params, randomSeed: false, seed: typedSeed }
+        : freshSeed
         ? { ...params, randomSeed: true, seed: -1 }
         : { ...params, randomSeed: gpRandomSeed, seed: gpSeed };
       const data = await generateApi.yue2Plan(seedParams);
@@ -527,22 +538,24 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   // YuE2 hides auto-expand, the LoRA trigger and Beat I/O (its adapters
   // carry their trigger), so stored values must not ride along unseen.
   const yue2Ui = activeBackendId === YUE2_BACKEND_ID;
+  const coreCaps = useBackendStore(s => s.capabilities[s.activeBackendId]?.core);
+  const vocalsAvailable = coreCaps?.vocals !== false;
   const compose = yue2Ui || activeBackendId === 'heartmula'
     ? { autoExpand: false, loraTrigger: '', beatIntro: false, introBars }
-    : { autoExpand, loraTrigger, beatIntro, introBars };
+    : { autoExpand, loraTrigger: coreCaps?.loraTrigger === false ? '' : loraTrigger, beatIntro, introBars };
 
   /** The content params a render would send, as Generate assembles them. */
   const assembleParams = () => {
     // Wildcard auto-expand: reproducible from the DiT seed when it's locked,
     // fresh randomness when the seed is random anyway
     const wcSeed = gpRandomSeed ? randomWildcardSeed() : Number(gpSeed);
-    const resolvedCaption = compose.autoExpand && hasWildcards(caption)
-      ? expandWildcards(caption, wcSeed, 0) : caption;
+    const resolvedCaption = compose.autoExpand && hasWildcards(effectiveCaption)
+      ? expandWildcards(effectiveCaption, wcSeed, 0) : effectiveCaption;
     const resolvedLyrics = compose.autoExpand && hasWildcards(lyrics)
       ? expandWildcards(lyrics, wcSeed, 0) : lyrics;
 
     const params = createContentParams({
-      caption, lyrics, negativePrompt, instrumental, loraTrigger: compose.loraTrigger, beatIntro: compose.beatIntro, introBars,
+      caption: effectiveCaption, lyrics, negativePrompt, instrumental, loraTrigger: compose.loraTrigger, beatIntro: compose.beatIntro, introBars,
       title, artist, subject, bpm, keyScale, timeSignature, duration, vocalLanguage, sourceLatentUrl, yue2Continuation: continuation,
     }, { mm3Mode, yue2Active: activeBackendId === YUE2_BACKEND_ID,
       durationMax: useBackendStore.getState().capabilities[activeBackendId]?.core.duration.max,
@@ -562,9 +575,9 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
     onGenerate(params, createIntent(params));
   };
 
-  const createIntent = (legacyParams: Partial<GenerationParams>): CreateIntent => ({
+  const createIntent = (legacyParams: Partial<GenerationParams>, intentLyrics = lyrics): CreateIntent => ({
     kind: 'create',
-    params: { ...legacyParams, caption, lyrics },
+    params: { ...legacyParams, caption: effectiveCaption, lyrics: intentLyrics },
     compose,
     ...(mm3SourcesActive ? { captionSource: {
       engine: 'minimax-m3' as const,
@@ -683,7 +696,6 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
 
   return (
     <div className="h-full min-w-0 flex flex-col bg-zinc-50 dark:bg-suno">
-      <TrainingDraftBar />
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-zinc-200 dark:border-white/5">
         <h2 className="text-lg font-bold text-zinc-900 dark:text-white">{t('createPanel.title')}</h2>
@@ -707,7 +719,10 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
         onScroll={(e) => { if (e.currentTarget.scrollLeft !== 0) e.currentTarget.scrollLeft = 0; }}
       >
         <ContentSection
-          caption={caption} onCaptionChange={setCaption}
+          caption={caption} onCaptionChange={value => {
+            setCaption(value);
+            setMm3Composition(null);
+          }}
           lyrics={lyrics} onLyricsChange={setLyrics}
           instrumental={instrumental} onInstrumentalChange={setInstrumental}
           title={title} onTitleChange={setTitle}
@@ -785,15 +800,15 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
             The Dataset row is always reachable in YuE2 mode, even before any
             dataset is chosen, so switching backends never hides the control
             below the fold the way #163 did for the caption source itself. */}
-        {/* MM3 only: turn the plain-English caption into a Structured Caption.
-            Hidden while a dataset caption is locked in — composing would only
-            overwrite a box the user cannot edit. */}
+        {/* A locked dataset caption takes precedence over the composer. */}
         {mm3Mode && !mm3CaptionLocked && (
           <div className="pt-2">
             <Mm3ComposeButton
+              key={caption}
               brief={caption}
               controls={{ bpm, keyScale, timeSignature, duration, vocalLanguage, vocalGender }}
-              onComposed={setCaption}
+              composedCaption={composedCaption}
+              onComposed={value => setMm3Composition(value === null ? null : { brief: caption, caption: value })}
             />
           </div>
         )}
@@ -827,13 +842,22 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       {/* Generate button */}
       {yue2Ui && <div className="px-4 pb-3"><Yue2Continuation value={continuation} onChange={setContinuation} /></div>}
       <div className="px-4 py-3 border-t border-zinc-200 dark:border-white/5 space-y-2">
+        {scorePreview.open && scoreMin && (
+          <button onClick={() => setScoreMin(false)}
+            className="w-full flex items-center justify-center gap-2 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10">
+            {scorePreview.data ? <Music2 size={12} /> : <Loader2 size={12} className="animate-spin" />}
+            {scorePreview.error ? t('createPanel.yue2ScoreChipError', 'Lead sheet failed — reopen')
+              : scorePreview.data ? t('createPanel.yue2ScoreChipReady', 'Lead sheet ready — reopen')
+              : t('createPanel.yue2ScoreChipPlanning', 'Planning the lead sheet…')}
+          </button>
+        )}
         <button
           className="w-full flex items-center justify-center gap-2 py-3 rounded-xl font-semibold text-sm transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 hover:shadow-lg hover:shadow-pink-500/20 text-white"
           onClick={handleGenerate}
           disabled={yue2Ui ? !!continuation && (!continuation.sourceAudioUrl || !Number.isFinite(continuation.start)
             || !Number.isFinite(continuation.end) || continuation.start < 0 || continuation.end <= continuation.start
             || continuation.end - continuation.start > 30 || Math.floor(continuation.end * 25) <= Math.floor(continuation.start * 25))
-            : !caption.trim() && !lyrics.trim() && !instrumental}
+            : !caption.trim() && (!vocalsAvailable || (!lyrics.trim() && !instrumental))}
         >
           {activeJobCount > 0 ? (
             <>
@@ -865,17 +889,24 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       {/* YuE2 lead-sheet preview: continue renders the approved score with
           its seed pinned; retry plans again with a fresh seed. */}
       <Yue2ScorePreviewModal
-        open={scorePreview.open}
+        open={scorePreview.open && !scoreMin}
         data={scorePreview.data}
         error={scorePreview.error}
-        onCancel={() => setScorePreview({ open: false, params: null, data: null, error: null })}
-        onRetry={() => { if (scorePreview.params) void planScore(scorePreview.params, true); }}
+        onAbcChange={abc => setScorePreview(prev => (prev.data ? { ...prev, data: { ...prev.data, abc } } : prev))}
+        lyrics={scorePreview.params?.lyrics ?? ''}
+        onLyricsChange={lyrics => setScorePreview(prev => (prev.params ? { ...prev, params: { ...prev.params, lyrics } } : prev))}
+        onMinimize={() => setScoreMin(true)}
+        onCancel={() => { setScoreMin(false); setScorePreview({ open: false, params: null, data: null, error: null }); }}
+        onRetry={seed => { if (scorePreview.params) void planScore(scorePreview.params, true, seed); }}
         onContinue={() => {
           const { params, data } = scorePreview;
+          setScoreMin(false);
           setScorePreview({ open: false, params: null, data: null, error: null });
           if (!params || !data) return;
           const approved = { ...params, yue2Abc: data.abc, seed: data.seed, randomSeed: false } as Partial<GenerationParams>;
-          onGenerate(approved, createIntent(approved));
+          const approvedLyrics = params.lyrics ?? '';
+          setLyrics(approvedLyrics);
+          onGenerate(approved, createIntent(approved, approvedLyrics));
         }}
       />
     </div>

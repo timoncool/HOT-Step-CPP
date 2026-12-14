@@ -9,6 +9,30 @@ import * as db from '../../db/lireekDb.js';
 import * as llmService from '../../services/lireek/llmService.js';
 import * as profilerService from '../../services/lireek/profilerService.js';
 import { computeAlbumEnrichment } from '../../services/lireek/prompts.js';
+import type { LLMProvider } from '../../services/lireek/llm/base.js';
+
+export function hasExcessiveLineReuse(original: string, reply: string): boolean {
+  const lines = (s: string) => s.split('\n').map(line => line.trim()).filter(Boolean);
+  const originalLines = lines(original);
+  const remaining = lines(reply);
+  let reused = 0;
+  for (const line of originalLines) {
+    const index = remaining.indexOf(line);
+    if (index !== -1) { reused++; remaining.splice(index, 1); }
+  }
+  return originalLines.length > 0 && reused > originalLines.length / 2;
+}
+
+export async function regenerateSection(provider: Pick<LLMProvider, 'call'>, prompt: string, original: string, model?: string): Promise<string> {
+  const system = 'Rewrite one section of a song with entirely new lines. Keep its role, line count and the song theme. Do not reuse the original lines. Reply with the new lines only: no section tag, commentary or code fences.';
+  const clean = (raw: string) => llmService.stripThinkingBlocks(raw).replace(/^```\w*\s*/, '').replace(/\s*```$/, '')
+    .split('\n').filter(l => !/^\[[^\]]+\]\s*$/.test(l.trim())).join('\n').trim();
+  let text = clean(await provider.call(system, prompt, model, undefined, { noThink: true, temperature: 0.7 }));
+  if (text && hasExcessiveLineReuse(original, text)) {
+    text = clean(await provider.call(system, prompt, model, undefined, { noThink: true, temperature: 1 }));
+  }
+  return text;
+}
 
 /**
  * Build CallOptions for a generation request.
@@ -352,6 +376,36 @@ export function registerLlmRoutes(router: Router): void {
       } else {
         res.json(refined);
       }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Rewrites one section of a saved song. Returns the new body only; the caller
+  // splices it in, so every other section stays byte-identical.
+  router.post('/generations/:id/regenerate-section', async (req: Request, res: Response) => {
+    try {
+      const existing = db.getGeneration(intParam(req, 'id'));
+      if (!existing) return res.status(404).json({ error: 'Generation not found' });
+      const { provider_name, model, tag = '', body = '', lyrics = existing.lyrics } = req.body ?? {};
+      if (!provider_name) return res.status(400).json({ error: 'Select a model first' });
+      const profile = db.getProfile(existing.profile_id);
+      const lyricsSet = profile ? db.getLyricsSet(profile.lyrics_set_id) : null;
+      const artist = lyricsSet ? db.getArtist(lyricsSet.artist_id) : undefined;
+      const provider = llmService.getProvider(provider_name);
+      const text = await regenerateSection(provider,
+        `Song: "${existing.title}" in the style of ${artist?.name || 'the artist'}.
+
+Full lyrics for context:
+${lyrics}
+
+Rewrite only this section: ${tag || '(untagged opening)'}
+Current lines:
+${body}`,
+        body, model,
+      );
+      if (!text) return res.status(502).json({ error: 'The lyric model returned no lines. Try again.' });
+      res.json({ body: text });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }

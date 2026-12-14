@@ -45,7 +45,9 @@ is the only queue poller: every 1.5 seconds while any row waits or runs, about
 every 10 seconds when the queue is idle (to see work another tab queued). A
 local command refreshes at once. A refresh asked for while one is in flight
 runs again straight after it, so an enqueue that races the poll still appears
-at once.
+at once. When the server queue has switched engines by itself, the poll's
+`activeEngine` differs from the backend store, and the projection re-reads the
+backend list so the engine toggle follows.
 
 A finished render's song is delivered to the library once per page. A
 path claims the delivery only after its song read succeeds, so a failed
@@ -92,7 +94,6 @@ global-models' `referencesOptions`, and upload or delete invalidates that key.
 | `components/create/AiGenerateModal.tsx` | query (studios providers); inspire and random subject are commands |
 | `components/create/CreatePanel.tsx` | query (training-data datasets); YuE2 plan is a command |
 | `components/create/Mm3ComposeButton.tsx` | mutation (compose) |
-| `components/create/trainingCreateDraft.ts` | transport: one-shot handoff read applied to the form once |
 | `components/details/MetadataEditorModal.tsx` | mutation: the save runs through `writeAndInvalidate` with the `song:written` event, the cover upload through `useUpload` |
 | `components/details/Yue2CoverDrift.tsx` | mutation (measure) |
 | `components/library/CoverArtPromptModal.tsx` | query (job); prompt preview is a one-shot pre-fill of an editable field; generate is a mutation |

@@ -97,6 +97,7 @@
 #include "minimax/mm3-tokenizer.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <map>
 #include <string>
@@ -1971,6 +1972,16 @@ static int mm3_lm_fdcheck_main(const MM3LmTrainArgs & a, int n_probe, double eps
 // ── the run ─────────────────────────────────────────────────────────────────
 
 static int mm3_lm_train_main(const MM3LmTrainArgs & a) {
+    // The weight becomes a float scale on the backward: NaN would silently
+    // switch the term off (NaN > 0 is false) and Inf, or anything past
+    // FLT_MAX, would scale every gradient to Inf.
+    if (!std::isfinite(a.depth_loss_weight) || std::fabs(a.depth_loss_weight) > (double) FLT_MAX) {
+        char why[128];
+        snprintf(why, sizeof(why), "--depth-loss-weight must be a finite number, got %g", a.depth_loss_weight);
+        fprintf(stderr, "[mm3-lm-train] %s\n", why);
+        jl("{\"type\":\"fatal\",\"message\":\"%s\"}", json_escape(why).c_str());
+        return 1;
+    }
     // TF32 off for the same reason every other MM3 training-data path turns it
     // off: this is gradient arithmetic against a frozen f16 base, and TF32's
     // ~1e-3 was judged not worth it. Measured 2026-11-06, the cost is not "a
@@ -4018,6 +4029,7 @@ static int mm3_lm_train_main(const MM3LmTrainArgs & a) {
             // the checkpoint recompute sees the same one.
             set_rank_mask(true);
             double ce = 0.0;
+            double dl = 0.0;   // this micro-step's acoustic CE, when the term ran
             bool   ok = false;
             if (a.ckpt) {
                 // lm_ckpt_micro_step reads S from tokens.size() and the trained
@@ -4071,11 +4083,16 @@ static int mm3_lm_train_main(const MM3LmTrainArgs & a) {
                     }
                 }
                 ok = lm_ckpt_micro_step(ckpt_run, smp, true, &ce);
+                if (ok && depth.wctx && depth.lambda > 0.0f && !is_reg) {
+                    dl = depth.last_loss;
+                }
                 // The gradient tripwire, once, on the first real step: central
                 // finite differences against the exact scatter-added dL/dh.
                 // The runtime-LoKR audit taught that unvalidated reimplemented
                 // math ships confident and wrong; this one refuses to.
-                if (ok && depth.wctx && depth.lambda > 0.0f && !depth_fd_done && !is_reg) {
+                // A non-finite step skips it and is stopped just below.
+                if (ok && depth.wctx && depth.lambda > 0.0f && !depth_fd_done && !is_reg
+                    && std::isfinite(ce) && std::isfinite(dl)) {
                     depth_fd_done = true;
                     std::string fderr;
                     if (!mm3_depth_train_fdcheck(depth, ckpt_run, smp, &fderr)) {
@@ -4108,6 +4125,16 @@ static int mm3_lm_train_main(const MM3LmTrainArgs & a) {
             if (!ok) {
                 fprintf(stderr, "[mm3-lm-train] micro-step failed (lower --max-frames?)\n");
                 rc = 1;
+            } else if (!std::isfinite(ce) || !std::isfinite(dl)) {
+                // Same guard as train-lm: a NaN poisons the optimizer state and
+                // the checkpoints, so stop before the step. The last saved
+                // checkpoint stays on disk.
+                char why[192];
+                snprintf(why, sizeof(why), "%s loss is not finite (%g, acoustic %g) at step %d, micro-step %d; stopping without saving",
+                         is_reg ? "reg" : "training", ce, dl, step, micro);
+                fatal_msg = why;
+                fprintf(stderr, "[mm3-lm-train] %s\n", why);
+                rc = 1;
             } else {
                 acc_loss += ce;
                 if (!is_reg) {
@@ -4124,6 +4151,18 @@ static int mm3_lm_train_main(const MM3LmTrainArgs & a) {
 
         if (!lm_optim_step(&opt, sched, &stats)) {
             fprintf(stderr, "[mm3-lm-train] optimizer step failed\n");
+            rc = 1;
+            break;
+        }
+        // A finite loss does not prove finite gradients, and a finite gradient
+        // times a non-finite step size (Prodigy's d, say) poisons the weights
+        // just the same. Stop before this step's weights can be saved.
+        if (!std::isfinite(stats.grad_norm) || !std::isfinite(stats.lr)) {
+            char why[192];
+            snprintf(why, sizeof(why), "optimizer step is not finite (gradient norm %g, lr %g) at step %d; stopping without saving",
+                     (double) stats.grad_norm, (double) stats.lr, step);
+            fatal_msg = why;
+            fprintf(stderr, "[mm3-lm-train] %s\n", why);
             rc = 1;
             break;
         }
@@ -4153,12 +4192,19 @@ static int mm3_lm_train_main(const MM3LmTrainArgs & a) {
         // quantity — cross-entropy against a soft distribution rather than a
         // one-hot code — so plotting the two on one series would draw a curve
         // that means two things. Consumers filter on this flag.
-        jl("{\"type\":\"step\",\"step\":%d,\"totalSteps\":%d,\"loss\":%.6f,\"lr\":%.9g,"
-           "\"gradNorm\":%.6f,\"clipScale\":%.6f,\"ms\":%lld,\"stepMs\":%lld,\"reg\":%s,"
-           "\"depthLoss\":%.6f}",
-           step, a.steps, win, (double) stats.lr, (double) stats.grad_norm, (double) stats.clip,
+        // The stops above keep NaN off this line; null still beats a bare
+        // `nan`, which is not JSON.
+        auto jnum = [](double v) {
+            char b[400];   // %.6f of -DBL_MAX is 317 characters
+            snprintf(b, sizeof(b), "%.6f", v);
+            return std::isfinite(v) ? std::string(b) : std::string("null");
+        };
+        jl("{\"type\":\"step\",\"step\":%d,\"totalSteps\":%d,\"loss\":%s,\"lr\":%.9g,"
+           "\"gradNorm\":%s,\"clipScale\":%.6f,\"ms\":%lld,\"stepMs\":%lld,\"reg\":%s,"
+           "\"depthLoss\":%s}",
+           step, a.steps, jnum(win).c_str(), (double) stats.lr, jnum(stats.grad_norm).c_str(), (double) stats.clip,
            (long long) (now_ms - t_start), (long long) step_ms, is_reg ? "true" : "false",
-           depth.last_loss);
+           jnum(depth.last_loss).c_str());
         jl("{\"type\":\"progress\",\"completed\":%d,\"total\":%d,\"phase\":\"train\"}", step, a.steps);
         if (step == 1 || step % 10 == 0 || step == a.steps) {
             fprintf(stderr, "[mm3-lm-train] step %d/%d loss %.4f lr %.3g |g| %.3f clip %.3f %lld s\n", step,

@@ -10,6 +10,13 @@
 import { config } from '../config.js';
 import { engineCrashSeq, isEngineSuspended } from './aceEngineProcess.js';
 
+/** SA3 adapter wire entry: name:scale, plus :attn:mlp group dials when either is off 1
+ *  (sa3-dit-ggml.h). Leaving them off at 1/1 keeps the engine cache key unchanged. */
+function sa3AdapterEntry(a: { name: string; scale: number; attn?: number; mlp?: number }): string {
+  const attn = a.attn ?? 1, mlp = a.mlp ?? 1;
+  return attn === 1 && mlp === 1 ? `${a.name}:${a.scale}` : `${a.name}:${a.scale}:${attn}:${mlp}`;
+}
+
 /** Engine base URL, read per call: the worker the caller is bound to
  *  (engineWorkers.runWithWorker), the primary everywhere else. */
 const base = () => config.aceServer.url;
@@ -258,6 +265,9 @@ export interface AceJobStatus {
   /** YuE2 batches: bit b set = song b finished the running stage and waits
    *  on the rest. Semantic stage only; 0 otherwise and on other families. */
   songs_done?: number;
+  /** YuE2: where the render half runs once composing ends, the NAR lane or
+   *  inline on the shared worker. Absent before that and on older engines. */
+  nar_render?: 'lane' | 'inline';
 }
 
 /** Fine-grained engine phase — matches JobPhase in hot-step-server.cpp.
@@ -811,7 +821,7 @@ export const aceClient = {
       backend?: 'auto' | 'gguf';
       /** StableStep DoRA adapters (models/sa3-adapters/<name>.gguf), merged
        *  into the SA3 DiT at load. Forces the GGUF backend engine-side. */
-      adapters?: Array<{ name: string; scale: number }>;
+      adapters?: Array<{ name: string; scale: number; attn?: number; mlp?: number }>;
       /** Windowed envelope match: output follows the source's short-term RMS
        *  envelope (timbre from the refine, dynamics from the source). */
       envMatch?: boolean;
@@ -848,7 +858,7 @@ export const aceClient = {
     params.set('n_tokens', String(opts.nTokens));
     if (opts.backend && opts.backend !== 'auto') params.set('backend', opts.backend);
     if (opts.adapters && opts.adapters.length > 0) {
-      params.set('adapters', opts.adapters.map(a => `${a.name}:${a.scale}`).join(','));
+      params.set('adapters', opts.adapters.map(sa3AdapterEntry).join(','));
     }
     if (opts.envMatch) params.set('env_match', '1');
     if (opts.mix !== undefined) params.set('mix', String(opts.mix));
@@ -929,7 +939,7 @@ export const aceClient = {
       seedBlend?: number;
       outSr?: number;
       backend?: 'auto' | 'onnx' | 'gguf';
-      adapters?: Array<{ name: string; scale: number }>;
+      adapters?: Array<{ name: string; scale: number; attn?: number; mlp?: number }>;
       solver?: string;
       scheduler?: string;
       guidanceMode?: string;
@@ -956,7 +966,7 @@ export const aceClient = {
     if (opts.dumpLatent) params.set('dump_latent', opts.dumpLatent);
     if (opts.backend && opts.backend !== 'auto') params.set('backend', opts.backend);
     if (opts.adapters && opts.adapters.length > 0) {
-      params.set('adapters', opts.adapters.map(a => `${a.name}:${a.scale}`).join(','));
+      params.set('adapters', opts.adapters.map(sa3AdapterEntry).join(','));
     }
     if (opts.steps !== undefined) params.set('steps', String(opts.steps));
     if (opts.sampler) params.set('sampler', opts.sampler);
@@ -1126,54 +1136,8 @@ export const aceClient = {
     return Buffer.from(arrayBuf);
   },
 
-  /** POST /codes-decode — 5 Hz FSQ codes straight to audio through the
-   *  detokenizer + VAE. No DiT, no sampler, no adapter: this is the LM's plan
-   *  rendered literally. Polls the engine job and returns the encoded audio.
-   *
-   *  The request is built FRESH by the caller from {audio_codes, synth_model,
-   *  vae, output_format, peak_clip} — never from an AceRequest that /lm echoed
-   *  back. Server-only sideband fields do not survive that round trip, and
-   *  forwarding the echo is the known way to lose them. */
-  async codesDecode(
-    request: {
-      audio_codes: string; synth_model?: string; vae?: string;
-      output_format?: string; peak_clip?: number;
-    },
-    timeoutMs = 90_000,
-    isCancelled?: () => boolean,
-  ): Promise<Buffer> {
-    const started = Date.now();
-    const res = await acePost('/codes-decode', request);
-    const data = await res.json() as { id: string };
-    const jobId = data.id;
-
-    for (;;) {
-      // Both exits cancel the ENGINE job. Throwing without cancelling leaves the
-      // GPU decoding a result nobody will fetch, and the finished WAV then sits
-      // in the engine's in-memory job ring until a restart.
-      if (isCancelled?.()) {
-        await this.cancelJob(jobId).catch(() => { /* engine may already be gone */ });
-        throw new Error('codes-decode cancelled');
-      }
-      if (Date.now() - started > timeoutMs) {
-        await this.cancelJob(jobId).catch(() => { /* best effort */ });
-        throw new Error('codes-decode timed out');
-      }
-      const status = await this.pollJob(jobId);
-      if (status.status === 'done') break;
-      if (status.status === 'failed') throw new Error('codes-decode failed');
-      if (status.status === 'cancelled') throw new Error('codes-decode cancelled');
-      await new Promise(r => setTimeout(r, 200));
-    }
-
-    const resultRes = await this.getJobResult(jobId);
-    if (!resultRes.ok) throw new Error(`codes-decode result fetch failed (${resultRes.status})`);
-    const arrayBuf = await resultRes.arrayBuffer();
-    return Buffer.from(arrayBuf);
-  },
-
   /** POST /models/restore-policy — full eviction pass + back to EVICT_STRICT
-   *  after a ?keep_loaded=1 latch (codes audition). Best-effort; false when
+   *  after a ?keep_loaded=1 latch. Best-effort; false when
    *  the engine refused (CLI --keep-loaded), something was still in use, or
    *  the call failed. */
   async restoreEvictPolicy(): Promise<boolean> {

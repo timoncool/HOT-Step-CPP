@@ -28,6 +28,23 @@ export interface AdapterGroupScales {
   proj_in: number;
 }
 
+// attn / mlp: SA3 per-group strength multipliers (default 1); StableStep ignores them.
+export type Sa3AdapterSelection = { name: string; scale: number; enabled: boolean; attn?: number; mlp?: number };
+
+function primarySa3Selection(selection: Sa3AdapterSelection[]) {
+  // Older installs could enable several. Keep the first selected adapter.
+  const selected = Array.isArray(selection) && selection.find(a => a?.enabled && a.name);
+  return selected ? [selected] : [];
+}
+
+function enabledSa3Adapters(selection: Sa3AdapterSelection[]) {
+  return selection.filter(a => a.enabled && a.scale !== 0).map(({ name, scale, attn, mlp }) => ({
+    name, scale,
+    ...(attn !== undefined && attn !== 1 ? { attn } : {}),
+    ...(mlp !== undefined && mlp !== 1 ? { mlp } : {}),
+  }));
+}
+
 // -- Per-key localStorage adapter --
 
 function readKey<T>(key: string, fallback: T): T {
@@ -357,6 +374,7 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   stableStepBackend: normalizeModelSelection('stableStepBackend', readKey("hs-stableStepBackend", GLOBAL_PARAM_DEFAULTS.stableStepBackend)),
   // StableStep DoRA adapters: [{name, scale, enabled}] — persisted selection
   stableStepAdapters: readKey("hs-stableStepAdapters", GLOBAL_PARAM_DEFAULTS.stableStepAdapters),
+  sa3Adapters: primarySa3Selection(readKey<Sa3AdapterSelection[]>("hs-sa3Adapters", [])),
   // Preserve source dynamics: envelope-match refined audio to the source
   stableStepPreserveDynamics: readKey("hs-stableStepPreserveDynamics", GLOBAL_PARAM_DEFAULTS.stableStepPreserveDynamics),
   // PP-VAE re-encode of the vocal stem — OFF by default: the round trip is
@@ -579,7 +597,12 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
   setStableStepOn: (v: any) => { set({ stableStepOn: v }); writeKey("hs-stableStepOn", v); },
   setStableStepStrength: (v: any) => { set({ stableStepStrength: v }); writeKey("hs-stableStepStrength", v); },
   setStableStepBackend: (v: any) => { const backend = normalizeModelSelection('stableStepBackend', v); set({ stableStepBackend: backend }); writeKey("hs-stableStepBackend", backend); },
-  setStableStepAdapters: (v: any) => { set({ stableStepAdapters: v }); writeKey("hs-stableStepAdapters", v); },
+  setStableStepAdapters: (v: Sa3AdapterSelection[]) => { set({ stableStepAdapters: v }); writeKey("hs-stableStepAdapters", v); },
+  setSa3Adapters: (v: Sa3AdapterSelection[]) => {
+    const sa3Adapters = primarySa3Selection(v);
+    set({ sa3Adapters });
+    writeKey("hs-sa3Adapters", sa3Adapters);
+  },
   setStableStepPreserveDynamics: (v: any) => { set({ stableStepPreserveDynamics: v }); writeKey("hs-stableStepPreserveDynamics", v); },
   setStableStepVocalPpVae: (v: any) => { set({ stableStepVocalPpVae: v }); writeKey("hs-stableStepVocalPpVae", v); },
   setStableStepVocalTrimDb: (v: any) => { set({ stableStepVocalTrimDb: v }); writeKey("hs-stableStepVocalTrimDb", v); },
@@ -717,12 +740,21 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       ? (s.lmCodesSteps >= s.inferenceSteps ? 1.0 : Math.max(0, s.lmCodesSteps + 0.5) / s.inferenceSteps)
       : s.lmCodesStrength;
 
+    const backendParams = { ...(s.backendParams || {}) };
+    const mm3Selected = backendState.activeBackendId === 'minimax-m3'
+      && typeof backendParams.mm3LmAdapter === 'string' && !!backendParams.mm3LmAdapter
+      && !/(^|[\\/])artist_token\.safetensors$/i.test(backendParams.mm3LmAdapter);
+    if (!mm3Selected) {
+      for (const key of Object.keys(backendParams)) {
+        if (key.startsWith('mm3LmAdapter') || key === 'mm3LmMergeGpu') delete backendParams[key];
+      }
+    }
     return {
       // Backend-declared knobs (capabilities().extensions), flattened alongside
       // the core params. Spread FIRST on purpose: later properties win in an
       // object literal, so a backend can never shadow a core field by picking a
       // colliding key.
-      ...(s.backendParams || {}),
+      ...backendParams,
       ...(backendState.activeBackendId === 'heartmula' ? { backendOverride: 'heartmula' } : {}),
       // Freeze component choices with queued requests, including an explicit
       // empty adapter so a later selection cannot change a base-model job.
@@ -745,8 +777,8 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       // lmAdapterScale is emitted UNCONDITIONALLY: like the DiT loraScale, the
       // global strength governs album-preset planner adapters too (the preset
       // supplies only the path).
-      lmAdapter: s.lmAdapter || undefined,
-      lmAdapterScale: s.lmAdapterScale,
+      lmAdapter: backendState.activeBackendId === 'ace' ? s.lmAdapter || undefined : undefined,
+      lmAdapterScale: backendState.activeBackendId === 'ace' ? s.lmAdapterScale : undefined,
       loraPath: primary, loraScale: stack[0]?.scale ?? 1.0,
       // Multi-adapter stack (>1 entry) — sent alongside loraPath; the engine
       // prefers the stack and applies each adapter with its own scale.
@@ -877,9 +909,11 @@ export const useGlobalParamsStore = create<any>()((set, get) => ({
       stableStepBackend: (s.postProcessingEnabled && s.stableStepOn && s.stableStepBackend === 'gguf')
         ? 'gguf' : undefined,
       stableStepAdapters: (s.postProcessingEnabled && s.stableStepOn)
-        ? (s.stableStepAdapters ?? [])
-            .filter((a: any) => a.enabled && a.scale !== 0)
-            .map((a: any) => ({ name: a.name, scale: a.scale }))
+        ? enabledSa3Adapters(s.stableStepAdapters ?? [])
+        : undefined,
+      // An explicit empty list keeps SA3 from falling back to StableStep's selection.
+      sa3Adapters: backendState.activeBackendId === 'sa3'
+        ? enabledSa3Adapters(s.sa3Adapters ?? [])
         : undefined,
       stableStepPreserveDynamics: (s.postProcessingEnabled && s.stableStepOn)
         ? s.stableStepPreserveDynamics !== false : undefined,
