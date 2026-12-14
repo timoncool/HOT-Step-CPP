@@ -129,6 +129,8 @@ struct Yue2TokenizeArgs {
     bool        force  = false;     // --force, re-encode sources that already have codes
     bool        dump_mert = false;  // --dump-mert, also write codes/<stem>.mert.f16: the head's
                                     // instance-normed [T25, 1024] input, for head-training experiments
+    std::vector<int> dump_mert_blocks;  // --dump-mert-blocks 4,8,..: also codes/<stem>.mert.bNN.f16, block NN's
+                                        // output with the same treatment (implies --dump-mert)
 };
 
 // ── Small helpers ──────────────────────────────────────────────────────────
@@ -183,6 +185,30 @@ static bool i32_file_has(const std::string & path, int64_t frames) {
         return false;
     }
     return bytes == (long long) frames * 4;
+}
+
+// --dump-mert file suffixes: the head input, then one per --dump-mert-blocks block.
+static std::vector<std::string> mert_suffixes(const std::vector<int> & blocks) {
+    std::vector<std::string> sfx = { ".mert.f16" };
+    for (int b : blocks) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), ".mert.b%02d.f16", b);
+        sfx.push_back(buf);
+    }
+    return sfx;
+}
+
+// True when every requested feature file exists at [T, 1024] f16 with T within one frame
+// of `frames` (the features keep the tokenizer's T25; the codes are resized to `frames`).
+static bool mert_files_have(const std::string & stem_path, const std::vector<std::string> & sfx, int64_t frames) {
+    for (const std::string & x : sfx) {
+        long long bytes = 0;
+        if (!pm_stat_file(stem_path + x, &bytes, nullptr) || bytes % 2048 != 0 || bytes / 2048 < frames - 1 ||
+            bytes / 2048 > frames + 1) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool read_i32(const std::string & path, std::vector<int32_t> * out) {
@@ -421,6 +447,13 @@ static int yue2_tokenize_run(const Yue2TokenizeArgs & a) {
         fprintf(stderr, "[yue2-tokenize] MERT load failed: %s\n", err.c_str());
         return 1;
     }
+    for (int b : a.dump_mert_blocks) {
+        if (b < 0 || (size_t) b >= m.w.blk.size()) {
+            fprintf(stderr, "[yue2-tokenize] --dump-mert-blocks: block %d is outside 0..%zu\n", b, m.w.blk.size() - 1);
+            yue2_mert_free(&m);
+            return 1;
+        }
+    }
     static Yue2TokHead head;
     if (!yue2_tok_head_load(tok_path, &head, &err)) {
         fprintf(stderr, "[yue2-tokenize] tokenizer head load failed: %s\n", err.c_str());
@@ -490,8 +523,12 @@ static int yue2_tokenize_run(const Yue2TokenizeArgs & a) {
 
         std::vector<int32_t> codes;
 
-        if (!force && i32_file_has(cp, s.frames) && read_i32(cp, &codes) &&
-            (int64_t) codes.size() == s.frames) {
+        // A cache hit needs every requested feature file too, so adding a block or retrying a
+        // partial dump re-encodes the song instead of skipping it.
+        const std::vector<std::string> mert_sfx  = mert_suffixes(a.dump_mert_blocks);
+        const std::string              stem_path = join_path(out_dir, "codes/" + s.stem);
+        if (!force && i32_file_has(cp, s.frames) && (!a.dump_mert || mert_files_have(stem_path, mert_sfx, s.frames)) &&
+            read_i32(cp, &codes) && (int64_t) codes.size() == s.frames) {
             s.cache_hit = true;
             s.T25       = s.frames;
             n_cached++;
@@ -567,7 +604,9 @@ static int yue2_tokenize_run(const Yue2TokenizeArgs & a) {
 
             // ── encode ──
             Yue2MertEncodeOptions opt;  // gelu_tanh=false (erf, per the block fixtures), fp16 store off
-            Yue2MertEncodeResult  res;
+            opt.tap_blocks      = a.dump_mert_blocks;
+            opt.taps_head_input = true;
+            Yue2MertEncodeResult res;
             if (!yue2_mert_encode(m, &g, pcm.data(), (int64_t) pcm.size(), opt, &res, &err)) {
                 fprintf(stderr, "[yue2-tokenize] %zu/%zu FAIL %s: MERT encode: %s\n", pi + 1, picked.size(),
                         s.name.c_str(), err.c_str());
@@ -586,14 +625,22 @@ static int yue2_tokenize_run(const Yue2TokenizeArgs & a) {
                 fprintf(stderr, "[yue2-tokenize] %zu/%zu %s: tokenizer level band gain %+.2f dB\n", pi + 1,
                         picked.size(), s.name.c_str(), res.level_gain_db);
             }
-            if (a.dump_mert) {
-                std::string f16(res.feat.size() * sizeof(ggml_fp16_t), '\0');
-                ggml_fp32_to_fp16_row(res.feat.data(), (ggml_fp16_t *) f16.data(), (int64_t) res.feat.size());
-                const std::string fp = join_path(out_dir, "codes/" + s.stem + ".mert.f16");
-                if (!pm_write_atomic(fp, f16)) {
-                    fprintf(stderr, "[yue2-tokenize] %zu/%zu WARN %s: cannot write %s\n", pi + 1, picked.size(),
-                            s.name.c_str(), fp.c_str());
+            // The head input, then one file per --dump-mert-blocks block, same treatment. A failed
+            // write fails the song before its codes are written, so a re-run picks it up again.
+            bool feat_ok = true;
+            for (size_t di = 0; a.dump_mert && feat_ok && di < mert_sfx.size(); di++) {
+                const std::vector<float> & v = di == 0 ? res.feat : res.taps[di - 1];
+                std::string                f16(v.size() * sizeof(ggml_fp16_t), '\0');
+                ggml_fp32_to_fp16_row(v.data(), (ggml_fp16_t *) f16.data(), (int64_t) v.size());
+                if (!pm_write_atomic(stem_path + mert_sfx[di], f16)) {
+                    fprintf(stderr, "[yue2-tokenize] %zu/%zu FAIL %s: cannot write %s\n", pi + 1, picked.size(),
+                            s.name.c_str(), (stem_path + mert_sfx[di]).c_str());
+                    feat_ok = false;
                 }
+            }
+            if (!feat_ok) {
+                n_failed++;
+                continue;
             }
 
             // ── the alignment resize (see the header) ──

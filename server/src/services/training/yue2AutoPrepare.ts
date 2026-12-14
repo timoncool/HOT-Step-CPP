@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'crypto';
 import { isCancelled, emitProgress, type TrainingJob } from './labelingQueue.js';
 import { log } from './yue2TrainRunner.js';
 import { refreshYue2ManifestCaptions, runYue2AitkPrepareJob, type ResolvedYue2AitkPrepareOptions } from './yue2AitkPrepareRunner.js';
+import { assertYue2ManifestSize, YUE2_MANIFEST_LIMIT_ERROR } from './yue2ManifestLimit.js';
 import { FIXED_RECIPE_CAPTION_GRAMMAR } from './fixedRecipeCaption.js';
 
 function stamp(file: string): unknown {
@@ -14,7 +15,7 @@ function stamp(file: string): unknown {
 
 /** Hash the small manifest; use filesystem identity for large immutable weights/caches. */
 export function preparationFingerprint(o: ResolvedYue2AitkPrepareOptions): string {
-  if (fs.statSync(o.legacyManifest).size > 16 * 1024 * 1024) throw new Error('Legacy manifest exceeds 16 MiB');
+  assertYue2ManifestSize(fs.statSync(o.legacyManifest).size);
   const text = fs.readFileSync(o.legacyManifest, 'utf8');
   const legacy = JSON.parse(text);
   const files = [o.checkpoint, ...Object.values(o.models)];
@@ -28,12 +29,13 @@ export function preparationFingerprint(o: ResolvedYue2AitkPrepareOptions): strin
   // version 3: the importer now clears a flagged instrumental's lyrics.
   // version 4 (2026-09-27): the importer emits the condition-dropout prefix
   // variants the base-matched method trains on.
-  return createHash('sha256').update(JSON.stringify({ version: 4, text, timing: o.lyricTiming !== false, trigger: o.trigger || '',
+  // version 5 hashes manifest text separately to avoid a second giant string.
+  return createHash('sha256').update(JSON.stringify({ version: 5, manifestHash: createHash('sha256').update(text).digest('hex'), timing: o.lyricTiming !== false, trigger: o.trigger || '',
     files: [...new Set(files)].sort().map(stamp), ...(o.captionGrammar ? { captionGrammar: FIXED_RECIPE_CAPTION_GRAMMAR } : {}) })).digest('hex');
 }
 
 function outputFingerprint(manifest: string, captionGrammar?: 'fixed-recipe'): string {
-  if (fs.statSync(manifest).size > 16 * 1024 * 1024) throw new Error('Prepared manifest exceeds 16 MiB');
+  assertYue2ManifestSize(fs.statSync(manifest).size);
   const text = fs.readFileSync(manifest, 'utf8');
   const data = JSON.parse(text);
   if (data.schema_version !== 1 || data.recipe_version !== 'aitk-yue2-2026-09-16' || !Array.isArray(data.items) || !data.items.length) {
@@ -79,7 +81,10 @@ export async function ensureYue2PreparedDataset(job: TrainingJob, options: Resol
       log(job, 'info', 'Reusing prepared YuE2 dataset; source caches and settings are unchanged.');
       return cached.manifest;
     }
-  } catch { /* Missing, changed or incomplete cache: prepare a fresh immutable dataset. */ }
+  } catch (error) {
+    if (error instanceof Error && error.message === YUE2_MANIFEST_LIMIT_ERROR) throw error;
+    // Missing, changed or incomplete cache: prepare a fresh immutable dataset.
+  }
   const output = path.join(path.dirname(options.legacyManifest), `aitk-prepared-${randomUUID()}`);
   log(job, 'info', 'Preparing YuE2 dataset automatically before training.');
   await prepare(job, { ...options, output });

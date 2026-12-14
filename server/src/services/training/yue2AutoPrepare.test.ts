@@ -6,7 +6,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { ensureYue2PreparedDataset, preparationFingerprint } from './yue2AutoPrepare.js';
 import type { TrainingJob } from './labelingQueue.js';
-import type { ResolvedYue2AitkPrepareOptions } from './yue2AitkPrepareRunner.js';
+import { validateYue2AitkPrepareOptions, type ResolvedYue2AitkPrepareOptions } from './yue2AitkPrepareRunner.js';
+import { YUE2_MANIFEST_MAX_BYTES, YUE2_MANIFEST_LIMIT_ERROR, assertYue2ManifestSize } from './yue2ManifestLimit.js';
 import { FIXED_RECIPE_CAPTION_GRAMMAR } from './fixedRecipeCaption.js';
 
 function fixture() {
@@ -54,6 +55,30 @@ test('Fixed-recipe preparation uses a separate cache key and leaves the old fing
   const old = preparationFingerprint(f.o);
   assert.equal(preparationFingerprint({ ...f.o, captionGrammar: undefined }), old);
   assert.notEqual(preparationFingerprint({ ...f.o, captionGrammar: 'fixed-recipe' }), old);
+});
+
+test('a legacy manifest larger than 16 MiB passes validation and fingerprinting (#444)', () => {
+  const f = fixture();
+  // A ~17 MiB manifest: the server guard used to refuse it before the engine
+  // ever saw it, so a dataset's size alone could block joint training even
+  // and remains within the server's 256 MiB ceiling.
+  const bigManifest = path.join(f.dir, 'big-legacy.json');
+  fs.writeFileSync(bigManifest, JSON.stringify({ sources: [{ name: 'long-song', caption: 'x'.repeat(17 * 1024 * 1024) }] }));
+  const o = { ...f.o, legacyManifest: bigManifest };
+  assert.equal(validateYue2AitkPrepareOptions(o), null);
+  assert.match(preparationFingerprint(o), /^[0-9a-f]{64}$/);
+});
+
+test('oversized legacy manifests are rejected before caption refresh or JSON parsing', async () => {
+  const f = fixture();
+  try {
+    fs.truncateSync(f.o.legacyManifest, YUE2_MANIFEST_MAX_BYTES + 1);
+    assert.doesNotThrow(() => assertYue2ManifestSize(YUE2_MANIFEST_MAX_BYTES));
+    assert.throws(() => assertYue2ManifestSize(YUE2_MANIFEST_MAX_BYTES + 1), { message: YUE2_MANIFEST_LIMIT_ERROR });
+    assert.equal(validateYue2AitkPrepareOptions(f.o), YUE2_MANIFEST_LIMIT_ERROR);
+    assert.throws(() => preparationFingerprint(f.o), { message: YUE2_MANIFEST_LIMIT_ERROR });
+    await assert.rejects(ensureYue2PreparedDataset(f.job(), f.o, f.prepare), { message: YUE2_MANIFEST_LIMIT_ERROR });
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 test('missing prepared payload is regenerated instead of reused', async () => {

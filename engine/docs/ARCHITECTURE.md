@@ -630,6 +630,33 @@ inference base that differs from the loaded DiT or an unparseable scale return 4
 The public adapter names and `/sa3/props` are unaffected. Details:
 [engine reference](../../docs/dev/engine.md#stable-audio-3-sampling).
 
+### ACE Music v1 Flash request (`POST /flash/synth`)
+
+A JSON body. It queues a job and returns `{"job_id", "streaming"}`; the shared `/job`
+endpoints report progress and return the WAV, and `GET /flash/stream?id=` serves the live
+audio of a streaming job. Every field but `caption` is optional, and a request with only
+the first nine renders exactly as it did before the rest existed, using the same model
+files (the default LM is now the installed Q8_0 one). Bad values are a 400.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `caption` | required | Up to 4,096 UTF-8 bytes |
+| `lyrics` | empty | Up to 16,384 UTF-8 bytes. Empty or tags only is instrumental |
+| `duration` | auto | 0.08 to 600 seconds; auto lets the plan choose (30 to 600) |
+| `depth` | 2 | LM core passes, 1 to 3 |
+| `seed` | random | Unsigned 64-bit |
+| `stream` | `false` | Render 30.72 s windows while the LM writes the music |
+| `lm`, `dit`, `decoder` | engine default | File names from `GET /flash/props`. The default is the first listed: a Q8_0 LM (by its `general.file_type`) when installed, otherwise the largest file of each kind |
+| `sampling` | upstream's recipe | `{"plan": {...}, "abc": {...}, "music": {...}}`, each stage and field optional: `temperature` 0.05 to 2, `top_k` 1 to 1000, `top_p` 0.01 to 1, `penalty` 1 to 2, `window` 0 to 100. Defaults: plan 1.0 / 30 / 0.9 / 1.0 / 0, abc 0.7 / 30 / 0.9 / 1.005 / 100, music 1.0 / 100 / 0.95 / 1.2 / 50 |
+| `abc` | `true` | `false` skips the ABC score and sends `use_abc: false` |
+| `sampler` | `midpoint` | `ab3`, `midpoint` or `euler` |
+| `steps` | 15 for `ab3`, 16 otherwise | 1 to 100 solver intervals. DiT forwards: AB3 steps + 1, midpoint 2 x steps, Euler steps |
+| `redo` | 16 | 12, 16 or 32 overlap frames denoised again per streaming window |
+
+The completed job status carries `flash_plan` (`bpm`, `keyscale`, `timesignature`,
+`duration`, and `models` with the LM, DiT and decoder file names that rendered it) and
+`abc`. Details: [engine reference](../../docs/dev/engine.md).
+
 ## Generation modes
 
 These apply to ACE-Step requests. The engine reads what is in the JSON: an empty
@@ -1356,7 +1383,7 @@ backend that passes its `supports_op` probe; there is no resume.
 |---|---|---|
 | `--lm <lm.gguf>` | required | Flash LM; also the tokenizer |
 | `--corpus <dir>` | required | `flash-corpus` output folder |
-| `--out <dir>` | required | Must be empty or new. Gets `songs.json` (train and held-out ids), `train_log.jsonl` and `adapter-stepNNNNNN.safetensors` |
+| `--out <dir>` | required | Must not exist yet (claimed with one directory create). Gets `songs.json` (train and held-out ids), `train_log.jsonl` and `adapter-stepNNNNNN.safetensors` |
 | `--match <text>` | all songs | Keep songs whose caption contains the text |
 | `--holdout <n>` | 3 | The last n matching songs by id stay out of training |
 | `--rank`, `--alpha` | 16, 16 | LoRA rank and alpha; the adapter's scale is alpha / rank |
@@ -1367,8 +1394,50 @@ backend that passes its `supports_op` probe; there is no resume.
 | `--seed` | 1 | Song, offset and A-initialisation draws |
 
 An adapter file holds `blk.<block>.<tensor>.lora_a` (r, in) and `.lora_b` (out, r)
-in F32 plus `lora.scale`. `flash-corpus` prompt lines take optional `lora` (path)
+in F32 plus `lora.scale`. `flash-corpus` writes `music_end` (stop token, `length` or `context`) per manifest line, and its prompt lines take optional `lora` (path)
 and `lora_scale` (multiplier, default 1) fields to render with it.
+
+`ace-train flash-dit-train` trains an ACE Music Flash DiT LoRA on songs with exact
+music tokens and latents: `flash-corpus` renders, or an album prepared by
+`engine/tools/flash-encoder/prepare_album.py`. CLI only, CUDA or any backend that
+passes its `supports_op` probe; there is no resume.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--dit <dit.gguf>` | required | Flash DiT |
+| `--lm <lm.gguf>` | required | Only for its tokenizer |
+| `--corpus <dir>` | required | Folder with `manifest.jsonl`, `tokens/` and `latents/` |
+| `--out <dir>` | required | Must not exist yet (claimed with one directory create). Gets `songs.json`, `train_log.jsonl` and `adapter-stepNNNNNN.safetensors` |
+| `--match <text>` | all songs | Keep songs whose caption contains the text |
+| `--rank`, `--alpha` | 16, 16 | LoRA rank and alpha; the adapter's scale is alpha / rank |
+| `--lr`, `--wd`, `--warmup` | 1e-4, 0, 50 | AdamW rate, weight decay, linear warm-up steps |
+| `--steps`, `--save-every` | 2000, 250 | Optimizer steps and the adapter save interval |
+| `--window`, `--accum` | 768, 1 | Frames per window; windows whose gradients add into one step |
+| `--seed` | 1 | Song, offset, flow time, noise and A-initialisation draws |
+| `--backend <name>` | best | `CPU`, `CUDA0` and so on |
+
+An adapter file holds `backbone.layer.<i>.<tensor>.lora_a` (r, in) and `.lora_b`
+(out, r) in F32 plus `lora.scale`. `flash-corpus` prompt lines take optional
+`dit_lora` (path) and `dit_lora_scale` (multiplier, default 1) fields to render with it.
+
+## Flash DiT base loss
+
+`flash-dit-base-loss LM.gguf DIT.gguf jobs.jsonl losses.jsonl` loads the
+frozen DiT and the Flash tokenizer. The tokenizer is the only part of the
+LM GGUF it uses. Each job contains:
+
+- `frames` from 1 to 768 and an unsigned `seed` for Threefry noise.
+- `tokens` pointing to `frames` little-endian int32 music IDs.
+- `encoded` and `reference` pointing to two little-endian float32 arrays
+  shaped `[frames, 128]` in row-major order.
+- Flash conditioning fields `caption`, `lyrics`, `plan_caption`, `plan_bpm`,
+  `plan_key`, `plan_timesig`, `plan_language` and `plan_duration`.
+
+The tool uses the same text condition, noise, mask and time marks for both
+latents. It evaluates MSE against the velocity target `noise - latent`
+at flow times 0.2, 0.5 and 0.8. The output has one JSON line per job,
+with the zero-based `index` and the `encoded` and `reference` mean losses.
+`GGML_BACKEND` selects the backend.
 
 ## Stable Audio 3 training CLI
 

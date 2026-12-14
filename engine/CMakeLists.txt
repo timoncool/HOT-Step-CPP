@@ -812,6 +812,10 @@ link_ggml_backends(flash-quant)
 add_executable(flash-corpus tools/flash-corpus.cpp)
 target_link_libraries(flash-corpus PRIVATE acestep-core yyjson)
 link_ggml_backends(flash-corpus)
+# Flash encoder evaluation: frozen DiT flow loss on paired latents (HOTSTEP-1525).
+add_executable(flash-dit-base-loss tools/flash-dit-base-loss.cpp)
+target_link_libraries(flash-dit-base-loss PRIVATE yyjson)
+link_ggml_backends(flash-dit-base-loss)
 # Flash token head listening renders: audio from given tokens (HOTSTEP-1512).
 add_executable(flash-roundtrip tools/flash-roundtrip.cpp)
 target_link_libraries(flash-roundtrip PRIVATE acestep-core yyjson)
@@ -820,6 +824,10 @@ link_ggml_backends(flash-roundtrip)
 add_executable(flash-lm-train-gate tools/flash-lm-train-gate.cpp)
 target_link_libraries(flash-lm-train-gate PRIVATE yyjson)
 link_ggml_backends(flash-lm-train-gate)
+# Flash DiT LoRA: parity gates 2 and 3 against the PyTorch oracle (HOTSTEP-1527).
+add_executable(flash-dit-train-gate tools/flash-dit-train-gate.cpp)
+target_link_libraries(flash-dit-train-gate PRIVATE yyjson)
+link_ggml_backends(flash-dit-train-gate)
 # HeartCodec decode parity probe (RVQ, flow, scalar decoder) against S1's fixtures.
 add_executable(heartcodec-probe tools/heartcodec-probe.cpp)
 target_link_libraries(heartcodec-probe PRIVATE yyjson)

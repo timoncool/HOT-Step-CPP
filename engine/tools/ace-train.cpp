@@ -69,6 +69,7 @@
 #include "train/heartmula-prepare.h"  // HeartMuLa: audio + text -> codes + prompt ids
 #include "train/heartmula-train-run.h"  // HeartMuLa backbone LoRA trainer
 #include "train/flash-lm-train-run.h"   // ACE Music Flash LM LoRA trainer
+#include "train/flash-dit-train-run.h"  // ACE Music Flash DiT LoRA trainer
 
 #include <chrono>
 #include <cstdarg>
@@ -431,6 +432,10 @@ static void print_usage(void) {
             "                --lm <lm.gguf> --corpus <dir> --out <dir> [--match <caption text>] [--holdout 3]\n"
             "                [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]\n"
             "                [--window 512] [--chunk 1024] [--depth 2]. Notes: train/flash-lm-train-run.h.\n"
+            "  flash-dit-train  ACE Music Flash DiT LoRA on songs with exact tokens and latents (flash-corpus or an album).\n"
+            "                --dit <dit.gguf> --lm <lm.gguf, for the tokenizer> --corpus <dir> --out <dir>\n"
+            "                [--match <caption text>] [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000]\n"
+            "                [--save-every 250] [--window 768] [--accum 1] [--seed 1] [--backend CPU|CUDA0]. Notes: train/flash-dit-train-run.h.\n"
             "  heartmula-train  HeartMuLa backbone LoRA (global q/k/v/o[, mlp]) on a heartmula-prepare\n"
             "                cache. Contract: engine/docs/HEARTMULA_TRAINING_CONTRACT.md.\n"
             "                --data <dir>      the heartmula-prepare --out directory\n"
@@ -517,6 +522,8 @@ static void print_usage(void) {
             "                [--force]  re-encode sources whose codes are already cached\n"
             "                [--dump-mert]  also write codes/<stem>.mert.f16, the head's instance-normed\n"
             "                [T25, 1024] input (fp16), for tokenizer-head training\n"
+            "                [--dump-mert-blocks 4,8,12]  also write codes/<stem>.mert.bNN.f16 per\n"
+            "                Conformer block NN (0..20), same treatment (implies --dump-mert)\n"
             "                Codes are RAW, in [0, 32768). The + codec_offset (151853) is\n"
             "                added once, at conditioning time, by the trainer.\n"
             "                TF32 is forced off, same rule as yue2-preprocess.\n"
@@ -5129,6 +5136,18 @@ static int cmd_yue2_tokenize(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--limit"))    a.limit      = atoi(next("--limit"));
         else if (!strcmp(argv[i], "--force"))    a.force      = true;
         else if (!strcmp(argv[i], "--dump-mert")) a.dump_mert = true;
+        else if (!strcmp(argv[i], "--dump-mert-blocks")) {
+            a.dump_mert = true;
+            // Comma-separated block numbers; empty entries ("4,", "4,,8") and out-of-range values are errors.
+            for (const char * p = next("--dump-mert-blocks");; ) {
+                char *     e;
+                const long v = strtol(p, &e, 10);
+                if (e == p || v < 0 || v > 255 || (*e && *e != ',')) { fprintf(stderr, "ace-train: --dump-mert-blocks wants e.g. 4,8,12\n"); return 2; }
+                a.dump_mert_blocks.push_back((int) v);
+                if (!*e) break;
+                p = e + 1;
+            }
+        }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(); return 0; }
         else { fprintf(stderr, "ace-train: unknown option %s\n", argv[i]); return 2; }
     }
@@ -7043,6 +7062,9 @@ static int ace_train_main(int argc, char ** argv) {
     }
     if (!strcmp(argv[1], "flash-lm-train")) {
         return cmd_flash_lm_train(argc - 1, argv + 1);
+    }
+    if (!strcmp(argv[1], "flash-dit-train")) {
+        return cmd_flash_dit_train(argc - 1, argv + 1);
     }
     if (!strcmp(argv[1], "heartmula-train")) {
         return cmd_heartmula_train(argc - 1, argv + 1);

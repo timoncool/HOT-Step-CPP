@@ -1,7 +1,8 @@
 #pragma once
 // Ported from ACE Music v1 Flash (github.com/ACE-Music/ACE-Music-V1-Flash), src/cpp/src/dit-generate.h
 // at dd00bae, Apache License 2.0 (the upstream code derives from acestep.cpp, MIT). HOT-Step
-// changes: engine include paths and the flash namespace.
+// changes: engine include paths and the flash namespace. The midpoint solver and the
+// evaluation count come from the same file and solver.py at 6a0c54c.
 // dit-generate.h: seeded noise, the flow solver and one DiT generation
 //
 // Reference: acemusic/backend/pytorch/dit_noise.py (noise), dit_sampling.py (solver)
@@ -9,6 +10,7 @@
 // whose model input is (1 - t) * x0 + t * eps, in float32, with times in double.
 
 #include "dit.h"
+#include "flash-contract.h"
 
 #include <algorithm>
 #include <cmath>
@@ -110,18 +112,42 @@ static std::vector<double> flow_ab_weights(const std::vector<double> & nodes, do
     return weights;
 }
 
+// The caption and lyric encodings of one song, as inference builds them: the plan's caption
+// condition and the language and lyric text, through the DiT's two causal text towers.
+static void dit_encode_condition(Dit * m, const FlashTokenizer & tokenizer, const Plan & plan,
+                                 const std::string & lyrics, std::vector<float> * prompt, std::vector<float> * lyric) {
+    const auto caption = flash_tokenizer_encode(&tokenizer, caption_condition(plan));
+    const auto text    = flash_tokenizer_encode(&tokenizer, "# Languages\n" + dit_language(plan, lyrics) +
+                                                                "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n");
+    *prompt = dit_encode_text(m, m->prompt, m->prompt_embed, caption.data(), (int) std::min<size_t>(caption.size(), 512));
+    *lyric  = dit_encode_text(m, m->lyric, m->lyric_embed, text.data(), (int) std::min<size_t>(text.size(), 2048));
+}
+
 typedef std::vector<float>                                                                 FlowState;
 typedef std::function<FlowState(const FlowState & x0, const FlowState & eps, double time)> FlowPredict;
 
+// DiT forward passes for a solver over `steps` intervals (acemusic/solver.py evaluations):
+// midpoint makes two per interval, AB3 one plus one for its midpoint start, Euler one.
+static int flow_evaluations(const std::string & sampler, int steps) {
+    return sampler == "midpoint" ? 2 * steps : steps + (sampler == "ab3" ? 1 : 0);
+}
+
+// Upstream's step count for a solver when none is asked for (solver.py default_steps).
+static int flow_default_steps(const std::string & sampler) {
+    return sampler == "ab3" ? 15 : 16;
+}
+
 // Integrate from t = 1 to t = 0 with exactly `forwards` calls of `predict`. "euler" takes
-// one per interval; "ab3" starts with a midpoint step, then AB2, then variable-step AB3.
+// one per interval; "ab3" starts with a midpoint step, then AB2, then variable-step AB3;
+// "midpoint" takes an explicit midpoint step in every interval (upstream src/cpp at 6a0c54c).
 static FlowState flow_sample(const std::string & sampler,
                              const FlowPredict & predict,
                              const FlowState &   noise,
                              int                 forwards,
                              float               shift) {
-    const bool                                ab3   = sampler == "ab3";
-    const std::vector<double>                 times = flow_times(ab3 ? forwards - 1 : forwards, shift);
+    const bool                                ab3      = sampler == "ab3";
+    const bool                                midpoint = sampler == "midpoint";
+    const std::vector<double> times = flow_times(midpoint ? forwards / 2 : ab3 ? forwards - 1 : forwards, shift);
     const size_t                              n     = noise.size();
     FlowState                                 x0(n, 0.0f), eps = noise, state(n), increment(n);
     std::vector<std::pair<double, FlowState>> history;
@@ -132,9 +158,9 @@ static FlowState flow_sample(const std::string & sampler,
             state[i] = keep * x0[i] + mix * eps[i];
         }
         FlowState velocity = predict(x0, eps, time);
-        if (!ab3) {
+        if (!ab3 && !midpoint) {
             increment = velocity;
-        } else if (index == 0) {
+        } else if (midpoint || index == 0) {
             // The midpoint pair evaluates to state - (step / 2) * velocity.
             FlowState a(n), b(n);
             for (size_t i = 0; i < n; i++) {
@@ -142,7 +168,9 @@ static FlowState flow_sample(const std::string & sampler,
                 b[i] = state[i] + keep * velocity[i];
             }
             increment = predict(a, b, time - step / 2);
-            history.insert(history.begin(), { time, velocity });
+            if (ab3) {
+                history.insert(history.begin(), { time, velocity });
+            }
         } else {
             history.insert(history.begin(), { time, velocity });
             if (history.size() > 3) {
@@ -176,8 +204,9 @@ struct DitRequest {
     std::vector<float>   noise;          // [frames, 128], or empty to draw it from the seed
     uint64_t             seed;
     int                  redo, steps;    // steps counts solver intervals
-    std::string          sampler;        // "ab3", "euler16" or "euler50"
+    std::string          sampler;        // "ab3", "midpoint", or anything else for Euler
     bool                 full_context;   // denoise a whole song instead of one streaming window
+    std::function<void()> check_cancel;  // optional: runs before every DiT forward and may throw
 };
 
 // Denoise one music-token sequence: [frames, 128].
@@ -190,18 +219,7 @@ static std::vector<float> dit_generate(Dit * m, const DitRequest & r) {
     DitCondition c;
     c.prompt = r.prompt;
     c.lyric  = r.lyric;
-    c.frames = padded;
-    c.source.resize((size_t) padded * 128);
-    c.mask.resize(padded);
-    c.marks.resize(padded);
-    c.codes.resize(padded);
-    for (int i = 0; i < padded; i++) {
-        std::copy_n(m->silence + (size_t) (i % m->silence_rows) * 128, 128, c.source.begin() + (size_t) i * 128);
-        c.mask[i]  = i < frames;
-        // Time ids mark every fifth frame.
-        c.marks[i] = i % 5 == 0 ? std::min(i / 5 + 1, m->time_marks - 1) : 0;
-        c.codes[i] = r.music_tokens[std::min(i, frames - 1)];
-    }
+    dit_frame_condition(&c, m, r.music_tokens.data(), frames, padded);
 
     std::vector<float> noise = r.noise;
     if (noise.empty()) {
@@ -213,6 +231,9 @@ static std::vector<float> dit_generate(Dit * m, const DitRequest & r) {
 
     FlowState   value(initial.size());
     FlowPredict predict = [&](const FlowState & x0, const FlowState & eps, double time) {
+        if (r.check_cancel) {
+            r.check_cancel();
+        }
         const float keep = (float) (1 - time), mix = (float) time;
         for (size_t i = 0; i < value.size(); i++) {
             const bool held = i < (size_t) locked * 128;
@@ -224,8 +245,8 @@ static std::vector<float> dit_generate(Dit * m, const DitRequest & r) {
         return velocity;
     };
 
-    const bool ab3    = r.sampler == "ab3";
-    FlowState  result = flow_sample(ab3 ? "ab3" : "euler", predict, initial, r.steps + (ab3 ? 1 : 0), m->shift);
+    const std::string solver = r.sampler == "ab3" || r.sampler == "midpoint" ? r.sampler : "euler";
+    FlowState result = flow_sample(solver, predict, initial, flow_evaluations(solver, r.steps), m->shift);
     result.resize((size_t) frames * 128);
     std::copy_n(r.reference.begin(), (size_t) locked * 128, result.begin());
     // The redone frames fade from the previous window's latents into the new ones.

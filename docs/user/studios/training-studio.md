@@ -9,7 +9,7 @@ Builds a labeled dataset from your own audio and trains a style adapter on it, e
 
 The "Training" entry in the sidebar (`/training-studio`). Labeling with local BPM/key analysis works even if the engine is down; AI captioning needs a local captioner (MOSS or Music Flamingo) or a configured cloud LLM provider (Settings > AI Services); preprocessing and training need the `ace-train` binary bundled with the app.
 
-Training follows the active generation backend: ACE-Step, MiniMax-Music3, YuE2, HeartMuLa or Stable Audio 3. Switch it with the engine picker at the top of the sidebar, including for SA3 training. When more than one backend is available, a pill next to the title names that backend. The target drives the dataset chips, phase tabs, Preprocess page, Train page and checkpoint previews. While the open dataset has a preparation or training job queued or running, the studio keeps that job's target. The phase tabs, dataset chips and checkpoint-preview view come from one shared shell, with YuE2 as the reference, and each target shows only the tabs and settings it supports.
+Training follows the active generation backend: ACE-Step, MiniMax-Music3, YuE2, HeartMuLa or Stable Audio 3. Switch it with the engine picker at the top of the sidebar, including for SA3 training. A backend with no training of its own, such as ACE Music Flash, shows the ACE-Step pages; an adapter trained there is an ACE-Step 1.5 adapter, and the finished panel says to switch to ACE-Step 1.5 to use it. When more than one backend is available, a pill next to the title names that backend. The target drives the dataset chips, phase tabs, Preprocess page, Train page and checkpoint previews. While the open dataset has a preparation or training job queued or running, the studio keeps that job's target. The phase tabs, dataset chips and checkpoint-preview view come from one shared shell, with YuE2 as the reference, and each target shows only the tabs and settings it supports.
 
 An external agent (Claude Code, Codex) can also drive the dataset and training pipeline through the `hotstep` MCP server. See [Driving HOT-Step with an agent](../mcp.md).
 
@@ -75,7 +75,7 @@ MiniMax-Music3 records each dataset's chosen checkpoint even without an album pr
 YuE2 Joint Training keeps its loss graph and step count visible with **Blind rungs** enabled. The **Review** tab lists unscored checkpoint ladders even when previews are disabled or have not finished rendering. Open a run to render previews and score its rungs.
 
 In YuE2 ladder cleanup, choose AR and NAR from different rungs. The disk estimate updates as you change the picks.
-The ladder shows the dataset name from the Review list as a static heading above its rungs.
+The ladder shows the dataset name from the Review list as a static heading above its rungs. When at least two takes are playable, open **A/B compare takes** above the rungs. Assign a take to each slot and press **A/B** to switch at the same playhead. Replacing the audible slot plays the replacement from that position. **Live** plots both slots while you listen to one.
 
 ## Controls
 

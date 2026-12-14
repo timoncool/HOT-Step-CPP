@@ -32,6 +32,7 @@ import { execFile } from 'child_process';
 import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 import { config, getFFmpegPath } from '../../config.js';
+import { trainingBaseDir } from './paths.js';
 import { CAPTION_INSTRUCTIONS } from './captionPrompt.js';
 import { normalizeYue2Caption } from '../lireek/prompts.js';
 import { normaliseLyricTags } from './lyricTags.js';
@@ -926,7 +927,7 @@ export async function prepareMossBatch(
   if (opts.wantLyrics) {
     for (const p of audioPaths) {
       const entry = batchPending.get(p);
-      if (entry) lyricsPending.set(p, entry.then(r => r?.lyrics?.trim() || undefined));
+      if (entry) trackLyrics(p, entry.then(r => normalisedBatchLyrics(r?.lyrics)));
     }
   }
 }
@@ -935,7 +936,28 @@ export async function prepareMossBatch(
 
 /** audio path -> lyrics promise, from prepareMossBatch(wantLyrics) or
  *  prepareLocalLyrics. Consumed once by takeLocalLyrics. */
-const lyricsPending = new Map<string, Promise<string | undefined>>();
+const lyricsPending = new Map<string, LocalLyricsEntry>();
+
+// Keep the result on the entry itself so clearing or replacing an entry
+// cannot let an older batch publish results into a newer job.
+interface LocalLyricsEntry {
+  pending: Promise<string | undefined>;
+  result?: { lyrics: string | undefined };
+}
+
+export const LYRICS_NOT_READY: unique symbol = Symbol('lyrics-not-ready');
+
+function trackLyrics(audioPath: string, pending: Promise<string | undefined>): void {
+  const entry: LocalLyricsEntry = { pending };
+  lyricsPending.set(audioPath, entry);
+  void pending.then(lyrics => { entry.result = { lyrics }; }, () => {
+    entry.result = { lyrics: undefined };
+  });
+}
+
+function normalisedBatchLyrics(raw?: string): string | undefined {
+  return raw?.trim() ? normaliseLyricTags(raw.trim()) : undefined;
+}
 
 /**
  * Start Music Flamingo lyric transcription for every path that is not already
@@ -955,7 +977,7 @@ export function prepareLocalLyrics(
     maxSeconds: opts.maxSeconds, signal: opts.signal, log: opts.log,
   }, pending);
   for (const p of todo) {
-    lyricsPending.set(p, pending.get(p)!.then(r => r?.lyrics?.trim() || undefined));
+    trackLyrics(p, pending.get(p)!.then(r => normalisedBatchLyrics(r?.lyrics)));
   }
 }
 
@@ -968,17 +990,72 @@ export async function takeLocalLyrics(
 ): Promise<string | undefined> {
   const pending = lyricsPending.get(audioPath);
   if (pending) lyricsPending.delete(audioPath);
-  const raw = (pending ? await pending : undefined) ?? (await runMossCaption(audioPath, {
+  return (await pending?.pending) ?? normalisedBatchLyrics((await runMossCaption(audioPath, {
     model: 'flamingo', modes: ['lyrics'], prompts: { lyrics: LYRICS_INSTRUCTIONS },
     signal: opts.signal, log: opts.log,
-  })).lyrics?.trim();
-  return raw ? normaliseLyricTags(raw) : undefined;
+  })).lyrics);
 }
 
 /** A track that no longer needs local lyrics (Genius found them). The batch
  *  still produces them; this just stops the entry being kept. */
 export function dropLocalLyrics(audioPath: string): void {
   lyricsPending.delete(audioPath);
+}
+
+/** Take a ready transcript, or report that its prepared batch is still running.
+ *  An empty result leaves the caller free to fall back to a single-track run. */
+export function takeSettledLocalLyrics(audioPath: string): string | undefined | typeof LYRICS_NOT_READY {
+  const entry = lyricsPending.get(audioPath);
+  if (!entry) return undefined;
+  if (!entry.result) return LYRICS_NOT_READY;
+  lyricsPending.delete(audioPath);
+  return entry.result.lyrics;
+}
+
+/** Consume the prepared result after the caption has committed. */
+export function whenLocalLyricsSettled(audioPath: string): Promise<string | undefined> {
+  const entry = lyricsPending.get(audioPath);
+  lyricsPending.delete(audioPath);
+  return entry?.pending ?? Promise.resolve(undefined);
+}
+
+// One atomic JSON file per track keeps every requested mode from the same
+// encode together. Cache errors fall back to encoding the track.
+const mossCacheDir = path.join(trainingBaseDir, 'moss-cache');
+
+function mossCachePath(audioPath: string, model: LocalCaptioner, opts: MossRunOptions, hint: string): string | undefined {
+  try {
+    const { size, mtimeMs } = fs.statSync(audioPath);
+    const key = crypto.createHash('sha1').update(JSON.stringify({
+      audioPath, size, mtimeMs, model, hint,
+      temperature: opts.temperature ?? MOSS_TEMPERATURE,
+      repPenalty: opts.repPenalty ?? MOSS_REP_PENALTY,
+      freqPenalty: opts.freqPenalty ?? MOSS_FREQ_PENALTY,
+      maxSeconds: opts.maxSeconds, maxTokens: opts.maxTokens,
+      prompts: opts.modes.map(mode => [mode, opts.prompts?.[mode] ?? '']),
+    })).digest('hex');
+    return path.join(mossCacheDir, key + '.json');
+  } catch { return undefined; }
+}
+
+function readMossCache(file: string | undefined, modes: MossMode[]): Partial<Record<MossMode, string>> | undefined {
+  if (!file) return undefined;
+  try {
+    const entry = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<Record<MossMode, string>>;
+    if (modes.every(mode => typeof entry[mode] === 'string' && entry[mode]?.trim())) return entry;
+  } catch { /* cache miss */ }
+  return undefined;
+}
+
+function writeMossCache(file: string, result: Partial<Record<MossMode, string>>): void {
+  const tmp = file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  try {
+    fs.mkdirSync(mossCacheDir, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(result), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+  }
 }
 
 /**
@@ -1002,27 +1079,42 @@ function runMossBatch(
   opts: MossRunOptions,
   pending: Map<string, Promise<Partial<Record<MossMode, string>> | undefined>> = batchPending,
 ): Promise<void> {
+  const paths = [...new Set(audioPaths)];
   const settlers = new Map<string, (v: Partial<Record<MossMode, string>> | undefined) => void>();
-  for (const audioPath of audioPaths) {
+  for (const audioPath of paths) {
     pending.set(audioPath, new Promise(resolve => { settlers.set(audioPath, resolve); }));
   }
   const model = opts.model ?? 'moss';
   const name = LOCAL_CAPTIONER_NAMES[model];
+  const todo = paths.flatMap(audioPath => {
+    const hint = (opts.hints?.get(audioPath) ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+    const cacheFile = mossCachePath(audioPath, model, opts, hint);
+    const cached = readMossCache(cacheFile, opts.modes);
+    if (!cached) return [{ audioPath, hint, cacheFile }];
+    settlers.get(audioPath)?.(cached);
+    settlers.delete(audioPath);
+    return [];
+  });
+
+  if (!todo.length) {
+    opts.log?.('info', name + ': all ' + paths.length + ' track(s) served from the durable cache');
+    return Promise.resolve();
+  }
 
   const done = serialised(async () => {
+    opts.signal?.throwIfAborted();
     const resolved = resolveMossPaths(model);
-    if ('missing' in resolved) throw new Error(`${name} unavailable: ${resolved.missing}`);
+    if ('missing' in resolved) throw new Error(name + ' unavailable: ' + resolved.missing);
     const { exe, modelsDir } = resolved.paths;
 
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hs_mossb_'));
-    const bases = audioPaths.map((_, i) => path.join(work, `t${i}`));
+    const bases = todo.map((_, i) => path.join(work, 't' + i));
     try {
       fs.writeFileSync(
         path.join(work, 'list.txt'),
-        audioPaths.map((p, i) => {
-          const hint = (opts.hints?.get(p) ?? '').replace(/[\t\r\n]+/g, ' ').trim();
-          return hint ? `${p}\t${bases[i]}\t${hint}` : `${p}\t${bases[i]}`;
-        }).join('\n'),
+        todo.map(({ audioPath, hint }, i) => hint
+          ? [audioPath, bases[i], hint].join('\t')
+          : [audioPath, bases[i]].join('\t')).join('\n'),
         'utf8',
       );
 
@@ -1049,7 +1141,7 @@ function runMossBatch(
 
       // Reads whatever landed for track i and settles its entry.
       const settle = (i: number) => {
-        const audioPath = audioPaths[i];
+        const { audioPath, hint, cacheFile } = todo[i];
         const resolve = settlers.get(audioPath);
         if (!resolve) return;
         settlers.delete(audioPath);
@@ -1057,22 +1149,34 @@ function runMossBatch(
         for (const mode of opts.modes) {
           // Multi-mode writes <base>.<mode>.txt; single-mode writes -o as
           // given, which for our extensionless bases is the bare base path.
-          const text = [`${bases[i]}.${mode}.txt`, `${bases[i]}.txt`, bases[i]]
-            .filter(p => fs.existsSync(p))
-            .map(p => fs.readFileSync(p, 'utf8').trim())
-            .find(t => t.length > 0);
+          const base = bases[i];
+          const files = opts.modes.length === 1
+            ? [base + '.' + mode + '.txt', base + '.txt', base]
+            : [base + '.' + mode + '.txt'];
+          const text = files.map(file => {
+            try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
+          }).find(Boolean);
           if (text) modeText[mode] = text;
         }
-        resolve(Object.keys(modeText).length > 0 ? modeText : undefined);
+        const result = Object.keys(modeText).length > 0 ? modeText : undefined;
+        // Durable before resolvable: a shutdown after this track must not
+        // lose the encode (see the moss-cache note above runMossBatch).
+        if (result && cacheFile && opts.modes.every(mode => result[mode])
+          && cacheFile === mossCachePath(audioPath, model, opts, hint)) {
+          writeMossCache(cacheFile, result);
+        }
+        resolve(result);
       };
 
-      opts.onProgress?.('caption-loading', audioPaths[0]);
+      opts.onProgress?.('caption-loading', todo[0].audioPath);
+      // Node timers are limited to signed 32-bit milliseconds.
+      const timeout = Math.min(2_147_483_647, Math.max(6 * 60 * 60_000, todo.length * 10 * 60_000));
       await new Promise<void>((resolve, reject) => {
         // A non-zero exit means SOME file failed, not that all did — the CLI
         // captions every readable track first. So resolve either way; per-file
         // settle() decides what actually landed.
         const child = execFile(exe, args,
-          { timeout: 6 * 60 * 60_000, maxBuffer: 64 * 1024 * 1024, signal: opts.signal },
+          { timeout, maxBuffer: 64 * 1024 * 1024, signal: opts.signal },
           (error) => {
             if (error && (error as NodeJS.ErrnoException).name === 'AbortError') { reject(error); return; }
             resolve();
@@ -1081,30 +1185,30 @@ function runMossBatch(
         // `[MOSS] <mode>   -> <base> (N.Ns)` (or `[Flamingo] ...`), one line
         // per written file. A track is complete when all its requested modes
         // have reported.
-        const reported = new Map<number, number>();
-        if (child.stderr) watchMossProgress(child.stderr, opts, audioPaths[0], outputPath => {
+        const reported = new Map<number, Set<string>>();
+        if (child.stderr) watchMossProgress(child.stderr, opts, todo[0].audioPath, (outputPath, mode) => {
           const base = outputPath.replace(/\.(?:prose|mm3|lyrics|yue2)\.txt$/, '').replace(/\.txt$/, '');
           const i = bases.indexOf(base);
           if (i < 0) return;
-          const n = (reported.get(i) ?? 0) + 1;
-          reported.set(i, n);
-          if (n >= opts.modes.length) settle(i);
+          const modes = reported.get(i) ?? new Set<string>();
+          modes.add(mode);
+          reported.set(i, modes);
+          if (opts.modes.every(requested => modes.has(requested))) settle(i);
         });
       });
 
-      audioPaths.forEach((_, i) => settle(i));   // stragglers: read what exists
-      opts.log?.('info', `${name}: batch of ${audioPaths.length} tracks complete`);
+      todo.forEach((_, i) => settle(i));   // stragglers: read what exists
+      opts.log?.('info', `${name}: batch of ${todo.length} tracks complete (${paths.length - todo.length} from cache)`);
     } finally {
-      // Everything unsettled — spawn failure, abort, missing weights — falls
-      // back to a per-track run rather than hanging its consumer.
-      for (const resolve of settlers.values()) resolve(undefined);
-      settlers.clear();
       try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* tmp */ }
     }
   });
   return done.catch((err: any) => {
     if ((err as NodeJS.ErrnoException)?.name === 'AbortError') return;
     opts.log?.('warn', `${name} batch failed (${String(err?.message || err).slice(0, 160)}) — falling back to per-track runs`);
+  }).finally(() => {
+    // Missing weights and pre-spawn failures also release every waiter.
+    for (const resolve of settlers.values()) resolve(undefined);
   });
 }
 

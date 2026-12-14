@@ -240,7 +240,11 @@ What sets it apart:
   playback, and lets you continue, re-plan with a new seed, or cancel before any audio
   is rendered. You can edit the ABC and the lyrics side by side in the sheet; Continue
   renders both and copies the edited lyrics back to the Create panel. You can also paste
-  your own ABC lead sheet to render from.
+  your own ABC lead sheet to render from. Transpose shifts notes and chords by up
+  to an octave, or moves to the requested key when the modes match. Align lyrics
+  (estimate) adds editable `w:` lines to Vocal notes using the section lyrics;
+  check the syllables and placement before continuing. Remove existing `w:` lines
+  first; syllables that do not fit are reported.
 - Tempo source defaults to the UI or preset BPM for the caption; lyric timing uses the
   score's Q: lines and ignores inline changes. Choose Score Q: to use its opening tempo
   in the caption and inline changes for lyric timing. This moves the bar grid and lyric
@@ -586,16 +590,55 @@ validation bounds are defined in the [engine contract](../../engine/docs/HEARTMU
 ACE Music v1 Flash writes a plan (tempo, key, metre, length), an optional ABC score and
 then the music itself, and renders 48 kHz stereo from that. It takes a caption and
 lyrics. You can set a duration or leave it on Auto and let the plan choose. It makes
-one song per request and supports seeds.
+one song per request and supports seeds. The plan picks the tempo, key, metre and sung
+language itself, so Create hides BPM, Key, Time Signature, Vocal Gender and Language
+while Flash is selected. Song Info stays: the title names the file, while artist and
+subject are not used by Flash.
 
-- **LM depth** (1 to 3, default 2) is how many times the language model runs its
-  looped middle block. More passes cost time.
+Captions can be prose or comma-separated tags; upstream trained on descriptive prose.
+In the lyrics, section tags such as `[Chorus]` can carry a short arrangement note
+after a dash, as in `[Chorus - Full Band, Stacked Harmonies]`. In listening tests,
+Flash usually followed arrangement and energy cues such as full band and stacked
+harmonies. It rarely switched to piano only or whispered vocals. When a section
+note asks for different instruments, Flash tends to follow the caption. Lyrics
+with only tags count as instrumental.
+
+The **Generation** dropdown:
+
+- **Solver** defaults to Midpoint at 16 steps, which runs 32 DiT passes per
+  window. Choose AB3 at 15 steps for a faster render with 16 passes per window.
+  In a 40-second test on an RTX 5090, Midpoint added about 0.6 seconds to the
+  median render without streaming and 0.4 seconds with streaming. Playback kept
+  up in all three Midpoint streaming runs. Euler is the first-order solver.
+- **DiT steps** (default 0) uses the solver's own count at 0: 15 for AB3, 16 for
+  midpoint and Euler. Up to 100.
 - **Play While Rendering** (on by default) starts playback while the language model
   is still writing, so audio begins after the first 30-second window. It keeps all
   three models in VRAM at once. Turn it off to render the whole song in one pass; the
   same seed gives slightly different audio either way.
-- The finished song's details show the plan and, when the planner wrote playable bars,
-  the ABC score.
+- **Seam redo** (12, 16 or 32 frames, default 16; streaming only) is how many overlap
+  frames each window denoises again before it crossfades into the last one.
+- Guidance (CFG) is not offered: upstream's Flash DiT runs at guidance 1 only.
+
+The **LM** dropdown:
+
+- **LM depth** (1 to 3, default 2) is how many times the language model runs its
+  looped middle block. More passes cost time. Upstream reports that 3 scores slightly
+  higher on its benchmark but follows the prompt less closely than 1.
+- **Write a score** (on by default) has the LM write an ABC score between the plan
+  and the music. Off skips it, so the music starts sooner.
+- **Plan sampling**, **Score sampling** and **Music sampling** fold open to the
+  temperature, top K, top P, repetition penalty and penalty window of each stage.
+  The defaults are upstream's evaluated settings: plan 1.0 / 30 / 0.9 / 1.0 / 0,
+  score 0.7 / 30 / 0.9 / 1.005 / 100, music 1.0 / 100 / 0.95 / 1.2 / 50. A window of
+  0 or a penalty of 1 turns the penalty off. Upstream's advice for music: lower
+  temperature is safer and more repetitive, higher gives more variety and more
+  mistakes. A strong plan penalty can stop the plan from parsing, and the render
+  then fails after five attempts.
+
+The finished song's details show the plan, the settings above, the LM, DiT and
+decoder files that rendered it and, when the planner wrote playable bars, the ABC
+score.
 
 Flash has no adapters, post-processing, Cover Studio or other studios yet; the
 sidebar lists only what it can use. Install the "ACE Music v1 Flash" pack from the
@@ -603,8 +646,9 @@ Model Manager. It needs the language model, the DiT and the decoder, about 10.4 
 Two smaller packs quantize the language model and the DiT: "(Q8_0)", about 6.9 GB
 and closest to the full pack, and "(Q4_K_M)", about 5.1 GB, which drifts further
 from the full-precision render of the same seed. With more than one installed,
-pick the files under Models in the generation bar; with none picked, Flash uses
-the largest installed.
+pick the files under Models in the generation bar. With none picked, Flash uses the
+Q8_0 language model when it is installed, because it is faster and smaller than the
+full-precision file and stays close to it, and the largest installed file otherwise.
 The weights use the ACE Music v1 Flash Community License: commercial use is allowed
 under USD 500k annual revenue, and apps must credit [ACE Music](https://acemusic.ai),
 which HOT-Step shows while Flash is selected and on the About page.

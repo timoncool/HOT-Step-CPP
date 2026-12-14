@@ -38,11 +38,28 @@ cannot render a song.
 when all three are present. `POST /flash/synth` accepts a caption, lyrics,
 optional duration in seconds, depth 1 to 3 (default 2), a seed and optional
 `lm`, `dit` and `decoder` file names from `/flash/props`. The engine lists each
-bucket largest file first and renders with the first when no name is given, so
-the full-precision files win over quants. The server keeps the Model picker's
-choice in the `flash_models` setting.
+bucket largest file first and renders with the first when no name is given,
+except that a Q8_0 LM (by its `general.file_type`, not its file name) moves to the
+front of the LM list when one is installed
+(faster and smaller than full precision, measured below). The server keeps the
+Model picker's choice in the `flash_models` setting.
+
+Optional fields set what upstream's API exposes, with upstream's ranges. Missing
+fields use these defaults:
+
+| Field | Default | Accepted |
+|---|---|---|
+| `sampling.plan`, `sampling.abc`, `sampling.music` | plan 1.0 / 30 / 0.9 / 1.0 / 0, abc 0.7 / 30 / 0.9 / 1.005 / 100, music 1.0 / 100 / 0.95 / 1.2 / 50 | per stage, any of `temperature` 0.05-2, `top_k` 1-1000, `top_p` 0.01-1, `penalty` 1-2, `window` 0-100 (window 0 turns the penalty off) |
+| `abc` | `true` | `false` skips the score and tells the LM `use_abc: false` throughout, as upstream does |
+| `sampler` | `midpoint` | `ab3`, `midpoint`, `euler` |
+| `steps` | 15 for AB3, 16 otherwise | 1-100 solver intervals. DiT passes: AB3 steps + 1, midpoint 2 x steps, Euler steps |
+| `redo` | 16 | 12, 16 or 32 overlap frames denoised again per streaming window |
+
+Upstream's 1-20 guidance scale is not ported: upstream's own Flash DiT rejects
+any scale other than 1 and has no unconditional branch.
 The shared `/job` endpoints report progress, return a 48 kHz stereo WAV and
-handle cancellation. The completed status contains the plan and the ABC score
+handle cancellation. The completed status contains the plan (with the LM, DiT
+and decoder file names that rendered it under `models`) and the ABC score
 when the planner produced playable bars. In the classic UI, select ACE Music
 Flash and open the finished song's details to see its plan and score.
 The whole-song path renders the DiT after the LM finishes.
@@ -58,19 +75,21 @@ at `dd00bae` (Apache-2.0); each header names its reference file.
 | `lm.h` | The looped Qwen3.5 LM. A prelude of `loop_start` layers, a core of `loop_length` layers visited 1 to 3 times, then a coda; three of every four layers are gated delta nets. Each executed layer keeps its own cache slot (KV, or conv and delta state), so later visits of the core do not share state. One sequence per model. The head scores only the rows of the current stage's token range. `flash_lm_load_lora` adds an adapter from `ace-train flash-lm-train` beside the weights rather than merging it, because bf16 weights would round away most of a LoRA delta; with no adapter the graph is unchanged |
 | `sampler.h` | `distribution()` and `pick()` from upstream's `acemusic-lm.cpp`, reading a logits window that starts at the stage's first token. The uniform draw comes from `mt19937_64` bits, so one seed gives one song on every standard library |
 | `flash-contract.h` | The stage protocol: plan, optional ABC score, then music tokens, with the conditioning text and the token ranges of each stage |
-| `dit.h`, `dit-generate.h` | The 2B DiT (a Qwen3.5-style tower plus a text tower) and its flow solver: 15 AB3 steps plus one midpoint, 16 evaluations per window, conditional only (no APG) |
+| `dit.h`, `dit-generate.h` | The 2B DiT (a Qwen3.5-style tower plus a text tower) and its flow solver: 16 midpoint steps by default, 32 evaluations per window. AB3 and Euler are also available. Conditional only (no APG or CFG). `dit_load_lora` runs a backbone adapter from `ace-train flash-dit-train` beside the weights (a merge would round away most of the delta in F16 or quantized weights). `dit_frame_condition` and `dit_encode_condition` build the source, mask, time marks and text encodings that inference, the trainer and `flash-dit-base-loss` all use |
 | `audio-decoder.h`, `istft.h` | The convolutional decoder, which predicts a spectrum, and the inverse STFT (FFT 4096, hop 480) to 48 kHz stereo. 1920 samples per latent frame |
-| `flash-pipeline.h` | Plan, score, music, DiT, decode as one job with progress and cancel checks between steps. `Request::lora` (and `lora_scale`) loads an LM adapter for the job |
+| `flash-pipeline.h` | Plan, score, music, DiT, decode as one job with progress and cancel checks between steps. `Request::lora` (and `lora_scale`) loads an LM adapter for the job, `dit_lora` (and `dit_lora_scale`) a DiT adapter |
 | `flash-stream.h` | The streaming render, below |
 | `flash-server.h` | `/flash/props`, `/flash/synth` and `/flash/stream` |
 | `flash-lm-train-graph.h` | LoRA training graph for one LM layer, the loop boundary and the head, built only from ops with a backward pass: the causal conv as shifted views, exact attention with the KV heads expanded, `GATED_DELTA_NET_BACK` for the delta rule |
 | `flash-lm-train-stack.h` | The stack walker: per-layer recompute, LoRA gradients summed over both core visits, the prelude's gradient through the loop write only, a detached prefix that leaves conv and delta state and K/V for the window, and a `supports_op` probe that fails before a step if any node cannot run on the backend |
+| `flash-dit-train-graph.h` | DiT LoRA training: the 24 backbone layers from ops with a backward pass (the conv's padding and the refiner's concat become ACC, exact unmasked attention, reversed delta layers as GET_ROWS around the causal scan), the refiner read with its gradient into the query, the flow loss, the per-layer walker and its `supports_op` probe. Text towers and the backbone input stay frozen. Matmuls run strict F32: F16 compute underflows the flow loss's gradients |
+| `train/flash-dit-train-run.h` | `ace-train flash-dit-train`: one song window, flow time and noise per accumulated step, AdamW, adapters saved every `--save-every` steps ([Flash DiT LoRA training](#flash-dit-lora-training)) |
 
 Streaming (`stream: true` on `/flash/synth`, the "Play While Rendering" toggle in
 the UI, on by default) runs DiT windows while the LM is still writing music
 tokens, so all three models stay loaded at once. Windows are 768 latent frames
 (30.72 s): the last 256 frames of the previous window plus 512 new ones. Of the
-256 overlap frames, the last 16 are denoised again and the rest are held.
+256 overlap frames, the last 16 (`redo`) are denoised again and the rest are held.
 Audio up to 256 frames before a window's end is final and is published at once;
 the unstable tail waits for the next window and is crossfaded into it.
 `GET /flash/stream?id=` serves the live audio as concatenated WAVs through MM3's
@@ -96,6 +115,14 @@ Probes, each of which exits 1 when a gate misses or a graph node runs on the CPU
   Gate 4 loads the fixture adapter into the inference LM (`lm.h`) and checks its
   next-token logits against the training graph's: cosine at least 0.999 and a gap
   at most a tenth of the adapter's own effect, so a misplaced pair fails.
+- `flash-dit-train-gate <dit.gguf> <dit-oracle dir> --gate 2|3|4 [--backend NAME] [--native] [--tf32]`:
+  DiT LoRA gradient parity against the same oracle. Gate 2 is backbone layers 16,
+  17, 21 and 23 (forward delta, reversed delta, both refiner kinds) alone on the
+  CPU; gate 3 is the whole backbone on one corpus window, on `CUDA0`. `--tf32`
+  drops strict F32 matmuls, for comparison. Gate 4 loads the fixture adapter into the
+  inference DiT (`dit.h`) after the trainer has written and re-read it, and checks the
+  velocity against the training graph's: a gap of at most a tenth of the adapter's own
+  effect, so a rendered adapter does what the trainer trained.
 
 ### Flash LM LoRA training
 
@@ -112,25 +139,63 @@ Each step trains one window of `--window` music tokens at a random offset in one
 song. Everything before the window (prompt, plan, score and earlier music) runs
 forward only, in chunks of `--chunk` tokens, as its detached prefix. The loss is
 the mean cross-entropy over the rows the music stage samples from: the 32,768
-music rows and both stop tokens. A song that ended before its requested length
-gets `<|im_end|>` as its last target (the base model gives it about -0.3
-log-probability there, `<|endoftext|>` about -25), so an adapter learns when songs
-end, not only what they play. AdamW with a linear warm-up. The trainer rebuilds each song's
+music rows and both stop tokens. A song whose music ended on a stop token gets
+that token as its last target, so an adapter learns when songs end, not only what
+they play. `flash-corpus` records how each song's music ended in `music_end` (the
+stop token, `length` or `context`). Older rows lack it: a song shorter than its
+requested length counts as ended on `<|im_end|>` (the base model gives it about
+-0.3 log-probability there, `<|endoftext|>` about -25), unless it came within 512
+tokens of where the LM's context would run out, in which case it gets no stop
+label. AdamW with a linear warm-up. The trainer rebuilds each song's
 music prefix from `manifest.jsonl`. The corpus keeps the plan's fields but not its
 text, so the plan is written back in the model's field order; a long caption may
 wrap differently from what the model wrote. `--match` keeps the songs whose
 caption contains the text; the last `--holdout` of them by id stay out of
-training and are listed in `songs.json`. `--out` must be empty or new; the
-trainer writes `adapter-stepNNNNNN.safetensors` files and `train_log.jsonl` there.
+training and are listed in `songs.json`. `--out` must not exist yet: the trainer
+claims it with one directory create, so two runs cannot share it, and writes `adapter-stepNNNNNN.safetensors` files and `train_log.jsonl` there.
 There is no resume.
 
 `flash-corpus` takes an optional `lora` path and `lora_scale` per prompt line, so
 one prompt list renders the base model and every saved adapter with the same
-seeds. A base render is bit-identical across runs.
+seeds. A base render is bit-identical across runs. The corpus tool uses AB3 at 15 steps
+and records the solver and step count in the manifest recipe.
+A DiT adapter renders the same way through `dit_lora` and `dit_lora_scale`; with the LM adapter
+left off, the LM writes the same tokens, so the base and every DiT rung differ only in the DiT.
+
+### Flash DiT LoRA training
+
+`ace-train flash-dit-train` trains a LoRA on the Flash DiT backbone from songs
+that carry exact music tokens and DiT latents: `flash-corpus` renders, or a real
+album prepared by `engine/tools/flash-encoder/prepare_album.py` (same
+`manifest.jsonl` layout; latents come from the encoder, then per-song refinement
+through the frozen decoder, see the [encoder runbook](../../engine/tools/flash-encoder/README.md)).
+
+```
+ace-train flash-dit-train --dit dit.gguf --lm lm.gguf --corpus DIR --out DIR [--match <caption text>]
+    [--rank 16] [--alpha 16] [--lr 1e-4] [--steps 2000] [--save-every 250]
+    [--window 768] [--accum 1] [--seed 1]
+```
+
+Each step takes `--accum` windows of `--window` frames at random offsets in random
+songs. A window gets a flow time drawn uniformly and the seeded noise inference
+uses, and trains the flow loss of `flash-dit-train-graph.h`: x_t = (1 - t) x0 + t eps,
+target eps - x0, one conditional evaluation. The conditions (silence source, mask,
+time marks, caption and lyric text) come from the code inference runs. The text
+towers run once per song before training. `--out` must not exist yet; the trainer
+writes `songs.json`, `train_log.jsonl` and `adapter-stepNNNNNN.safetensors`. There is
+no resume. Matmuls run strict F32 (see the graph header).
 
 `flash-tokenizer-test` takes the converted LM, oracle tokenizer JSON, the
 24-layer intermediate, DiT and decoder GGUF paths, in that order. It checks
 family detection, tokenizer caching and exact IDs for every fixture case.
+
+### Flash audio-to-latent encoder
+
+The experiment trains a PyTorch encoder on the audio and latents from
+`flash-corpus`. The evaluation measures paired flow loss with
+`flash-dit-base-loss` and compares real recordings with reconstructions
+from encoder and refined latents. See the [encoder runbook](../../engine/tools/flash-encoder/README.md)
+for training, refinement and the blind listening test.
 
 ### Flash quant ladder
 
@@ -2019,7 +2084,7 @@ for the tensor format, generation warning and CPU regression check.
 | `sa3-train` | Train a Stable Audio 3 Medium DoRA-rows adapter on CUDA or CPU (see [Stable Audio 3 training](#stable-audio-3-training)) |
 | `sa3-train-check` | Replay the official SA3 trainer capture; exits 77 when the fixtures or the base DiT are absent |
 | `yue2-preprocess` | Audio folder to cached YuE2 VAE latents and a manifest. Skips `*.engine.wav` (old server conversion-cache leftovers, duplicates of real tracks), as the dataset scanner does |
-| `yue2-tokenize` | Fill a YuE2 manifest's codec ids. `--dump-mert` also writes `codes/<stem>.mert.f16`, the tokenizer head's exact instance-normed `[T25, 1024]` MERT input, for head-training experiments |
+| `yue2-tokenize` | Fill a YuE2 manifest's codec ids. `--dump-mert` also writes `codes/<stem>.mert.f16`, the tokenizer head's exact instance-normed `[T25, 1024]` MERT input, for head-training experiments. `--dump-mert-blocks 8,12,16` adds `codes/<stem>.mert.bNN.f16` per Conformer block, same interpolation and instance norm (block 20 is the plain file) |
 | `yue2-align` | Fill word timings for the AR lyric-cursor loss |
 | `yue2-guide` | One audio file to a source guide (`--audio`, `--out`, `--topk 64`, `--lufs -14`): the real-audio tokenizer's top-K codes per 25 Hz frame, read by the YuE2 semantic stage through `guide_path` (`yue2/yue2-guide.h`) |
 | `yue2-sheet` | Fill the ABC lead sheet with SheetSage2; `--melody-only` serves cover inference, while training keeps full score by default |
@@ -2031,6 +2096,7 @@ for the tensor format, generation warning and CPU regression check.
 | `yue2-batch-check` | CPU self-check of the AR sequence layouts the joint trainer builds, no model needed |
 | `heartmula-prepare` | Sample list (audio, tags, lyrics) to HeartCodec codes and prompt ids, one sample per track, none cut ([HeartMuLa training](#heartmula-training)) |
 | `flash-lm-train` | Train an ACE Music Flash LM LoRA on `flash-corpus` songs ([Flash LM LoRA training](#flash-lm-lora-training); [flags](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) |
+| `flash-dit-train` | Train an ACE Music Flash DiT LoRA on songs with exact tokens and latents ([Flash DiT LoRA training](#flash-dit-lora-training); [flags](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) |
 | `heartmula-train` | Train a HeartMuLa backbone LoRA from a prepared cache; `--stop-after` and `--resume` drive checkpoint previews; `--eval` scores the base or adapters on held-out samples instead ([HeartMuLa training](#heartmula-training)) |
 | `roundtrip` | One track through a backend's training encode and straight back to audio, to hear what an adapter can learn from it ([Training roundtrip](#training-roundtrip)) |
 | `spike` | Phase-0 evidence runs |
@@ -2043,6 +2109,8 @@ Preparation tokenizes these prefixes; `yue2-joint-train --caption-dropout <p>`
 selects them during training. HOT-Approved uses this preparation flag with the
 trigger, falling back to the dataset slug. Older prepared datasets need
 re-preparing; the server invalidates the old Fixed recipe preparation cache.
+
+The engine prepared dataset reader accepts manifests up to 1 GiB and 16 GiB of latent payload; it holds all latents in RAM. The server limits YuE2 manifests to 256 MiB; split larger datasets.
 
 Every prepared track must fit the 24,576-token context in full, because the
 planner trains on the whole song: the longer prompt prefix, plus the ABC sheet,
