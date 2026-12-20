@@ -6,7 +6,7 @@
 //
 // prompts.jsonl: one object per line: id, caption, lyrics, seconds, seed, depth, lora, lora_scale,
 // dit_lora and dit_lora_scale (the last five optional; lora is an ace-train flash-lm-train
-// adapter, dit_lora an ace-train flash-dit-train one).
+// adapter, dit_lora an ace-train flash-dit-train one). Optional duration_mode: target or limit.
 // Writes under DIR: audio/<id>.wav (48 kHz stereo s16), tokens/<id>.npy (int32 [n], 0-based music
 // vocabulary, 25 per second), latents/<id>.npy (float32 [n,128], the DiT output the decoder reads),
 // and one line per finished song in manifest.jsonl. The manifest line is written last, so it is the
@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../src/flash/flash-contract.h"
+#include "../src/flash/flash-duration.h"
 #include "../src/flash/audio-decoder.h"
 #include "../src/flash/dit-generate.h"
 #include "../src/flash/flash-stream.h"
@@ -142,7 +143,6 @@ int main(int argc, char ** argv) {
         request.steps    = 15;
         request.caption  = str(p, "caption");
         request.lyrics   = str(p, "lyrics");
-        request.duration = yyjson_get_num(yyjson_obj_get(p, "seconds"));
         request.seed     = yyjson_get_uint(yyjson_obj_get(p, "seed"));
         request.depth    = yyjson_obj_get(p, "depth") ? (int) yyjson_get_int(yyjson_obj_get(p, "depth")) : 2;
         request.lora     = str(p, "lora");
@@ -154,6 +154,7 @@ int main(int argc, char ** argv) {
         using clock = std::chrono::steady_clock;
         const auto secs = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
         try {
+            request.duration_mode = flash::parse_duration(p, "seconds", request.duration);
             flash::Result result;
             const auto t0     = clock::now();
             const auto music  = pipeline.compose(request, lm, result);
@@ -187,6 +188,7 @@ int main(int argc, char ** argv) {
             yyjson_mut_obj_add_uint(m, o, "seed", request.seed);
             yyjson_mut_obj_add_int(m, o, "depth", request.depth);
             d("seconds_requested", request.duration);
+            if (const char * mode = flash::duration_mode_name(request.duration_mode)) s("duration_mode", mode);
             s("plan_caption", result.plan.caption);
             s("plan_bpm", result.plan.bpm);
             s("plan_key", result.plan.key);

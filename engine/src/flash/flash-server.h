@@ -266,12 +266,7 @@ static Request parse_request(const std::string & body, MM3PluginSel * plugins = 
             chat_prompt(request.plan_caption, request.lyrics, true, true);
         }
     }
-    if (auto * duration = yyjson_obj_get(root, "duration")) {
-        request.duration = yyjson_get_num(duration);
-        if (!yyjson_is_num(duration) || request.duration < 2.0 / token_rate || request.duration > max_duration) {
-            throw std::runtime_error("Flash duration must be between 0.08 and 600 seconds");
-        }
-    }
+    request.duration_mode = parse_duration(root, "duration", request.duration);
     if (auto * depth = yyjson_obj_get(root, "depth")) {
         if (!yyjson_is_uint(depth) || yyjson_get_uint(depth) < 1 || yyjson_get_uint(depth) > 3) {
             throw std::runtime_error("Flash depth must be 1, 2 or 3");
@@ -386,6 +381,9 @@ static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, 
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "keyscale", result.plan.key.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "timesignature", result.plan.metre.c_str());
         yyjson_mut_obj_add_real(doc.get(), plan, "duration", result.plan.duration);
+        if (const char * mode = duration_mode_name(request.duration_mode)) {
+            yyjson_mut_obj_add_str(doc.get(), plan, "duration_mode", mode);
+        }
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "language", result.plan.language.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "caption", result.plan.caption.c_str());
         // How the music ended: the stop token, or "length" / "context" when a limit cut it off.

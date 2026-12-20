@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flash-contract.h"
+#include "flash-duration.h"
 #include "audio-decoder.h"
 #include "dit-generate.h"
 #include "flash-stream.h"
@@ -30,6 +31,7 @@ struct Request {
     std::string keyscale, timesignature, language, plan_caption;
     std::vector<std::string> plan_triggers;
     double bpm = 0, duration = 0;
+    DurationMode duration_mode = DurationMode::Legacy;
     bool plan_caption_prompt = false;
     int depth = 2;
     uint64_t seed = 0;
@@ -73,7 +75,7 @@ struct Result {
     Plan plan;
     std::string score, wav;
     // How the music stage ended: the stop token it sampled (<|im_end|>, <|endoftext|>),
-    // "length" at the requested duration, or "context" where the LM's context ran out.
+    // "length" at the music token ceiling, or "context" where the LM's context ran out.
     std::string music_end;
     std::vector<std::string> warnings;  // one line per repeat-guard recovery in the music stage
     std::vector<int32_t> music;  // the music tokens that rendered it, 0..32767 at 25 per second
@@ -304,7 +306,8 @@ private:
         }
         const auto & later_caption = req.plan_caption_prompt ? req.plan_caption : req.caption;
         const std::string later_chat = chat_prompt(later_caption, req.lyrics, use_abc, req.plan_caption_prompt);
-        const int limit = req.duration ? (int) std::floor(req.duration * token_rate) : max_music_tokens;
+        const DurationPolicy timing{req.duration, req.duration_mode};
+        const int limit = timing.music_tokens();
         // Reserve the requested music tokens plus the prompt, plan and score.
         // Upstream's C++ backend runs this LM at its trained 24,576-token context (backend/cpp/lm.py).
         const int capacity = std::min((int) GGML_PAD(limit + plan_limit + score_limit + 4608, 256), 24576);
@@ -332,15 +335,15 @@ private:
         // Without a score the whole conversation says use_abc: false, as upstream's does.
         const std::string chat = req.plan_caption_prompt ? chat_prompt(req.caption, req.lyrics, use_abc) : later_chat;
         std::map<std::string, std::string> given;
-        if (req.duration) given["duration"] = duration_text(req.duration);
+        if (timing.given()) given["duration"] = duration_text(req.duration);
         if (req.bpm) given["bpm"] = duration_text(req.bpm);
         if (!req.keyscale.empty()) given["keyscale"] = quoted_plan_text(req.keyscale);
         if (!req.timesignature.empty()) given["timesignature"] = quoted_plan_text(req.timesignature);
         if (!req.language.empty()) given["language"] = plan_language_text(req.language);
-        const bool legacy_plan = given.size() == (req.duration ? 1u : 0u);
+        const bool legacy_plan = given.size() == (timing.given() ? 1u : 0u);
         std::map<std::string, PlanField> fields;
         std::string plan = write_plan(*lm, chat, planner, given, req.seed, fields, result.plan, legacy_plan);
-        const double seconds = req.duration ? req.duration : std::clamp(result.plan.duration, 30.0, (double) max_duration);
+        const double seconds = timing.plan_seconds(result.plan.duration);
         if (seconds != result.plan.duration) {
             const auto & duration = fields.at("duration");
             plan.replace(duration.offset, duration.length, duration_text(seconds));
