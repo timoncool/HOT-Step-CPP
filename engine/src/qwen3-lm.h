@@ -90,7 +90,8 @@ struct Qwen3LM {
     ggml_backend_sched_t sched;
     bool                 use_flash_attn;
     bool                 clamp_fp16;  // clamp hidden state on sub-Ampere CUDA (FP16 accumulation overflow)
-    float                ffn_down_scale;  // qwen3_build_mlp down_scale: 1/16 on Metal, else 1
+    float                ffn_down_scale;  // qwen3_build_mlp down_scale: 1/16 on Metal and Vulkan, else 1
+    bool                 vk_f32_acc;      // Vulkan: quantized matmuls accumulate in F32 (qw3lm_vk_f32_acc)
 
     // KV cache: per-set, per-layer [D, max_seq, Nkv] f16
     struct ggml_context * kv_ctx;
@@ -243,7 +244,29 @@ static void qw3lm_init_backend(Qwen3LM * m) {
     m->clamp_fp16     = false;
     // Power of two, so the scaling itself is exact in f32. 1/16 leaves about
     // 13x headroom over the largest SwiGLU value measured.
-    m->ffn_down_scale = strncmp(ggml_backend_name(m->backend), "MTL", 3) == 0 ? 1.0f / 16.0f : 1.0f;
+    // Vulkan too: its coopmat kernels stage F32 activations as F16 before a
+    // quantized matmul, so the 1.7B's SwiGLU outliers garble or go non-finite (#350).
+    m->ffn_down_scale = strncmp(ggml_backend_name(m->backend), "MTL", 3) == 0 ||
+                                strncmp(ggml_backend_name(m->backend), "Vulkan", 6) == 0
+                            ? 1.0f / 16.0f
+                            : 1.0f;
+    m->vk_f32_acc = strncmp(ggml_backend_name(m->backend), "Vulkan", 6) == 0;
+}
+
+// ggml-vulkan's coopmat kernels accumulate quantized matmuls in F16 unless the
+// node asks for F32, and the LM's Vulkan output then drifts from CUDA's (#350).
+// Vulkan only: on CUDA the same hint sends cuBLAS-fallback prefills through F32
+// staging and doubles their scratch. Call after the graph is built, before alloc.
+static void qw3lm_vk_f32_acc(const Qwen3LM * m, struct ggml_cgraph * gf) {
+    if (!m->vk_f32_acc) {
+        return;
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        struct ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->op == GGML_OP_MUL_MAT && ggml_is_quantized(t->src[0]->type)) {
+            ggml_prec_set_acc(t, GGML_PREC_F32);
+        }
+    }
 }
 
 // Allocate KV cache
@@ -732,6 +755,7 @@ static void qw3lm_forward(Qwen3LM * m, const int * token_ids, int n_tokens, int 
     ggml_set_name(lgt, "logits");
     ggml_set_output(lgt);
     ggml_build_forward_expand(gf, lgt);
+    qw3lm_vk_f32_acc(m, gf);
 
     // Schedule + allocate
     ggml_backend_sched_reset(m->sched);
@@ -884,6 +908,7 @@ static void qw3lm_forward_verify(Qwen3LM * m, const int * token_ids, int n_token
     ggml_set_name(lgt, "logits");
     ggml_set_output(lgt);
     ggml_build_forward_expand(gf, lgt);
+    qw3lm_vk_f32_acc(m, gf);
 
     // Allocate
     if (!ggml_backend_sched_alloc_graph(m->sched, gf)) {
@@ -1160,6 +1185,7 @@ static void qw3lm_forward_batch(Qwen3LM *   m,
         ggml_set_name(lgt, "logits");
         ggml_set_output(lgt);
         ggml_build_forward_expand(gf, lgt);
+        qw3lm_vk_f32_acc(m, gf);
 
         if (!static_graph_alloc(&m->batch_graph.graph, m->backend, m->sched, gf)) {
             fprintf(stderr, "[LM] FATAL: failed to allocate graph (batch decode, N=%d)\n", N);

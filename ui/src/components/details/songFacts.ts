@@ -59,6 +59,19 @@ export function flashScore(song: Song): string {
   return songBackend(song) === 'flash' && typeof score === 'string' ? score : '';
 }
 
+/** Music tokens saved beside a Flash song (frames at 25 per second); 0 for songs from before they were kept. */
+export function flashCodeFrames(song: Song): number {
+  const frames = params(song)?.flashCodeFrames;
+  return songBackend(song) === 'flash' && Number.isInteger(frames) && frames > 0 ? frames : 0;
+}
+
+export function yue2Score(song: Song): string {
+  if (songBackend(song) !== 'yue2') return '';
+  const gp = params(song);
+  return [gp?.yue2Abc, gp?.yue2Request?.abc]
+    .find((abc): abc is string => typeof abc === 'string' && !!abc.trim()) ?? '';
+}
+
 function params(song: Song): any {
   return (song.generationParams || song.generation_params) as any;
 }

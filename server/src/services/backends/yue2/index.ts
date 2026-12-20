@@ -340,6 +340,8 @@ export interface Yue2CoverSubmission extends Partial<CoverScoreChoices> {
   sourceLabel?: string;
   /** Reviewed full score, retained beside the score actually rendered. */
   fullScore?: string;
+  /** The rendered score before Free tempo removed its Q: lines (tempo clock only). */
+  clockScore?: string;
   /** Set at submission when Ins supplies the missing vocal melody. */
   melodyFromInstrument?: true;
   /** Follow source: steer the composer with the source recording itself
@@ -375,12 +377,14 @@ export function yue2CoverFromSubmission(submission: Readonly<Record<string, unkn
   // Validate marker fields even when this reads an older captured envelope.
   coverScoreChoices(rawChoices as Partial<CoverScoreChoices>);
   const fullScore = typeof r.fullScore === 'string' ? r.fullScore : undefined;
+  const clockScore = typeof r.clockScore === 'string' ? r.clockScore : undefined;
   const guide = yue2CoverGuide(r.guide);
   if (guide && sourceKind === 'musicxml') throw new Error('Follow source needs a source recording; a MusicXML cover has none.');
   return { ...(sourceId ? { sourceId } : {}), ...(sourceKind === 'musicxml' ? { sourceKind } : {}),
     ...(sourceLabel ? { sourceLabel } : {}),
     ...rawChoices as Partial<CoverScoreChoices>,
     ...(fullScore !== undefined ? { fullScore } : {}),
+    ...(clockScore !== undefined ? { clockScore } : {}),
     ...(r.melodyFromInstrument === true ? { melodyFromInstrument: true as const } : {}),
     ...(guide ? { guide } : {}) };
 }
@@ -446,13 +450,15 @@ function resolveRequest(submission: Readonly<Record<string, unknown>>): Resolved
   if (continuation) options.yue2Continuation = continuation;
   if (cover && coverAbc) {
     const choices = coverScoreChoices(cover);
+    // `choices` spreads the raw cover, so a resubmitted cover carries its old clockScore: drop it, recompute below.
+    const { clockScore: _staleClock, ...pickedChoices } = choices as typeof choices & { clockScore?: string };
     const score = transformCoverScore(coverAbc, choices);
     // Dropping the instrumental voices can leave nothing to sing.
     if (!soundingFor(score.renderedAbc)) throw new Error(EMPTY_COVER_SCORE_ERROR);
     options.yue2Cover = { ...(cover.sourceId ? { sourceId: cover.sourceId } : {}),
       ...(cover.sourceKind ? { sourceKind: cover.sourceKind } : {}),
       ...(cover.sourceLabel ? { sourceLabel: cover.sourceLabel } : {}),
-      ...choices, fullScore: typeof submission.yue2Abc === 'string' ? submission.yue2Abc.trim() : score.fullScore,
+      ...pickedChoices, ...(choices.tempo === 'free' ? { clockScore: score.clockScore } : {}), fullScore: typeof submission.yue2Abc === 'string' ? submission.yue2Abc.trim() : score.fullScore,
       ...(coverAbc !== (submission.yue2Abc as string).trim() ? { melodyFromInstrument: true as const } : {}), ...(cover.guide ? { guide: cover.guide } : {}) } satisfies Yue2CoverSubmission;
     options.yue2Abc = score.renderedAbc;
     options.yue2CfgScale = choices.cfgScale;
@@ -1131,6 +1137,18 @@ async function capabilities(): Promise<BackendCapabilities> {
             + 'every generation until you clear it. Needs Chain of Thought melody or full, and '
             + 'it replaces the score preview, since there is nothing left to plan.',
         default: '',
+        visible_when: { key: 'yue2Cot', not_equals: 'off' },
+      },
+      {
+        key: 'yue2FollowLyricTags',
+        type: 'toggle',
+        section: 'Lead sheet',
+        label: 'Follow lyric tags',
+        hint: 'The planner writes one section for each [Tag] line in the lyrics, in the same order, '
+            + 'labelled with the tag\'s own text, so the score pairs with the lyrics as you wrote them. '
+            + 'Off = the planner picks its own structure, which can add an intro, interlude or outro, '
+            + 'or split a block in two. Lyrics with no tags are planned freely either way.',
+        default: true,
         visible_when: { key: 'yue2Cot', not_equals: 'off' },
       },
       {

@@ -238,9 +238,11 @@ changed the song enough to need it.
 New and refined titles end with the name of the model that wrote them, for
 example "Title - Model Name".
 
-"Curated Profile" (building a profile from hand-picked songs across several
-albums, offered on an artist with two or more albums) is present in the UI but
-its backend endpoint is not implemented yet. Expect it to fail.
+For an artist with two or more albums, choose **Build Curated Profile**, then
+pick songs with lyrics from the artist's albums. Lyric Studio uses the selected
+profiling model and saves the result to a dedicated **Curated Profile** album.
+Building it again replaces the song selection in that album. Any album you
+created with the same name keeps its songs.
 
 MM3 and YuE2 caption source pickers (nearest tempo / named track / custom)
 follow the active engine's capability manifest and appear when the album's own
@@ -256,6 +258,10 @@ profiles, presets or drafts refreshes their saved lists while unsaved lyric
 text stays in the editor. Reconnecting a workflow stream refreshes its status
 without repeating the render command.
 
+## Arrangement notes
+
+In Tiers Create, select Lab. In the lyric sheet, choose a section and an arrangement note to insert a tag such as `[Chorus - Full Band]`. The searchable suggestions come from ACE Music Flash example prompts. Edit the inserted tag to combine notes or change the section name.
+
 ## Related
 
 - [Custom-Gen](create.md)
@@ -264,3 +270,4 @@ without repeating the render command.
 - [Adapters](../adapters.md)
 - [Getting started](../getting-started.md)
 - [Configuration reference](../../dev/config.md)
+

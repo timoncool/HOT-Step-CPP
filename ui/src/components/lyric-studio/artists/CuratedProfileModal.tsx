@@ -1,3 +1,4 @@
+import { useBackdropDismiss } from '@/components/shared/overlays/useBackdropDismiss';
 import { openCuratedProfile } from '@/services/curatedProfileTransport';
 import { useQueries } from '@tanstack/react-query';
 import { changed, snapshotOptions } from '@/queries/cover-lyrics/reads';
@@ -33,16 +34,13 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
   const { t } = useTranslation();
   const [selections, setSelections] = useState<SelectionMap>({});
   const [building, setBuilding] = useState(false);
-  const [streamPhase, setStreamPhase] = useState('');
-  const [streamText, setStreamText] = useState('');
+  const backdropDismiss = useBackdropDismiss(() => { if (!building) onClose(); });
 
   useEffect(() => {
     if (isOpen) {
       setSelections({});
       setExpandedAlbumId(null);
       setBuilding(false);
-      setStreamPhase('');
-      setStreamText('');
     }
   }, [isOpen]);
 
@@ -80,10 +78,8 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
   const totalSelected = (Object.values(selections) as Set<number>[]).reduce((sum, set) => sum + set.size, 0);
 
   const handleBuild = useCallback(async () => {
-    if (totalSelected === 0) return;
+    if (totalSelected === 0 || building) return;
     setBuilding(true);
-    setStreamPhase('Preparing curated selection…');
-    setStreamText('');
 
     const selectionList = Object.entries(selections)
       .filter(([_, set]) => (set as Set<number>).size > 0)
@@ -102,62 +98,22 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
         throw new Error(err.error || `HTTP ${res.status}`);
       }
 
-      // If streaming, consume SSE
-      if (res.headers.get('content-type')?.includes('text/event-stream')) {
-        const reader = res.body?.getReader();
-        const decoder = new TextDecoder();
-        if (reader) {
-          let buffer = '';
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-            for (const line of lines) {
-              if (line.startsWith('data: ')) {
-                const data = line.slice(6);
-                try {
-                  const parsed = JSON.parse(data);
-                  if (parsed.phase) {
-                    setStreamPhase(parsed.phase);
-                    setStreamText('');
-                  } else if (parsed.chunk) {
-                    setStreamText(prev => prev + parsed.chunk);
-                  } else if (parsed.result) {
-                    setBuilding(false);
-                    showToast('Curated profile built successfully!');
-                    await changed('lireek');
-                    onComplete(parsed.result.lyrics_set, parsed.result.profile);
-                    onClose();
-                    return;
-                  } else if (parsed.error) {
-                    throw new Error(parsed.error);
-                  }
-                } catch {}
-              }
-            }
-          }
-        }
-      } else {
-        // Non-streaming response
-        const data = await res.json();
-        setBuilding(false);
-        showToast('Curated profile built successfully!');
-        await changed('lireek');
-        onComplete(data.lyrics_set, data.profile);
-        onClose();
-      }
-    } catch (err: any) {
+      const data: { lyrics_set: LyricsSet; profile: Profile } = await res.json();
+      await changed('lireek');
+      onComplete(data.lyrics_set, data.profile);
+      showToast('Curated profile built successfully!');
+      onClose();
+    } catch (err) {
+      showToast('Build failed: ' + (err instanceof Error ? err.message : String(err)));
+    } finally {
       setBuilding(false);
-      showToast(`Build failed: ${err.message}`);
     }
-  }, [totalSelected, selections, artistId, showToast, onComplete, onClose]);
+  }, [totalSelected, building, selections, artistId, showToast, onComplete, onClose]);
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 bg-black/30 dark:bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4" {...backdropDismiss}>
       <div
         className="bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-white/10 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
@@ -212,6 +168,7 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
                   {isExpanded && (
                     <div className="border-t border-zinc-200 dark:border-white/5">
                       <button className="w-full flex items-center gap-2 px-4 py-2 text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-white/[0.02] transition-colors"
+                        disabled={building || lyricCount === 0}
                         onClick={(e) => { e.stopPropagation(); toggleAlbum(album.id); }}
                       >
                         {allSelected ? <CheckSquare className="w-3.5 h-3.5 text-purple-400" /> : <Square className="w-3.5 h-3.5" />}
@@ -223,6 +180,7 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
                         return (
                           <button key={idx}
                             className={`w-full flex items-center gap-3 px-4 py-2 text-left hover:bg-white/[0.02] transition-colors ${isSelected ? 'bg-purple-500/5' : ''}`}
+                            disabled={building}
                             onClick={() => toggleSong(album.id, idx)}
                           >
                             {isSelected ? <Check className="w-3.5 h-3.5 text-purple-400 flex-shrink-0" /> : <div className="w-3.5 h-3.5 rounded border border-white/20 flex-shrink-0" />}
@@ -239,17 +197,6 @@ export const CuratedProfileModal: React.FC<CuratedProfileModalProps> = ({
             })
           )}
 
-          {building && (
-            <div className="rounded-xl border border-purple-500/20 bg-purple-500/5 p-4 mt-4">
-              <div className="flex items-center gap-2 mb-2">
-                <Loader2 className="w-4 h-4 text-purple-400 animate-spin" />
-                <span className="text-sm font-medium text-purple-300">{streamPhase}</span>
-              </div>
-              {streamText && (
-                <pre className="text-xs text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap max-h-32 overflow-y-auto font-mono leading-relaxed">{streamText}</pre>
-              )}
-            </div>
-          )}
         </div>
 
         {/* Footer */}

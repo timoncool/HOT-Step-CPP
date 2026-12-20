@@ -15,7 +15,7 @@ export interface ScoreClockBar extends Tempo {
 
 function parseTempo(value: string): Tempo {
   const match = /^\s*(?:(\d+)\s*\/\s*(\d+)\s*=\s*)?(\d+(?:\.\d+)?)\s*$/.exec(value);
-  if (!match || (match[2] && Number(match[2]) === 0) || Number(match[3]) <= 0) {
+  if (!match || (match[1] && (Number(match[1]) <= 0 || Number(match[2]) <= 0)) || Number(match[3]) <= 0) {
     throw new Error('Unsupported score Q: tempo.');
   }
   return { bpm: Number(match[3]), beatWholeNotes: match[1] ? Number(match[1]) / Number(match[2]) : 1 / 4 };
@@ -124,11 +124,23 @@ function vocalTimeline(abc: string, barCount: number) {
   const tune = abcjs.parseOnly(source)[0];
   if (!tune) throw new Error('ABC parser returned no tune.');
   const events: Array<{ event: AbcEvent; bar: number; offset: number }> = [];
+  // abcjs numbers staves in voice-declaration order; the Vocal voice is not
+  // always the first one declared.
+  const vocalIds = vocalVoiceIds(abc);
+  const declared = new Map<string, string>();
+  for (const raw of abc.split('\n')) {
+    const line = raw.trim();
+    if (!line.startsWith('V:')) continue;
+    const id = line.slice(2).trim().split(/\s+/)[0] ?? '';
+    // Keep the full declaration: the voice's name="Vocal" may carry the label.
+    if (id && !declared.has(id)) declared.set(id, line);
+  }
+  const staffIndex = Math.max(0, [...declared.values()].findIndex(line => isScoreVocalVoice(line, vocalIds)));
   let bar = 0;
   let offset = 0;
   let spanBars = 1;
   for (const line of tune.lines) {
-    for (const event of line.staff?.[0]?.voices?.[0] ?? []) {
+    for (const event of line.staff?.[staffIndex]?.voices?.[0] ?? []) {
       events.push({ event, bar, offset });
       if (event.el_type === 'note') {
         const duration = Number(event.duration);
@@ -160,6 +172,24 @@ export function scoreVocalNoteOnsets(abc: string, bars: ScoreClockBar[]): Array<
   }
   if (timeline.bars !== bars.length) throw new Error('ABC notes and Vocal bar grid disagree.');
   return onsets;
+}
+
+/** Every sounding Vocal note onset, in score seconds, in order. Rests are not
+ *  onsets, and a chord counts once at its own start. Throws on a score the
+ *  clock cannot read, so the caller can choose to ignore it. */
+export function scoreVocalNoteTimes(abc: string): number[] {
+  const bars = scoreBarClock(abc, true);
+  const timeline = vocalTimeline(abc, bars.length);
+  const times: number[] = [];
+  for (const { event, bar, offset } of timeline.events) {
+    if (event.el_type !== 'note' || !event.pitches?.length) continue;
+    // A tie continuation is the same attack as the note it extends.
+    if (event.pitches.every((pitch: { endTie?: unknown }) => pitch.endTie)) continue;
+    if (bar >= bars.length) throw new Error(`ABC notes extend beyond the Vocal bar grid at bar ${bar + 1}, char ${event.startChar}.`);
+    times.push(scoreSecondsAtWhole(bars, bars[bar].wholeStart + offset));
+  }
+  if (timeline.bars !== bars.length) throw new Error('ABC notes and Vocal bar grid disagree.');
+  return times;
 }
 
 /** Return a fractional bar index for an audio time, extrapolating at the edges. */

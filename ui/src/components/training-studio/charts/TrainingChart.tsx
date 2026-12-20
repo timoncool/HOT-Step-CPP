@@ -64,7 +64,7 @@ export interface ChartMilestone {
 
 /** What a step point may carry beyond the store's own shape: the 20-step stop
  *  mean (computed by the AITK card) and the AR KL term of a joint run. */
-export type ChartStepPoint = TrainStepPoint & { ma20?: number; arKl?: number; klStop?: number; narMse?: number; narRecon?: number; arCe?: number; cursorCe?: number; narDrift?: number };
+export type ChartStepPoint = TrainStepPoint & { ma20?: number; arKl?: number; klStop?: number; narMse?: number; narRecon?: number; arCe?: number; cursorCe?: number; narDrift?: number; adapterNorm?: number };
 
 export interface ChartConfig {
   series: string[];
@@ -201,7 +201,7 @@ export const TrainingChart: React.FC<Props> = ({
   const stepPts = steps.filter(s => config
     ? Number.isFinite(s.ep) && Object.entries(s).some(([key, value]) =>
       !['step', 'ep', 'elapsedMs'].includes(key) && typeof value === 'number' && Number.isFinite(value))
-    : Number.isFinite(s.loss) || Number.isFinite(s.narMse) || Number.isFinite(s.narRecon) || Number.isFinite(s.gradNorm) || Number.isFinite(s.stepMs));
+    : Number.isFinite(s.loss) || Number.isFinite(s.arCe) || Number.isFinite(s.narMse) || Number.isFinite(s.narRecon) || Number.isFinite(s.gradNorm) || Number.isFinite(s.stepMs));
   const evalPts = evals.filter(e => Number.isFinite(e.loss));
 
   // ── the metric table ──────────────────────────────────────────────────
@@ -242,6 +242,7 @@ export const TrainingChart: React.FC<Props> = ({
 
     fromSteps('loss', t('trainingStudio.chart.mLoss', 'loss'),
       s => s.loss, '#5eead4', '#14b8a6', false, s => s.ma5);
+    if (config?.series.includes('ema')) fromSteps('ema', 'EMA', s => s.ma5, '#fbbf24', '#d97706');
     if (config) {
       fromSteps('arCe', t('trainingStudio.split.arCe', 'AR CE'), s => s.arCe, '#5eead4', '#14b8a6');
       fromSteps('cursorCe', t('trainingStudio.split.cursorCe', 'Cursor CE'), s => s.cursorCe, '#93c5fd', '#2563eb', true);
@@ -261,6 +262,8 @@ export const TrainingChart: React.FC<Props> = ({
       s => s.lr, '#86efac', '#16a34a');
     fromSteps('grad', t('trainingStudio.chart.mGrad', 'grad norm'),
       s => s.gradNorm, '#f9a8d4', '#db2777', true);
+    if (config?.series.includes('adapterNorm')) fromSteps('adapterNorm', t('trainingStudio.flash.adapterNorm', 'Adapter norm'),
+      s => s.adapterNorm, '#fcd34d', '#b45309', true);
     fromSteps('stepMs', t('trainingStudio.chart.mStepMs', 's / step'),
       s => (typeof s.stepMs === 'number' ? s.stepMs / 1000 : undefined), '#a5b4fc', '#6366f1', true);
     // The 20-step mean the auto-stop compares to target — a trend with no raw

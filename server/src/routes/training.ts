@@ -81,6 +81,7 @@ import { selectYue2Audio, YUE2_AUDIO_EXTS, yue2SeparationAudioDir } from '../ser
 //   GET    /datasets/:id/heartmula-previews?run=        — HeartMuLa checkpoint-preview takes
 //   POST   /datasets/:id/heartmula-previews/render      — render or retry one take (base or a saved step)
 //   GET    /datasets/:id/heartmula-previews/audio?run=&file= — one HeartMuLa preview WAV
+//   GET    /datasets/:id/flash                          — Flash LM training status (training/flash.ts lists the rest)
 //   POST   /datasets/:id/sa3-train                      — prepare and train SA3 Medium DoRA-rows
 //   GET    /datasets/:id/sa3-train                      — readiness, recipe and resumable SA3 runs
 //   GET    /datasets/:id/sa3-previews?run=              — SA3 checkpoint-preview records
@@ -239,6 +240,9 @@ import {
 import { datasetLanguage } from '../services/languageCodes.js';
 import { getGenerations, getLyricsSet } from '../db/lireekDb.js';
 import { trainingOp, TrainingOperationFailure, trainingOperationsRouter } from '../services/training/operations.js';
+import { mountFlashTrainingRoutes } from './training/flash.js';
+import { flashTrainability } from '../services/training/flashStatus.js';
+import type { FlashBatchRecipe, FlashBatchRequest } from '../contracts/flashTraining.js';
 // Training operation domains register themselves at import (operations.ts).
 import '../services/training/recipes/operations.js';
 import { withReviewMutation } from '../services/training/review/operations.js';
@@ -826,6 +830,25 @@ router.post('/mm3-batch', (req: Request, res: Response) => {
     }
     // Same body as POST /datasets/:id/mm3-train-lm, which validates it per dataset when each run starts.
     const result = startYue2Batch({ family: 'mm3', datasetIds: b.datasetIds, lyricTiming: false, clearCache: b.clearCache === true, recipe: b.recipe });
+    if ('error' in result) { res.status(result.error.includes('already running') ? 409 : 400).json({ error: result.error }); return; }
+    res.status(202).json({ batch: result });
+  } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
+});
+router.post('/flash-batch', (req: Request, res: Response) => {
+  try {
+    const b = req.body as Partial<FlashBatchRequest> | undefined;
+    if (!b || !Array.isArray(b.datasetIds) || !b.datasetIds.length || b.datasetIds.some((id: unknown) => typeof id !== 'string' || !id)
+      || !b.recipe || typeof b.recipe !== 'object' || Array.isArray(b.recipe)
+      || (b.recipe.prepare !== undefined && (!b.recipe.prepare || typeof b.recipe.prepare !== 'object' || Array.isArray(b.recipe.prepare)))) {
+      res.status(400).json({ error: 'Expected datasetIds and a Flash training request in recipe' }); return;
+    }
+    const engine = flashTrainability();
+    if (!engine.trainable) { res.status(409).json({ error: engine.blockedReason }); return; }
+    // Every item starts a new run; the preview track belongs to one dataset, so each run picks its own.
+    const { resumeRun: _resume, ...recipe } = b.recipe as FlashBatchRecipe & { resumeRun?: unknown };
+    if (recipe.preview) { const { songId: _song, ...preview } = recipe.preview; recipe.preview = preview; }
+    // Same body as POST /datasets/:id/flash-train, which validates it per dataset when each run starts.
+    const result = startYue2Batch({ family: 'flash', datasetIds: b.datasetIds, lyricTiming: false, recipe: recipe as Record<string, unknown> });
     if ('error' in result) { res.status(result.error.includes('already running') ? 409 : 400).json({ error: result.error }); return; }
     res.status(202).json({ batch: result });
   } catch (err: any) { res.status(500).json({ error: err?.message || String(err) }); }
@@ -1445,7 +1468,7 @@ function pickTargets(
 // it in place. Neither opens a sidecar — the aligner's lyrics come out of the
 // manifest, not the .txt the labeller writes — so a cloud captioner beside them
 // cannot lose an edit. `yue2-ar-train` joins for `yue2-nar-train`'s reason.
-const TRAINER_KINDS = new Set<string>(['train-lm', 'train-dit', 'sa3-train', 'mm3-train-lm', 'yue2-nar-train', 'yue2-tokenize', 'yue2-align', 'yue2-ar-train', 'lm-calibrate', 'dit-calibrate']);
+const TRAINER_KINDS = new Set<string>(['train-lm', 'train-dit', 'sa3-train', 'mm3-train-lm', 'flash-train', 'yue2-nar-train', 'yue2-tokenize', 'yue2-align', 'yue2-ar-train', 'lm-calibrate', 'dit-calibrate']);
 function labelBlockedBy(datasetId: string, needsEngine: boolean): ReturnType<typeof queue.activeJobForDataset> {
   const active = queue.activeJobForDataset(datasetId);
   if (!active) return undefined;
@@ -6645,6 +6668,10 @@ router.get('/datasets/:id/heartmula-previews/audio', (req: Request, res: Respons
     res.type('audio/wav').sendFile(file, { dotfiles: 'allow' }); // validated above; a data folder may sit under a dot directory
   } catch (err: any) { res.status(500).json({ error: err.message }); }
 });
+
+// ── Flash LM LoRA (contracts/flashTraining.ts) ───────────────────────────
+// Routes live in training/flash.ts.
+mountFlashTrainingRoutes(router);
 
 router.post('/datasets/:id/train-dit', async (req: Request, res: Response) => {
   try {

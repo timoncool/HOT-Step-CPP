@@ -482,6 +482,7 @@ Parsed by `yue2_parse_request` in `engine/src/yue2/yue2-request.h`.
 | `abc` | none | ABC text to use instead of running the plan stage |
 | `plan_only` | false | Stop after the plan stage and return the ABC score. Needs `cot` other than `off`; cannot be combined with `abc` (unless `plan_continue`) or `semantic_only` |
 | `plan_continue` | false | With `plan_only`: plan one section on from a kept score. `abc` (or, with `songs`, every entry's `abc`) is the score so far, ending in the label line of the section to write and its newline (`"% chorus\n"`); anything else is a 400. The planner prefills it after `ABC_START`, samples on, and stops before the next line that starts with `%`. The result `abc` is the prefix byte-for-byte plus the new section, which keeps its last newline. `stage_end_reasons.plan` is `section_end`, `eos` (`ABC_END` first) or `limit_hit`. `plan_max_tokens` caps generated tokens only. `/yue2/props` reports `plan_continue: true` |
+| `plan_follow_tags` | false | The plan stage writes one section per lyric section tag (a line opening with `[Tag]`), in tag order. Each label line the planner draws is replaced with `% <kind>`, the first structure word in the tag (`verse`, `pre-chorus`, `chorus`, `bridge`, `intro`, `outro`, `interlude`, `instrumental`, `solo`, ...; `verse` when there is none); a label after the last tag ends the plan, and an end before it opens the next tag's section. The returned score, and the ids the composer reads, carry each tag's own text (`% Verse 1`). A song without tags plans freely; ignored under `plan_continue`. `/yue2/props` reports `plan_follow_tags: true` |
 | `semantic_only` | false | Stop after the semantic stage and return the codec ids |
 | `semantic_retries` | 0 | 0 to 20. Redraws per song whose semantic stage runs away, up to 4 side by side; the first to end cleanly wins |
 | `plan_cutoff` | 1.5 | 0 to 10. A stream past this x its plan's length + 20 s is a runaway (`limit_hit`); 0 = only the stage cap |
@@ -643,19 +644,41 @@ files (the default LM is now the installed Q8_0 one). Bad values are a 400.
 | `caption` | required | Up to 4,096 UTF-8 bytes |
 | `lyrics` | empty | Up to 16,384 UTF-8 bytes. Empty or tags only is instrumental |
 | `duration` | auto | 0.08 to 600 seconds; auto lets the plan choose (30 to 600) |
+| `bpm`, `keyscale`, `timesignature`, `language` | plan chooses | BPM from 0.08 to 300, single-line key and metre, and a two- or three-letter language code |
+| `plan_caption` | plan chooses | A description up to 2,048 characters after whitespace normalization. Replaces the written plan caption |
+| `plan_caption_prompt` | `false` | Use the replacement caption in the score and music prompts. Requires `plan_caption` and refuses to cut a description and lyrics that exceed 4,096 characters with the headings |
 | `depth` | 2 | LM core passes, 1 to 3 |
 | `seed` | random | Unsigned 64-bit |
 | `stream` | `false` | Render 30.72 s windows while the LM writes the music |
+| `compose_only` | `false` | Stop after the music tokens: no DiT, no decoder and no WAV. The finished job has `flash_plan.music_codes` and the score. Cannot be combined with `stream` |
 | `lm`, `dit`, `decoder` | engine default | File names from `GET /flash/props`. The default is the first listed: a Q8_0 LM (by its `general.file_type`) when installed, otherwise the largest file of each kind |
+| `lora`, `lora_scale` | empty, 1 | Flash LM adapter safetensors path and strength from 0 to 2; applies to both streaming and non-streaming jobs |
+| `lora_scale_attn`, `lora_scale_delta`, `lora_scale_mlp`, `lora_scale_early`, `lora_scale_mid`, `lora_scale_late` | 1 | LM adapter dials from 0 to 2, multiplied with `lora_scale`: per module group (full attention, gated delta net, MLP; Flash has no cross-attention) and per depth third. Thirds go by the ordinal of the 24 blocks that own adapter pairs (the looped core counts once), not by GGUF block id. Effective strength of a pair = file alpha/rank x `lora_scale` x group x third; all at 1 renders exactly as the single scale did |
+| `lora_plan_scale` | 1 | 0 to 1, multiplied into `lora_scale` while the plan and the ABC score are written, so 0 gives a base-model plan and score and 1 the adapter's. The music stage always uses the full strength. Set in `compose()` between stages: no reload, the cached decode graph is dropped when the table changes |
+| `dit_lora`, `dit_lora_scale` | empty, 1 | Flash DiT adapter path and strength from 0 to 2 |
+| `dit_lora_scale_attn`, `dit_lora_scale_delta`, `dit_lora_scale_mlp`, `dit_lora_scale_early`, `dit_lora_scale_mid`, `dit_lora_scale_late` | 1 | The same dials for the DiT adapter; thirds are by backbone layer (24 layers) |
 | `sampling` | upstream's recipe | `{"plan": {...}, "abc": {...}, "music": {...}}`, each stage and field optional: `temperature` 0.05 to 2, `top_k` 1 to 1000, `top_p` 0.01 to 1, `penalty` 1 to 2, `window` 0 to 100. Defaults: plan 1.0 / 30 / 0.9 / 1.0 / 0, abc 0.7 / 30 / 0.9 / 1.005 / 100, music 1.0 / 100 / 0.95 / 1.2 / 50 |
-| `abc` | `true` | `false` skips the ABC score and sends `use_abc: false` |
-| `sampler` | `midpoint` | `ab3`, `midpoint` or `euler` |
+| `abc` | `true` | `false` skips writing an ABC score |
+| `score` | absent | Use this ABC verbatim for the music stage and skip score sampling. Requires a K: header and a complete bar, at most 32,768 UTF-8 bytes and 8,192 Flash tokens, without model delimiters |
+| `sampler` | `midpoint` | `ab3`, `midpoint` or `euler`. Sets the default step count even with a Lua solver |
+| `infer_method` | native | Lua step or full-loop solver name. A recognised name replaces the native sampler |
+| `scheduler` | native | Lua scheduler name. Its time grid works with either a native or Lua solver |
+| `flow_shift` | 1 | Scheduler shift from 0.01 to 20 |
+| `plugin_params` | empty | Lua plugin parameters keyed as `pluginName:paramKey` |
 | `steps` | 15 for `ab3`, 16 otherwise | 1 to 100 solver intervals. DiT forwards: AB3 steps + 1, midpoint 2 x steps, Euler steps |
 | `redo` | 16 | 12, 16 or 32 overlap frames denoised again per streaming window |
 
+Omit both plugin names to keep native sampling. An unknown name logs a
+warning and falls back to the native solver or time grid for that field.
+
 The completed job status carries `flash_plan` (`bpm`, `keyscale`, `timesignature`,
-`duration`, and `models` with the LM, DiT and decoder file names that rendered it) and
-`abc`. Details: [engine reference](../../docs/dev/engine.md).
+`duration`, `language`, `caption`, `music_end`, `music_codes`, and `models` with the LM, DiT and decoder file names that rendered it) and
+`abc`. `music_end` says how the music token stage ended: the stop token the LM wrote, or `length`
+or `context` when a limit cut it off. `music_codes` lists the music tokens that rendered the song
+(0 to 32767, 25 per second), the same ids YuE2 takes as `codec_ids`. `warnings`, present only when needed, lists one line per
+music-stage repeat-guard recovery (a stuck run of one token dropped and resampled). The same lines
+appear in the status JSON's top-level `warnings` as each recovery fires, while the job runs and after it
+fails or is cancelled. Training Studio's checkpoint previews show it as "ended on its own". Details: [engine reference](../../docs/dev/engine.md).
 
 ## Generation modes
 
@@ -1034,7 +1057,7 @@ POST /models/restore-policy      Undo ?keep_loaded=1. 409 when --keep-loaded was
 GET  /                           Embedded web UI (gzip).
 ```
 
-Post-processing and Stable Audio 3 endpoints. `/pp-vae-reencode`, `/sa3-refine` and
+Post-processing and Stable Audio 3 endpoints. `/hissyfilter`, `/pp-vae-reencode`, `/sa3-refine` and
 `/sa3-synth` answer synchronously, but their work runs on the GPU worker queue
 behind any job already queued. `/spectral-lifter` runs on the HTTP thread. SuperSep
 queues on the same worker and keeps its own job table, which has no eviction:
@@ -1042,6 +1065,13 @@ release a job when you are done with it. The `/sa3-synth` parameters are in
 [Stable Audio 3 request](#stable-audio-3-request-post-sa3-synth).
 
 ```
+POST /hissyfilter[?strength=0..1.5][&model=FILE][&out_fmt=s16|s24|f32]
+                                 Body: WAV or MP3. Hissyfilter post-filter, output
+                                 at the input's rate and length. strength defaults
+                                 to 1; model is a file name looked up in
+                                 <models>/flash and <models> on each request
+                                 (default flash-hissyfilter-f16.gguf). 501 when it
+                                 is not installed.
 POST /pp-vae-reencode[?blend=0..1][&backend=gguf][&out_fmt=s16|s24|f32]
                                  Body: WAV. PP-VAE round trip on GGML. blend 0 is
                                  fully re-encoded, 1 is the original.
@@ -1074,7 +1104,7 @@ POST /spectral-lifter?...        Body: WAV. Query: denoise_strength, noise_floor
                                  hf_mix, transient_boost, shimmer_reduction.
 ```
 
-`/pp-vae-reencode`, `/sa3-refine`, `/sa3-synth`, `/supersep/serve`,
+`/hissyfilter`, `/pp-vae-reencode`, `/sa3-refine`, `/sa3-synth`, `/supersep/serve`,
 `/supersep/recombine` and `/spectral-lifter` take `?out_fmt=s16|s24|f32` for the
 returned WAV; the default is `s16`.
 
@@ -1375,49 +1405,102 @@ A run paused and resumed at any window matches the uninterrupted run step for st
 (losses, gradient norms, learning rates and the final adapter bytes) for LoRA and
 LoKr under AdamW, Muon and Prodigy.
 
-`ace-train flash-lm-train` trains an ACE Music Flash LM LoRA on songs rendered by
+`ace-train flash-prepare` turns a labelled album folder into songs `flash-lm-train` reads
+(`manifest.jsonl` plus `tokens/<id>.npy`), with music tokens from MERT and the Flash token head.
+CUDA or any backend the head and MERT run on; TF32 is turned off before the first context.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--dataset <path>` | required | A `dataset.json` with a `samples` array (`audio_path`, `caption`, `lyrics`, `bpm`, `keyscale`, `timesignature`, `duration`, `language`, `excluded`, optional `abc`: the song's score, copied to its manifest row for `flash-lm-train`), or the folder holding it. A relative `audio_path` is resolved against that folder |
+| `--out <dir>` | required | Must not exist yet (claimed with one directory create). Gets `tokens/<id>.npy` (int32, one per 1920-sample frame), `topk/<id>.ids.npy` and `topk/<id>.probs.npy` (the head's 8 best tokens per frame and their probabilities, `[frames, 8]` int32 and float32, column 0 the hard token, for `flash-lm-train --soft`) and `manifest.jsonl`; ids are `a01`, `a02`, ... in sample order |
+| `--mert <file>` | required | `yue2-tok-*.gguf`, for its MERT blocks |
+| `--head <file>` | required | `flash-token-head-*.gguf` from `tools/flash-head/convert_head.py` |
+| `--ffmpeg <path>` | `ffmpeg` | Decoder for anything but WAV and MP3, started with an argument vector (no shell) |
+| `--latent-encoder <id>` | off | Flash latent encoder registry ID. Writes `latents/<id>.npy` (float32 `[frames, 128]`) and adds `latents` and `latent_encoder` to each manifest row for `flash-dit-train` |
+| `--model-registry <json>` | required with encoder | Model catalogue. The selected file must have role `flash` and variant `latent-encoder` |
+| `--models <dir>` | required with encoder | Installed models root. The registry supplies the encoder's subdirectory and filename |
+| `--decoder <file>` | required by MS2 | Flash decoder GGUF. The MS2 encoder (GGUF architecture `flash-ms2-encoder`) renders its bass patch through the decoder's low corner; when it is missing or its architecture is not `ace-music-flash-audio-decoder`, the run stops before `--out` is claimed. Roman V2 ignores it |
+| `--no-bass-patch` | off | MS2 only: write the trunk's latents without the bass patch, for parity checks |
+| `--plan-lm <file>` | off | Flash LM GGUF that writes each song's plan (no adapter, the dataset's bpm, duration, key and time signature given, its own caption and language). Adds `plan_text`, the plan verbatim, to each manifest row (`flash-lm-train` then uses it as the plan) and fills `plan_*` from it. Plans are written and the LM freed before MERT loads |
+| `--plan-depth <n>` | 2 | Core loop visits for `--plan-lm` |
+
+`ace-train flash-lm-train` trains an ACE Music Flash LM adapter (LoRA, DoRA or LoKr) on songs rendered by
 `flash-corpus` (`manifest.jsonl` plus `tokens/<id>.npy`). CLI only, CUDA or any
-backend that passes its `supports_op` probe; there is no resume.
+backend that passes its `supports_op` probe.
 
 | Flag | Default | Effect |
 |---|---|---|
 | `--lm <lm.gguf>` | required | Flash LM; also the tokenizer |
 | `--corpus <dir>` | required | `flash-corpus` output folder |
-| `--out <dir>` | required | Must not exist yet (claimed with one directory create). Gets `songs.json` (train and held-out ids), `train_log.jsonl` and `adapter-stepNNNNNN.safetensors` |
+| `--out <dir>` | required | Must not exist yet (claimed with one directory create), except with `--resume`. Gets `songs.json` (train and held-out ids), `train_log.jsonl`, `adapter-stepNNNNNN.safetensors` and `state-stepNNNNNN.bin` |
 | `--match <text>` | all songs | Keep songs whose caption contains the text |
 | `--holdout <n>` | 3 | The last n matching songs by id stay out of training |
+| `--device <name>` | best | ggml device: `CUDA0`, `Vulkan0`, `MTL0`, `CPU`. An unknown name lists the devices this build has |
+| `--resume <state>` | off | Continue from a `state-stepNNNNNN.bin`; `--out` defaults to its folder. The LM file (a digest of its bytes, about 2 s for the BF16 LM), the recipe and the songs must be the ones it was saved with; `--steps`, `--save-every` and `--pause-at` may change |
+| `--pause-at <n>` | off | Save at step n and exit 0 with a `paused` event; n must lie after the start step and before `--steps` |
+| `--stats-every <n>` | 0 (off) | Extra event fields, and nothing else changes (adapters and states are byte-identical). Every `lm` and `score` event gets `prefix` (tokens before the window), and every `lm` event `abc` (true when the step trained after its score). Every nth step also gets `grad_norm` (global L2 norm of the step's gradient) and `adapter_norm` (of every factor, after the update); the norms go to `train_log.jsonl` too |
 | `--rank`, `--alpha` | 16, 16 | LoRA rank and alpha; the adapter's scale is alpha / rank |
+| `--adapter-type <t>` | `lora` | `lora`; `dora`, LoRA plus a trained magnitude per output row over a detached norm, refreshed after every step; it adds about 80 ms to a 704 ms HOT-Approved LM step on an RTX 5090; `lokr`, Kronecker factors as LyCORIS splits them |
+| `--lokr-dim <n>`, `--lokr-factor <f>` | `--rank`, 8 | LoKr only: the factorized w2's inner size and the split cap (-1: none). Scale alpha / dim, 1 where w2 stays whole |
 | `--lr`, `--wd`, `--warmup` | 1e-4, 0, 50 | AdamW rate, weight decay, linear warm-up steps |
 | `--steps`, `--save-every` | 2000, 250 | Optimizer steps (one window each) and the adapter save interval |
 | `--window`, `--chunk` | 512, 1024 | Trained tokens per step; prefix tokens per forward-only chunk |
 | `--depth` | 2 | Core loop visits, as the songs were rendered |
 | `--seed` | 1 | Song, offset and A-initialisation draws |
+| `--soft` | off | Labels from each line's `topk_ids`/`topk_probs` (`[tokens, k]` NPY, C order), normalised per row; inputs stay the hard tokens. A missing or malformed pair stops the run |
+| `--abc-dropout <p>` | 0.5 | Songs whose line has an `abc` score: the chance a music step trains one without it in the prefix. A song without a score always trains without |
+| `--score-every <n>` | 5 | Every nth step trains a window of a song's score (through `</abc>`, whole-vocabulary cross-entropy) instead of its music; 0 is off, 1 is refused. Needs songs with a score |
+| `--score-window <n>` | 256 | Score tokens per score step |
 
+Held-out cross-entropy prints at step 0 and every save and goes into `train_log.jsonl`.
+Every save also writes `state-stepNNNNNN.bin` (about 375 MB at rank 32): the adapter, both
+AdamW moments, the step, the loss average and the song and offset generator, so a resumed
+run trains the same songs and offsets to the same losses and adapter bytes as an unbroken
+one. A file named `STOP` in `--out`, or Ctrl+C, finishes the step in flight, saves (or reuses
+the save just made), and exits 130 with a `cancelled` event. A process holds `run.lock` in
+`--out` while it runs, so a second run or resume on the same folder exits 1 at once. stdout carries one JSON object per event beside the
+human lines, with the YuE2 joint trainer's stage names: `load` (`step`, `total`, `device`,
+`songs`, `holdout`), `lm` per music step (`loss`, `avg`, `lr`, `step_ms`), `score` per score
+step (`loss`, `lr`, `step_ms`), `holdout` (`ce`, `tokens`, and with held-out scores
+`ce_abc_off`, `ce_abc_on`, `score_ce`, `score_tokens`), `checkpoint` (`adapter`, `state`), `paused` and `cancelled` (`resume`: the state
+to continue from, `null` if no step ran) and `done`.
 An adapter file holds `blk.<block>.<tensor>.lora_a` (r, in) and `.lora_b` (out, r)
-in F32 plus `lora.scale`. `flash-corpus` writes `music_end` (stop token, `length` or `context`) per manifest line, and its prompt lines take optional `lora` (path)
+in F32 plus `lora.scale`. DoRA adds `.lora_magnitude_vector` (out); LoKr has `.lokr_w1`
+(out_l, in_m), `.lokr_w2` (out_k, in_n) or `.lokr_w2_a` (out_k, dim) and `.lokr_w2_b`
+(dim, in_n), and `.lokr_scale` per tensor, with `lora.scale` 1 (layouts in
+`src/flash/flash-adapter-sites.h`). Generation loads all three; a DoRA adapter's norm is
+computed once at load. The strength dials scale each kind's change to the layer output
+linearly. A state saved with one `--adapter-type` resumes only with the same one. `flash-corpus` writes `music_end` (stop token, `length` or `context`) per manifest line, and its prompt lines take optional `lora` (path)
 and `lora_scale` (multiplier, default 1) fields to render with it.
 
-`ace-train flash-dit-train` trains an ACE Music Flash DiT LoRA on songs with exact
+`ace-train flash-dit-train` trains an ACE Music Flash DiT adapter (LoRA, DoRA or LoKr) on songs with exact
 music tokens and latents: `flash-corpus` renders, or an album prepared by
 `engine/tools/flash-encoder/prepare_album.py`. CLI only, CUDA or any backend that
-passes its `supports_op` probe; there is no resume.
+passes its `supports_op` probe. Run control, events and exit codes are `flash-lm-train`'s
+(above), with `dit` in place of `lm` for the per-step event and `holdout` 0 in `load`:
+there is no held-out pass. A stop during the last step or its save ends with
+`cancelled` and exit 130 on that save, not `done`.
 
 | Flag | Default | Effect |
 |---|---|---|
 | `--dit <dit.gguf>` | required | Flash DiT |
 | `--lm <lm.gguf>` | required | Only for its tokenizer |
 | `--corpus <dir>` | required | Folder with `manifest.jsonl`, `tokens/` and `latents/` |
-| `--out <dir>` | required | Must not exist yet (claimed with one directory create). Gets `songs.json`, `train_log.jsonl` and `adapter-stepNNNNNN.safetensors` |
+| `--out <dir>` | required | Must not exist yet (claimed with one directory create), except with `--resume`. Gets `songs.json`, `train_log.jsonl`, `adapter-stepNNNNNN.safetensors` and `state-stepNNNNNN.bin` (adapter, AdamW moments, step, loss average and both generators) |
 | `--match <text>` | all songs | Keep songs whose caption contains the text |
 | `--rank`, `--alpha` | 16, 16 | LoRA rank and alpha; the adapter's scale is alpha / rank |
+| `--adapter-type <t>`, `--lokr-dim <n>`, `--lokr-factor <f>` | `lora`, `--rank`, 8 | As `flash-lm-train`. DoRA adds about 75 ms to a 687 ms rank-16 step on an RTX 5090 |
 | `--lr`, `--wd`, `--warmup` | 1e-4, 0, 50 | AdamW rate, weight decay, linear warm-up steps |
 | `--steps`, `--save-every` | 2000, 250 | Optimizer steps and the adapter save interval |
 | `--window`, `--accum` | 768, 1 | Frames per window; windows whose gradients add into one step |
 | `--seed` | 1 | Song, offset, flow time, noise and A-initialisation draws |
-| `--backend <name>` | best | `CPU`, `CUDA0` and so on |
+| `--device <name>` | best | ggml device: `CUDA0`, `Vulkan0`, `MTL0`, `CPU` (`--backend` is the old name). An unknown name lists the devices this build has |
+| `--resume <state>` | off | Continue from a `state-stepNNNNNN.bin`; `--out` defaults to its folder. The DiT file (a digest of its bytes), the recipe and the songs (ids, tokens, text encodings, latents bytes) must be the ones it was saved with. The text encodings are compared as the device computed them, so resume on the device that wrote the state. `--steps`, `--save-every`, `--pause-at` and `--device` may change |
+| `--pause-at <n>` | off | Save at step n and exit 0 with a `paused` event; n must lie after the start step and before `--steps` |
+| `--stats-every <n>` | 0 (off) | Extra event fields, and nothing else changes (adapters and states are byte-identical). Every `dit` event gets `t`, the flow time (the mean over `--accum` windows), and every nth step also `grad_norm` (global L2 norm of the step's summed gradient) and `adapter_norm` (of every factor, after the update); the norms go to `train_log.jsonl` too |
 
 An adapter file holds `backbone.layer.<i>.<tensor>.lora_a` (r, in) and `.lora_b`
-(out, r) in F32 plus `lora.scale`. `flash-corpus` prompt lines take optional
+(out, r) in F32 plus `lora.scale`, with DoRA's and LoKr's keys as `flash-lm-train` writes them. `flash-corpus` prompt lines take optional
 `dit_lora` (path) and `dit_lora_scale` (multiplier, default 1) fields to render with it.
 
 ## Flash DiT base loss

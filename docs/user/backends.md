@@ -245,6 +245,28 @@ What sets it apart:
   (estimate) adds editable `w:` lines to Vocal notes using the section lyrics;
   check the syllables and placement before continuing. Remove existing `w:` lines
   first; syllables that do not fit are reported.
+- To start from a Flash song's score, choose **Render with YuE2: same score** from
+  its song menu. Create opens with the ABC, lyrics and style filled in. Review or
+  edit them before you click **Generate**. YuE2 composes new music to that score.
+- To keep a Flash song's music and change only its sound, choose **Render with
+  YuE2: same music**. YuE2 renders the song's own music tokens, so the notes,
+  structure, tempo and length stay the same. Create shows a "Codes from <song>,
+  N s" chip, with the style and lyrics filled in and editable. The planner,
+  composer, lead sheet and Chain of Thought controls are greyed out, because
+  nothing is composed. The renderer settings (ODE steps, solver, scheduler, CFG on
+  the plan, LM pack and decoder) apply as usual. This works with the base packs
+  and the RS-FTW packs. Base packs apply the companion decoder adapter and RS-FTW
+  packs do not, as with any render. Clear the chip to compose as usual. The choice
+  appears only for Flash songs made after this feature, because older songs did
+  not save their tokens.
+- **Follow lyric tags** (Lead sheet section, on by default) makes the planner write one
+  section for each `[Tag]` line of the lyrics, in the same order, labelled with the tag's
+  own text, so the score pairs with the lyrics as written and needs no splitting or
+  relabelling. The planner still writes each section's music. Off, it picks its own
+  structure, which often adds an intro, interlude or outro, or folds a pre-chorus into the
+  verse. Lyrics with no tags plan freely either way, and a score you supply is used as is.
+  A followed plan can still leave a lyric block's section without a sung note; re-planning
+  treats that as a flag (below), and the preview lists it.
 - Tempo source defaults to the UI or preset BPM for the caption; lyric timing uses the
   score's Q: lines and ignores inline changes. Choose Score Q: to use its opening tempo
   in the caption and inline changes for lyric timing. This moves the bar grid and lyric
@@ -296,7 +318,8 @@ What sets it apart:
   score, an unnamed voice with `w:` lyric lines counts as vocal too. With
   **Re-plan flagged scores** (on by default) it also redraws a plan that passes but is
   illegible: one chord for the whole song, a riff looped for most of it, a vocal melody on
-  one or two pitches, or far fewer sections than the lyric. If no attempt is clean, the
+  one or two pitches, far fewer sections than the lyric, or (when the sections pair with
+  the lyric tags) a lyric block whose section has no sung note. If no attempt is clean, the
   least-flagged plan renders and the song's Plan facts and the generation log say so (a
   sign the adapter is not writing good plans); if every attempt is broken outright, the last
   one renders. With a joint-trained adapter picked, plans are judged against the adapter's own
@@ -423,6 +446,18 @@ example `yue2-lm-rs-ftw-4.6b-Q8_0.gguf`) in the `yue2` folder. To pick the full-
 GGUF, choose **rs-ftw-4.6b** under **Language Model**, then **bf16** under **Quantization**.
 Newly installed GGUFs appear when the model list refreshes. The INT8 ConvRot option is
 listed as **rs-ftw-4.6b INT8 ConvRot (CUDA)**.
+
+The VAE Decoder picker offers Standard, Legacy and four retrained decoders from Ruach
+Studio (YuE2-VAE-RS x3, CC BY-NC 4.0). Each RS x3 decoder reads the same latents as
+Standard, so it decodes any YuE2 song, and is a separate download in the Model Manager.
+They are F32 only, take about 0.8 GB more VRAM than Standard and decode about twice as slowly.
+
+| VAE Decoder | What it is |
+|---|---|
+| rs-x3 | v1. Removes Standard's 100 Hz ripple and the whistle at 6 and 12 kHz. |
+| rs-x3-v2 | A second training run: slightly less ripple, a weaker 6 kHz line and a little less 4-8 kHz energy. |
+| rs-x3-v3.1 | v1 trained further for cleaner highs, with about the same fidelity as v1. Ruach Studio report a strong sub-bass and mids that can distort. |
+| rs-x3-v3.2 | v3.1 with rebalanced upsampling. It has the cleanest highs and the lowest fidelity. Ruach Studio recommend it only for hard rock and the heaviest electronic music, where its strong sub-bass helps. |
 
 Training packs (Artist (AR) Training, Joint Training, Minted Regulariser) are separate.
 See [Training YuE2 adapters](training/yue2.md).
@@ -590,10 +625,13 @@ validation bounds are defined in the [engine contract](../../engine/docs/HEARTMU
 ACE Music v1 Flash writes a plan (tempo, key, metre, length), an optional ABC score and
 then the music itself, and renders 48 kHz stereo from that. It takes a caption and
 lyrics. You can set a duration or leave it on Auto and let the plan choose. It makes
-one song per request and supports seeds. The plan picks the tempo, key, metre and sung
-language itself, so Create hides BPM, Key, Time Signature, Vocal Gender and Language
-while Flash is selected. Song Info stays: the title names the file, while artist and
-subject are not used by Flash.
+one song per request and supports seeds. In Create, set BPM, Key, Time Signature or
+Language to give the plan a value. Each field defaults to letting the plan decide.
+Song Info stays: the title names the file, while artist and subject are not used by Flash.
+
+**Plan caption** replaces the description in the written plan and conditions the render.
+Turn on **Use plan caption in later prompts** to also use it in the score and music
+prompts. The description and lyrics must then fit 4096 characters with their headings.
 
 Captions can be prose or comma-separated tags; upstream trained on descriptive prose.
 In the lyrics, section tags such as `[Chorus]` can carry a short arrangement note
@@ -605,20 +643,36 @@ with only tags count as instrumental.
 
 The **Generation** dropdown:
 
-- **Solver** defaults to Midpoint at 16 steps, which runs 32 DiT passes per
+- **Renderer** picks what turns Flash's music into audio. **Flash DiT** (default)
+  is Flash's own DiT and decoder. **YuE2** keeps everything Flash writes (plan,
+  score, music tokens) and renders the tokens with YuE2, so you get the same song
+  with YuE2's sound. With YuE2, the Flash DiT controls below are hidden and a
+  **YuE2 renderer** block shows YuE2's LM pack and decoder pickers. These are
+  YuE2 mode's own picks, so choose a fine-tune such as RS-FTW here or in YuE2 mode
+  and both change. ODE steps, NAR solver and scheduler come from YuE2 mode's
+  Generation dropdown. YuE2 adapters are not used. YuE2 starts after the music is
+  written, so Play While Rendering is off. The song is saved as a Flash song with
+  its score and music tokens, so **Render with YuE2: same music** can render it
+  again with other YuE2 settings.
+- **Native solver** defaults to Midpoint at 16 steps, which runs 32 DiT passes per
   window. Choose AB3 at 15 steps for a faster render with 16 passes per window.
   In a 40-second test on an RTX 5090, Midpoint added about 0.6 seconds to the
   median render without streaming and 0.4 seconds with streaming. Playback kept
   up in all three Midpoint streaming runs. Euler is the first-order solver.
-- **DiT steps** (default 0) uses the solver's own count at 0: 15 for AB3, 16 for
-  midpoint and Euler. Up to 100.
+- **DiT steps** shows the solver's default count until changed: 15 for AB3, 16 for
+  midpoint and Euler. Reset returns to the solver default; an override can be up to 100.
 - **Play While Rendering** (on by default) starts playback while the language model
   is still writing, so audio begins after the first 30-second window. It keeps all
   three models in VRAM at once. Turn it off to render the whole song in one pass; the
   same seed gives slightly different audio either way.
 - **Seam redo** (12, 16 or 32 frames, default 16; streaming only) is how many overlap
   frames each window denoises again before it crossfades into the last one.
-- Guidance (CFG) is not offered: upstream's Flash DiT runs at guidance 1 only.
+- **Sampler Plugins**, off by default, adds Lua **Solver** and **Schedule**
+  pickers for both render modes. A Lua solver takes over denoising and hides the native solver control; a Lua
+  schedule can also run with the native solver. Choose **Native** in either
+  picker to use Flash's built-in choice. **Schedule shift** is passed to the
+  chosen scheduler, with 1 leaving its curve as written. Flash runs at
+  guidance scale 1.
 
 The **LM** dropdown:
 
@@ -627,6 +681,10 @@ The **LM** dropdown:
   higher on its benchmark but follows the prompt less closely than 1.
 - **Write a score** (on by default) has the LM write an ABC score between the plan
   and the music. Off skips it, so the music starts sooner.
+  King Balance and King Diverse always skip this stage. Install either LM in
+  Model Manager, restart the app to refresh the list, then select the LM under
+  **Models**. Both use the standard Flash DiT and decoder. Flash Cover requires
+  a standard Flash LM to follow its approved ABC score.
 - **Plan sampling**, **Score sampling** and **Music sampling** fold open to the
   temperature, top K, top P, repetition penalty and penalty window of each stage.
   The defaults are upstream's evaluated settings: plan 1.0 / 30 / 0.9 / 1.0 / 0,
@@ -638,10 +696,23 @@ The **LM** dropdown:
 
 The finished song's details show the plan, the settings above, the LM, DiT and
 decoder files that rendered it and, when the planner wrote playable bars, the ABC
-score.
+score. Songs with a saved score offer **Render with YuE2: same score** in the
+song menu. This opens YuE2 in Create with the score, lyrics and style ready for
+review. Each song also saves its music tokens next to the audio
+(`<name>.flash-codes.json`). **Render with YuE2: same music** renders those
+tokens with YuE2: the same song with YuE2's sound. See [YuE2](#yue2).
 
-Flash has no adapters, post-processing, Cover Studio or other studios yet; the
-sidebar lists only what it can use. Install the "ACE Music v1 Flash" pack from the
+The [Post-Processing dropdown](generation.md#post-processing) applies to both
+Flash generations and covers. Play While Rendering previews the raw audio. If
+post-processing produces a master, it appears alongside the raw take in the library.
+
+Flash accepts one LM adapter per generation in the Adapters section. Place Flash LM
+`.safetensors` files under `<adapters>/flash-lm-adapters/`, up to three subfolders deep;
+the strength runs from 0 to 2. Training Studio trains Flash LM adapters from a labelled album folder on CUDA engines
+and saves every rung in that folder, so each shows in the picker. See [Flash LM training](training/flash.md).
+[Cover Studio](studios/cover-studio.md#ace-music-flash-lead-sheet-cover) uses the approved
+lead sheet from an uploaded recording and lets you shift its key and vocal octave.
+Install the "ACE Music v1 Flash" pack from the
 Model Manager. It needs the language model, the DiT and the decoder, about 10.4 GB.
 Two smaller packs quantize the language model and the DiT: "(Q8_0)", about 6.9 GB
 and closest to the full pack, and "(Q4_K_M)", about 5.1 GB, which drifts further

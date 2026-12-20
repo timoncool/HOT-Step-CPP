@@ -46,6 +46,8 @@ import {
 } from '@/stores/postProcessStore';
 import { openCoverArtPrompt } from '@/components/library/CoverArtPromptModal';
 import { scoreAbcOptions, lrcOptions, lyricsJsonOptions } from '@/queries/shell-queue/lyrics';
+import { songOptions } from '@/queries/shell-queue/songs';
+import { flashCodeFrames, flashScore } from '@/components/details/songFacts';
 import { downloadLyricsLrc } from '@/utils/audio/downloadTrack';
 import { useRetranscribe } from '@/stores/retranscribeStore';
 import { BottomSheet, useIsMobile } from '@/components/shared/overlays/BottomSheet';
@@ -413,6 +415,17 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
   const hasMastered = !!(song.masteredAudioUrl || (song as any).mastered_audio_url);
   // Only YuE2 renders have a lead sheet; probe for it once the menu opens.
   const audioUrl = song.audioUrl || song.audio_url || '';
+  // Recent songs and playlist entries omit generation params. Check the saved
+  // row only when opening the menu for one of those entries.
+  const needsSavedSong = !(song.generationParams ?? song.generation_params);
+  const finishedSong = !song.isGenerating && !!audioUrl;
+  const { data: savedSong } = useQuery({
+    ...songOptions(song.id),
+    enabled: open && finishedSong && needsSavedSong,
+  });
+  const renderSource = (needsSavedSong ? savedSong?.song : undefined) ?? song;
+  const flashAbc = finishedSong ? flashScore(renderSource) : '';
+  const flashCodes = finishedSong && flashCodeFrames(renderSource) > 0;
   const canShowFileActions = !!(audioUrl || hasMastered)
     && ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
   const revealLabel = navigator.platform.startsWith('Win')
@@ -640,6 +653,22 @@ export const SongActionsMenu: React.FC<SongActionsMenuProps> = ({
 
           {onReuse && (
             <Item icon={<RotateCcw size={14} />} label={t('library.edit')} onClick={() => act(onReuse)} />
+          )}
+          {!!flashAbc.trim() && (
+            <Item
+              icon={<FileMusic size={14} />}
+              label={t('songActions.renderWithYue2Score', 'Render with YuE2: same score')}
+              title={t('songActions.renderWithYue2ScoreHint', 'YuE2 composes new music from this song’s ABC score')}
+              onClick={() => act(() => emit('song-render-with-yue2', { song: renderSource, abc: flashAbc }))}
+            />
+          )}
+          {flashCodes && (
+            <Item
+              icon={<AudioLines size={14} />}
+              label={t('songActions.renderWithYue2Codes', 'Render with YuE2: same music')}
+              title={t('songActions.renderWithYue2CodesHint', 'YuE2 renders this song’s own music tokens: same notes and timing, YuE2 sound')}
+              onClick={() => act(() => emit('song-render-with-yue2', { song: renderSource, codes: true }))}
+            />
           )}
           {onReuse && hasStoredScore && (
             <Item

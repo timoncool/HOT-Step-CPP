@@ -30,6 +30,9 @@ import { latestGenerationLyrics, PUSHED_PREVIEW_LYRICS } from './yue2JointTrainR
 import { samplesMissingYue2Caption } from './yue2CaptionJob.js';
 import { countMm3Captions } from './mm3Train.js';
 import { mm3AdapterRoot, readMm3RunManifest } from './mm3Runs.js';
+import { flashAdapterRoot, flashDitRunDir, flashRunDir } from './flashTrain.js';
+import { readFlashManifest } from './flashRuns.js';
+import { flashLatentEncoderFor, type FlashStatusResponse } from '../../contracts/flashTraining.js';
 import type { TrainingDatasetRow } from './types.js';
 import { deleteYue2AitkRun, jointRunForAdapter, listAllYue2AitkRuns, yue2RunFinished, type Yue2AitkRunRecord } from './yue2AitkRuns.js';
 import { listYue2JointPreviews, resolveYue2JointPreview, type Yue2JointPreviewRecord } from './yue2JointPreview.js';
@@ -354,6 +357,85 @@ export async function workerMm3MirrorFile(run: string, rel: string): Promise<{ a
   return servedFile(path.join(found.dir, ...rel.split('/')));
 }
 
+// Flash runs are flash-lm-adapters/<run> (its hotstep-run.json names the
+// dataset) plus flash-dit-adapters/<run>, which has no manifest of its own and
+// travels as `dit/<rel>`. Same terms as MM3: pushed datasets only, and the
+// worker keeps its copy and every resume state.
+
+export interface FlashMirrorRun { run: string; datasetId: string; live: boolean; files: MirrorFile[] }
+
+const FLASH_ADAPTER = /^adapter-step(\d{6,})\.safetensors$/;
+
+/** Logs, songs, the manifest, each adapter whose state file has landed (the
+ *  trainer writes the adapter in place, then renames its state in) and each
+ *  take whose record has landed (the WAV is written first). Never
+ *  state-step*.bin: its device hash refuses a resume on another GPU. */
+function flashMirrorFiles(lmDir: string, ditDir: string): MirrorFile[] {
+  const out: MirrorFile[] = [];
+  // Links are never followed: a run folder, its previews folder or a file that is a symlink or
+  // junction is left out, so nothing outside the run folders can be listed or served.
+  const isLink = (p: string) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+  const scan = (dir: string, prefix: string, before: string[] = []) => {
+    if (isLink(dir)) return;
+    const add = (rel: string) => {
+      try {
+        const st = fs.lstatSync(path.join(dir, ...rel.split('/')));
+        if (st.isFile()) out.push({ rel: prefix + rel, size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+      } catch { /* gone meanwhile */ }
+    };
+    const names = (sub: string) => {
+      if (sub && isLink(path.join(dir, sub))) return [];
+      try { return fs.readdirSync(path.join(dir, sub)).filter(n => MM3_FILE.test(n)); } catch { return []; }
+    };
+    for (const n of before) add(n);
+    const top = names('');
+    for (const n of ['songs.json', 'train_log.jsonl', 'train-console.log']) if (top.includes(n)) add(n);
+    for (const n of top) { const m = FLASH_ADAPTER.exec(n); if (m && top.includes(`state-step${m[1]}.bin`)) add(n); }
+    const previews = names('previews');
+    for (const n of previews) if (n.endsWith('.wav.json') && previews.includes(n.slice(0, -5))) { add(`previews/${n.slice(0, -5)}`); add(`previews/${n}`); }
+  };
+  // The manifest is read before any folder is listed: the runner marks a run finished only after
+  // its last rung and take are written, so a listed manifest is never newer than the listed rungs.
+  scan(lmDir, '', ['hotstep-run.json']);
+  scan(ditDir, 'dit/');
+  return out;
+}
+
+function pushedFlashRun(run: string): { lmDir: string; ditDir: string; datasetId: string } | null {
+  // A DiT stage that restarted without a state keeps the old folder as <run>.interrupted-<uuid>.
+  if (!MM3_FILE.test(run) || run.includes('.interrupted-')) return null;
+  let lmDir: string, ditDir: string;
+  try { lmDir = flashRunDir(run); ditDir = flashDitRunDir(run); } catch { return null; }
+  const datasetId = readFlashManifest(lmDir)?.datasetId;
+  const ds = datasetId ? repo.getDataset(datasetId) : undefined;
+  return ds && isInside(workerDatasetsDir(), ds.sourceDir) ? { lmDir, ditDir, datasetId: ds.id } : null;
+}
+
+export function workerFlashMirrorManifest(): FlashMirrorRun[] {
+  let runs: string[] = [];
+  try { runs = fs.readdirSync(flashAdapterRoot(), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name); } catch { /* none yet */ }
+  return runs.flatMap(run => {
+    const found = pushedFlashRun(run);
+    if (!found) return [];
+    // Live: its flash-train job (LM, then DiT, with their takes) is queued or running.
+    const job = queue.activeJobForDataset(found.datasetId);
+    const live = job?.kind === 'flash-train' && (job.opts as { run?: string } | undefined)?.run === run;
+    return [{ run, datasetId: found.datasetId, live, files: flashMirrorFiles(found.lmDir, found.ditDir) }];
+  });
+}
+
+/** One manifest entry of one Flash run; `rel` is matched against the list. */
+export async function workerFlashMirrorFile(run: string, rel: string): Promise<{ abs: string; size: number; mtimeMs: number; sha256: string }> {
+  const found = pushedFlashRun(run);
+  if (!found) throw Object.assign(new Error('Run not found'), { status: 404 });
+  if (!flashMirrorFiles(found.lmDir, found.ditDir).some(f => f.rel === rel)) throw Object.assign(new Error('Not a mirrored file of this run'), { status: 404 });
+  const base = rel.startsWith('dit/') ? found.ditDir : found.lmDir;
+  const abs = path.join(base, ...(rel.startsWith('dit/') ? rel.slice(4) : rel).split('/'));
+  // The listing skips links; this re-checks the resolved path in case one appeared since.
+  if (!isInside(fs.realpathSync(base), fs.realpathSync(abs))) throw Object.assign(new Error('Not a mirrored file of this run'), { status: 404 });
+  return servedFile(abs);
+}
+
 /** A run that just ended may be about to seed a chained stage: a batch's
  *  refine stage, or the training runner's automatic refinement (posted 1.5 s
  *  after the job ends). Both resume from its optimizer.resume. */
@@ -469,9 +551,11 @@ export async function pushDataset(w: WorkerInfo, ds: TrainingDatasetRow): Promis
 // Dispatch: caption here → push → queue on the worker's batch, per dataset,
 // so the worker starts training the first while the rest are still captioning.
 // MM3 skips the captioning: its `.mm3.txt` captions are made in the Enhance
-// panel beforehand and travel with the audio.
+// panel beforehand and travel with the audio. Flash skips it too (its prepare
+// runs in the worker's batch), and reads the worker's Flash status after the
+// push instead.
 
-export type DispatchFamily = 'yue2' | 'mm3';
+export type DispatchFamily = 'yue2' | 'mm3' | 'flash';
 export type DispatchItemStatus = 'pending' | 'captioning' | 'pushing' | 'queued' | 'failed';
 export interface DispatchItem { datasetId: string; name: string; status: DispatchItemStatus; error: string | null; sent?: number; bytes?: number }
 export interface DispatchState { worker: string; family: DispatchFamily; batchId: string | null; items: DispatchItem[]; running: boolean; startedAt: number }
@@ -521,10 +605,11 @@ async function runDispatch(w: WorkerInfo, state: DispatchState & { input: Dispat
       const ds = repo.getDataset(item.datasetId);
       if (!ds) throw new Error('Dataset not found');
       if (state.family === 'mm3') checkMm3Sendable(ds);
-      else if (state.input.recipe.autoCaption) { item.status = 'captioning'; await captionHere(ds, state.input.recipe.autoCaption as { provider?: string; model?: string }); }
+      else if (state.family === 'yue2' && state.input.recipe.autoCaption) { item.status = 'captioning'; await captionHere(ds, state.input.recipe.autoCaption as { provider?: string; model?: string }); }
       item.status = 'pushing';
       const pushed = await pushDataset(w, ds);
       item.sent = pushed.sent; item.bytes = pushed.bytes;
+      if (state.family === 'flash') await checkFlashOnWorker(w, ds.id, state.input.recipe);
       await queueOnWorker(w, state, item.datasetId);
       item.status = 'queued';
     } catch (err: any) {
@@ -552,7 +637,22 @@ async function captionHere(ds: TrainingDatasetRow, want: { provider?: string; mo
   if (left) throw new Error(`${left} track(s) still have no YuE2 caption after ${CAPTION_ATTEMPTS} Gemini passes; not sent to train on the long ACE captions`);
 }
 
-const familyName = (f: string | undefined) => f === 'mm3' ? 'MiniMax-Music3' : f === 'heartmula' ? 'HeartMuLa' : 'YuE2';
+const familyName = (f: string | undefined) => f === 'mm3' ? 'MiniMax-Music3' : f === 'heartmula' ? 'HeartMuLa' : f === 'flash' ? 'Flash' : 'YuE2';
+
+/** What would otherwise fail the item on the worker hours later, read from its
+ *  own Flash status once the dataset is there: an engine that cannot train
+ *  Flash, a missing training file, or a latent encoder its prepare would need. */
+async function checkFlashOnWorker(w: WorkerInfo, datasetId: string, recipe: Record<string, unknown>): Promise<void> {
+  const s = await workerJson<FlashStatusResponse>(w, `/api/training/datasets/${encodeURIComponent(datasetId)}/flash`);
+  if (!s.trainable) throw new Error(`${w.name}: ${s.blockedReason || 'its engine cannot train Flash'}`);
+  if (s.missingModels?.length) throw new Error(`${w.name} is missing Flash training files: ${s.missingModels.join(', ')}`);
+  if (recipe.trainDit && !s.ditModelInstalled) throw new Error(`${w.name} has no Flash DiT training weights (flash-dit-bf16); install the Flash DiT Training Pack there, or turn DiT off`);
+  // The batch's prepare-skip rule (flashBatchBody): a current corpus, with latents when DiT trains.
+  const p = s.prepared;
+  const prepares = !(p && p.songs > 0 && !p.stale && (!recipe.trainDit || p.latentEncoderId));
+  const encoder = (recipe.prepare as { latentEncoderId?: string } | undefined)?.latentEncoderId ?? (recipe.trainDit ? flashLatentEncoderFor(s.latentEncoders) : undefined);
+  if (prepares && encoder && !s.latentEncoders?.some(e => e.id === encoder && e.installed)) throw new Error(`${w.name} does not have the Flash latent encoder ${encoder} installed`);
+}
 
 /** What the worker's MM3 stages refuse, checked before any audio crosses the
  *  network: a built manifest at the dataset folder's dataset.json (the push
@@ -566,6 +666,24 @@ function checkMm3Sendable(ds: TrainingDatasetRow): void {
   if (c.total > 0 && c.captioned === 0) throw new Error(`None of its ${c.total} tracks has a MiniMax-Music3 caption; make them in the Enhance panel first`);
 }
 
+/** The recipe a Flash batch stores for this body: the worker's /flash-batch drops resumeRun and
+ *  the preview track. Compared key-order free. */
+export function sameFlashRecipe(stored: Record<string, unknown> | undefined, sent: Record<string, unknown>): boolean {
+  const { resumeRun: _resume, ...rest } = sent;
+  const preview = rest.preview && typeof rest.preview === 'object' ? (({ songId: _song, ...p }) => p)(rest.preview as Record<string, unknown>) : rest.preview;
+  const canon = (v: unknown): unknown => Array.isArray(v) ? v.map(canon)
+    : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined).sort(([a], [b]) => a < b ? -1 : 1).map(([k, x]) => [k, canon(x)])) : v;
+  return JSON.stringify(canon(stored ?? {})) === JSON.stringify(canon({ ...rest, ...(preview !== undefined ? { preview } : {}) }));
+}
+
+/** A GPU UUID names a card on this machine; the worker throws on it. */
+function withoutGpu(recipe: Record<string, unknown>): Record<string, unknown> {
+  const { gpuUuid: _gpu, prepare, ...rest } = recipe;
+  if (!prepare || typeof prepare !== 'object') return rest;
+  const { gpuUuid: _prepGpu, ...prep } = prepare as Record<string, unknown>;
+  return { ...rest, prepare: prep };
+}
+
 async function queueOnWorker(w: WorkerInfo, state: DispatchState & { input: DispatchInput }, datasetId: string): Promise<void> {
   if (state.batchId) {
     const r = await workerFetch(w, `/api/training/yue2-batch/${encodeURIComponent(state.batchId)}/items`, jsonInit('POST', { datasetIds: [datasetId] }));
@@ -575,14 +693,20 @@ async function queueOnWorker(w: WorkerInfo, state: DispatchState & { input: Disp
   const { lyricTiming, clearCache, recipe } = state.input;
   const start = state.family === 'mm3'
     ? await workerFetch(w, '/api/training/mm3-batch', jsonInit('POST', { datasetIds: [datasetId], clearCache, recipe }))
+    : state.family === 'flash'
+    ? await workerFetch(w, '/api/training/flash-batch', jsonInit('POST', { datasetIds: [datasetId], recipe: withoutGpu(recipe) }))
     : await workerFetch(w, '/api/training/yue2-batch', jsonInit('POST', { datasetIds: [datasetId], lyricTiming, clearCache, recipe: { ...recipe, autoCaption: false } }));
   if (start.ok) { state.batchId = ((await start.json()) as { batch: { id: string } }).batch.id; return; }
   if (start.status !== 409) throw new Error(`${w.name}: ${((await start.json().catch(() => ({}))) as { error?: string }).error || `HTTP ${start.status}`}`);
   // The worker is already running a batch someone else started: join it, if it trains the same family.
-  const { batches } = await workerJson<{ batches: Array<{ id: string; status: string; family?: string }> }>(w, '/api/training/yue2-batch');
+  const { batches } = await workerJson<{ batches: Array<{ id: string; status: string; family?: string; recipe?: Record<string, unknown> }> }>(w, '/api/training/yue2-batch');
   const active = batches.find(b => b.status === 'running' || b.status === 'paused');
   if (!active) throw new Error(`${w.name}: batch start refused and no active batch to join`);
   if ((active.family ?? 'yue2') !== state.family) throw new Error(`${w.name} is running a ${familyName(active.family)} batch; send this once it finishes`);
+  // A joined item trains with the running batch's recipe, so the one preflight checked must be it.
+  if (state.family === 'flash' && !sameFlashRecipe(active.recipe, withoutGpu(recipe))) {
+    throw new Error(`${w.name} is running a Flash batch with another recipe; send this once it finishes, or with that recipe`);
+  }
   await workerJson(w, `/api/training/yue2-batch/${encodeURIComponent(active.id)}/items`, jsonInit('POST', { datasetIds: [datasetId] }));
   state.batchId = active.id;
 }

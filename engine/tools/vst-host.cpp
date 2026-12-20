@@ -1,7 +1,8 @@
 // vst-host.cpp — HOT-Step VST3 Host Tool
 //
 // Modes:
-//   --scan                          Scan for VST3 plugins, output JSON
+//   --scan [--plugin <path>]        Scan for VST3 plugins (or one module), output JSON
+//   --list-modules                  List VST3 module paths as a JSON array
 //   --gui    --plugin <path>        Open plugin GUI in a native window
 //   --process --plugin <p> --input <i> --output <o>  Offline processing
 //   --process-chain --chain <json> --input <i> --output <o>  Chain mode
@@ -76,15 +77,35 @@ static void init_host_context() {
 
 // ── Scan Mode ────────────────────────────────────────────────────────────────
 
-// Flush stderr before each module load attempt so crash diagnosis is possible
-static int cmd_scan() {
-    init_host_context();
+// --list-modules prints the module paths as a JSON array; the server then runs
+// --scan --plugin <path> once per module, so one plugin that crashes, hangs or
+// clashes with another bundle's objc classes cannot take the whole scan down (#429).
+static int cmd_list_modules() {
     auto paths = VST3::Hosting::Module::getModulePaths();
+    yyjson_mut_doc * doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val * root = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    for (const auto & path : paths) yyjson_mut_arr_add_strcpy(doc, root, path.c_str());
+    char * json = yyjson_mut_write(doc, 0, nullptr);
+    if (json) { fputs(json, stdout); fputs("\n", stdout); free(json); }
+    fflush(stdout);
+    yyjson_mut_doc_free(doc);
+    return 0;
+}
+
+// Flush stderr before each module load attempt so crash diagnosis is possible
+static int cmd_scan(const char * only) {
+    init_host_context();
+    auto paths = only ? VST3::Hosting::Module::PathList{ only } : VST3::Hosting::Module::getModulePaths();
     fprintf(stderr, "[vst-host] Scan found %zu module path(s)\n", paths.size());
 
     yyjson_mut_doc * doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val * root = yyjson_mut_arr(doc);
     yyjson_mut_doc_set_root(doc, root);
+    bool load_failed = false;
+    // Holds the last module until after the JSON is written: unloading a plugin
+    // (bundleExit) is where some crash, and that must not cost the results.
+    VST3::Hosting::Module::Ptr keep;
 
     for (const auto & path : paths) {
         std::string error;
@@ -93,11 +114,15 @@ static int cmd_scan() {
         try {
             module = VST3::Hosting::Module::create(path, error);
         } catch (...) {
-            continue;
+            error = "exception while loading";
         }
 
-        if (!module) continue;
-
+        if (!module) {
+            fprintf(stderr, "Failed to load %s: %s\n", path.c_str(), error.c_str());
+            load_failed = true;
+            continue;
+        }
+        keep = module;
 
         auto & factory = module->getFactory();
         auto classInfos = factory.classInfos();
@@ -137,7 +162,7 @@ static int cmd_scan() {
         free(json);
     }
     yyjson_mut_doc_free(doc);
-    return 0;
+    return only && load_failed ? 1 : 0;
 }
 
 // ── Process Mode ─────────────────────────────────────────────────────────────
@@ -662,6 +687,45 @@ static int cmd_gui(const char * plugin_path, const char * state_path) {
         }
     }
 
+    return 0;
+}
+#elif defined(__APPLE__)
+
+// ── GUI Mode (macOS) ────────────────────────────────────────────────────────
+
+bool vst_gui_mac_run(IPlugView * view, int w, int h, const char * title);  // vst-host-gui-mac.mm
+
+static int cmd_gui(const char * plugin_path, const char * state_path) {
+    init_host_context();
+
+    PluginInstance inst;
+    if (!load_plugin(plugin_path, inst)) return 1;
+    if (state_path && state_path[0]) load_state(inst, state_path);
+    setup_processing(inst, 48000, 4096);  // some editors need an active processor
+
+    auto controller = inst.provider->getController();
+    if (!controller) { fprintf(stderr, "[vst-host] No edit controller available\n"); return 1; }
+    IPlugView * view = controller->createView(ViewType::kEditor);
+    if (!view) { fprintf(stderr, "[vst-host] Plugin has no editor view\n"); return 1; }
+    if (view->isPlatformTypeSupported(kPlatformTypeNSView) != kResultTrue) {
+        fprintf(stderr, "[vst-host] Plugin editor does not support NSView\n");
+        view->release();
+        return 1;
+    }
+
+    ViewRect rect;
+    if (view->getSize(&rect) != kResultOk) { rect.left = 0; rect.top = 0; rect.right = 800; rect.bottom = 600; }
+    int w = rect.right - rect.left, h = rect.bottom - rect.top;
+
+    fprintf(stderr, "[vst-host] Plugin GUI opened (%dx%d). Close window to save state.\n", w, h);
+    fprintf(stderr, "[lifecycle] editor open name=%s\n", inst.lc_name.c_str());
+    bool ok = vst_gui_mac_run(view, w, h, inst.lc_name.c_str());
+    view->release();
+    if (!ok) return 1;
+    fprintf(stderr, "[lifecycle] editor close name=%s\n", inst.lc_name.c_str());
+
+    if (state_path && state_path[0] && save_state(inst, state_path))
+        fprintf(stderr, "[vst-host] State saved to: %s\n", state_path);
     return 0;
 }
 #endif
@@ -1408,7 +1472,8 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
 static void usage(const char * prog) {
     fprintf(stderr, "vst-host — HOT-Step VST3 Plugin Host\n\n");
     fprintf(stderr, "Usage:\n");
-    fprintf(stderr, "  %s --scan\n", prog);
+    fprintf(stderr, "  %s --scan [--plugin <path.vst3>]\n", prog);
+    fprintf(stderr, "  %s --list-modules\n", prog);
     fprintf(stderr, "  %s --gui --plugin <path.vst3> [--state <file>]\n", prog);
     fprintf(stderr, "  %s --process --plugin <path.vst3> --input <in.wav> --output <out.wav> [--state <file>]\n", prog);
     fprintf(stderr, "  %s --process-chain --chain <chain.json> --input <in.wav> --output <out.wav>\n", prog);
@@ -1438,6 +1503,7 @@ int main(int argc, char * argv[]) {
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--scan"))          mode = "scan";
+        else if (!strcmp(argv[i], "--list-modules")) mode = "list";
         else if (!strcmp(argv[i], "--gui"))      mode = "gui";
         else if (!strcmp(argv[i], "--process"))  mode = "process";
         else if (!strcmp(argv[i], "--process-chain")) mode = "chain";
@@ -1457,14 +1523,17 @@ int main(int argc, char * argv[]) {
     if (!mode) { usage(argv[0]); return 1; }
 
     if (!strcmp(mode, "scan")) {
-        return cmd_scan();
+        return cmd_scan(plugin);
+    }
+    else if (!strcmp(mode, "list")) {
+        return cmd_list_modules();
     }
     else if (!strcmp(mode, "gui")) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
         if (!plugin) { fprintf(stderr, "Error: --plugin required\n"); return 1; }
         return cmd_gui(plugin, state);
 #else
-        fprintf(stderr, "Error: GUI mode only supported on Windows\n");
+        fprintf(stderr, "Error: GUI mode only supported on Windows and macOS\n");
         return 1;
 #endif
     }

@@ -17,6 +17,8 @@ import { useTranslation } from 'react-i18next';
 import { useAuth } from './context/AuthContext';
 import { GlobalParamsProvider } from './context/GlobalParamsContext';
 import { useGlobalParamsStore } from './stores/globalParamsStore';
+import { useBackendStore } from './stores/backendStore';
+import { YUE2_BACKEND_ID } from './utils/lyrics/yue2CaptionSource';
 import { usePersistedState } from './hooks/usePersistedState';
 import { useTheme } from './hooks/useTheme';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -25,6 +27,8 @@ import { apiClient } from './services/httpClient';
 import { useJobProgressWatcher, requestNotifyPermissionFromGesture } from './hooks/useJobProgress';
 import { invalidateSongs, patchLibrary, removeSongs, songOptions, songsOptions } from './queries/shell-queue/songs';
 import { waitForQuery } from './queries/wait';
+import { bridgeEvents } from './queries/sseBridge';
+import { SONG_VIEWS } from './queries/shell-queue/songs';
 import { Sidebar } from './components/sidebar/Sidebar';
 import { CreatePanel } from './components/create/CreatePanel';
 import { CreateBuildTab, CreateTabs } from './components/create/CreateBuildTab';
@@ -47,6 +51,7 @@ import { LyricTimelineMarks } from './components/player/LyricTimelineMarks';
 import { LyricsBar } from './components/player/LyricsBar';
 import { CropFadeControls } from './components/player/CropFadeControls';
 import { SpectrumAnalyzer } from './components/player/SpectrumAnalyzer';
+import { PlayerRta } from './components/player/PlayerRta';
 import { StreamSpectrum } from './components/player/StreamSpectrum';
 import { RightSidebar } from './components/details/RightSidebar';
 import { SongDetailsSlideOver } from './components/details/SongDetailsSlideOver';
@@ -185,6 +190,12 @@ const AppContent: React.FC = () => {
   const { token, sessionEpoch, isLoading } = useAuth();
   void sessionEpoch;
   const queryClient = useQueryClient();
+  useEffect(() => bridgeEvents<{ source?: string; text?: string }>(queryClient, {
+    url: '/api/logs',
+    map: line => line?.source === 'server' && line.text === '[Generate] Measured missing BPM or key'
+      ? { invalidate: SONG_VIEWS }
+      : undefined,
+  }), [queryClient]);
   const [activeView, setActiveView] = useState(() => viewFromUrl());
   const songsQuery = useQuery({ ...songsOptions(), enabled: !!token });
   const songs = songsQuery.data?.songs ?? NO_SONGS;
@@ -235,6 +246,7 @@ const AppContent: React.FC = () => {
   const playMastered = usePlaybackSelector(s => s.playMastered);
   const playNoAdapter = usePlaybackSelector(s => s.playNoAdapter);
   const spectrumEnabled = usePlaybackSelector(s => s.spectrumEnabled);
+  const [spectrumView, setSpectrumView] = usePersistedState<'bars' | 'rta'>('hs-playerSpectrumView', 'bars');
   const shuffle = usePlaybackSelector(s => s.shuffle);
   const repeat = usePlaybackSelector(s => s.repeat);
   const editMode = usePlaybackSelector(s => s.editMode);
@@ -567,7 +579,7 @@ const AppContent: React.FC = () => {
   }, [token, selectedSong, queryClient, t]);
 
   // Reuse handler
-  const [reuseData, setReuseData] = useState<{ song: Song; timestamp: number; scoreOnly?: boolean } | null>(null);
+  const [reuseData, setReuseData] = useState<{ song: Song; timestamp: number; scoreOnly?: boolean; flashAbc?: string; flashCodes?: boolean } | null>(null);
   const handleReuse = useCallback((song: Song, scoreOnly?: boolean) => {
     setReuseData({ song, timestamp: Date.now(), scoreOnly });
     navigateTo('create');
@@ -578,6 +590,24 @@ const AppContent: React.FC = () => {
     window.addEventListener('song-reuse-score', handler);
     return () => window.removeEventListener('song-reuse-score', handler);
   }, [handleReuse]);
+  useEffect(() => {
+    let current = true;
+    const handler = async (e: Event) => {
+      const { song, abc, codes } = (e as CustomEvent<{ song: Song; abc?: string; codes?: boolean }>).detail;
+      const backend = useBackendStore.getState();
+      if (backend.activeBackendId !== YUE2_BACKEND_ID) await backend.switchBackend(YUE2_BACKEND_ID);
+      if (!current || useBackendStore.getState().activeBackendId !== YUE2_BACKEND_ID) return;
+      setReuseData({ song, timestamp: Date.now(), ...(codes ? { flashCodes: true } : { flashAbc: abc }) });
+      setShowRightSidebar(false);
+      setCreateTab('oneshot');
+      navigateTo('create');
+    };
+    window.addEventListener('song-render-with-yue2', handler);
+    return () => {
+      current = false;
+      window.removeEventListener('song-render-with-yue2', handler);
+    };
+  }, [navigateTo, setCreateTab]);
 
   // Send-to-Cover handler — loads a library track into Cover Studio (#61)
   const [coverSource, setCoverSource] = useState<{ song: Song; timestamp: number } | null>(null);
@@ -1126,9 +1156,20 @@ const AppContent: React.FC = () => {
                   collapsed rather than unmounted while a live render is playing. */}
               <SpectrumAnalyzer
                 mediaElement={spectrumMediaEl}
-                visible={spectrumEnabled && playerActive && !isStreamTrack}
+                visible={spectrumEnabled && playerActive && !isStreamTrack && spectrumView === 'bars'}
                 isPlaying={isPlaying}
               />
+              {spectrumEnabled && playerActive && !isStreamTrack && (
+                <div className="flex justify-end">
+                  <button type="button"
+                    title="Switch between the bar analyzer and the Compare view's Live spectrum (RTA)"
+                    onClick={() => setSpectrumView(spectrumView === 'bars' ? 'rta' : 'bars')}
+                    className="px-2 py-0.5 text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-white">
+                    {spectrumView === 'bars' ? 'Show RTA' : 'Show bars'}
+                  </button>
+                </div>
+              )}
+              {spectrumEnabled && playerActive && !isStreamTrack && spectrumView === 'rta' && <PlayerRta />}
               <StreamSpectrum visible={spectrumEnabled && playerActive && isStreamTrack} />
               {editMode && (
                 <CropFadeControls
@@ -1204,6 +1245,7 @@ const AppContent: React.FC = () => {
               playNoAdapter={playNoAdapter}
               onSetPlaybackVariant={pbSetPlaybackVariant}
               onDownloadVariant={(v) => currentSong && downloadTrackVersion(currentSong as Song, v)}
+              onAuditionRawVsProcessed={() => { if (currentSong) { setPendingCompareSongs([currentSong.id]); navigateTo('compare-studio'); } }}
               spectrumEnabled={spectrumEnabled}
               onToggleSpectrum={() => pbSetSpectrumEnabled(!spectrumEnabled)}
               editMode={editMode}

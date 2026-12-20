@@ -2,6 +2,7 @@
 // Included beside the other family routes, after the shared job queue.
 
 #include "flash-pipeline.h"
+#include "flash-plugins.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -134,6 +135,18 @@ static bool request_number(yyjson_val * object, const char * key, double low, do
     return true;
 }
 
+// <prefix>attn, delta, mlp, early, mid and late: the group and depth-third dials, each 0 to 2, 1 when absent.
+static void parse_adapter_dials(yyjson_val * root, const std::string & prefix, FlashAdapterScales & dials) {
+    struct { const char * name; float * dst; } fields[] = {
+        { "attn", &dials.attn }, { "delta", &dials.delta }, { "mlp", &dials.mlp },
+        { "early", &dials.early }, { "mid", &dials.mid }, { "late", &dials.late },
+    };
+    for (const auto & field : fields) {
+        double value;
+        if (request_number(root, (prefix + field.name).c_str(), 0, 2, false, value)) *field.dst = (float) value;
+    }
+}
+
 // {"plan": {...}, "abc": {...}, "music": {...}}, each stage and field optional; upstream's ranges.
 static void parse_sampling(yyjson_val * sampling, Request & request) {
     if (!yyjson_is_obj(sampling)) throw std::runtime_error("Flash sampling must be an object");
@@ -152,7 +165,35 @@ static void parse_sampling(yyjson_val * sampling, Request & request) {
     }
 }
 
-static Request parse_request(const std::string & body) {
+// Sampler plugins, HeartMuLa's field names: infer_method, scheduler, flow_shift, plugin_params.
+static MM3PluginSel parse_plugins(yyjson_val * root) {
+    MM3PluginSel sel;
+    const auto name = [&](const char * key) {  // null or "" picks the native one
+        return yyjson_is_null(yyjson_obj_get(root, key)) ? std::string() : request_text(root, key, 128);
+    };
+    sel.solver = name("infer_method");
+    sel.scheduler = name("scheduler");
+    double shift;
+    if (request_number(root, "flow_shift", 0.01, 20, false, shift)) sel.shift = (float) shift;
+    yyjson_val * params = yyjson_obj_get(root, "plugin_params");
+    if (params && !yyjson_is_null(params)) {
+        if (!yyjson_is_obj(params)) throw std::runtime_error("Flash plugin_params must be an object");
+        // The coercion heartmula/pipeline.h and hot-step-server.cpp use, so one control means one thing.
+        size_t index, max;
+        yyjson_val *key, *value;
+        yyjson_obj_foreach(params, index, max, key, value) {
+            std::string text;
+            if (yyjson_is_str(value)) text = yyjson_get_str(value);
+            else if (yyjson_is_real(value)) text = std::to_string(yyjson_get_real(value));
+            else if (yyjson_is_int(value)) text = std::to_string(yyjson_get_int(value));
+            else if (yyjson_is_bool(value)) text = yyjson_get_bool(value) ? "true" : "false";
+            sel.params[yyjson_get_str(key)] = text;
+        }
+    }
+    return sel;
+}
+
+static Request parse_request(const std::string & body, MM3PluginSel * plugins = nullptr) {
     auto doc = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>(
         yyjson_read(body.data(), body.size(), 0), yyjson_doc_free);
     auto * root = yyjson_doc_get_root(doc.get());
@@ -161,6 +202,70 @@ static Request parse_request(const std::string & body) {
     request.caption = trim(request_text(root, "caption", 4096));
     request.lyrics = request_text(root, "lyrics", 16384);
     if (request.caption.empty()) throw std::runtime_error("Flash requires a caption");
+    request_number(root, "bpm", 0.08, 300, false, request.bpm);
+    const auto single_line = [&](const char * name) {
+        const auto value = request_text(root, name, 512);
+        if (lyric_lines(value + "x").size() > 1 || has_model_marker(value)) {
+            throw std::runtime_error(std::string("Flash ") + name + " must be one line without model markers");
+        }
+        return strip_space(value);
+    };
+    request.keyscale = single_line("keyscale");
+    request.timesignature = single_line("timesignature");
+    request.language = single_line("language");
+    for (auto & ch : request.language) ch = (char) std::tolower((unsigned char) ch);
+    if (!request.language.empty() && !std::regex_match(request.language, std::regex("[a-z]{2,3}"))) {
+        throw std::runtime_error("Flash language must be a two- or three-letter code");
+    }
+
+    const auto caption = request_text(root, "plan_caption", 16384);
+    // Upstream joins whitespace-separated words, including pasted line breaks.
+    bool space = false;
+    size_t characters = 0;
+    for (size_t offset = 0; offset < caption.size();) {
+        int length = 1;
+        if (unicode_space(codepoint_at(caption, offset, length))) {
+            space = !request.plan_caption.empty();
+        } else {
+            if (space) {
+                request.plan_caption += ' ';
+                ++characters;
+            }
+            space = false;
+            request.plan_caption.append(caption, offset, length);
+            ++characters;
+        }
+        offset += length;
+    }
+    if (characters > 2048 || has_model_marker(request.plan_caption) || plan_placeholder(request.plan_caption)) {
+        throw std::runtime_error("Flash plan caption must be a description of at most 2048 characters without model markers");
+    }
+    if (auto * triggers = yyjson_obj_get(root, "plan_triggers")) {
+        if (!yyjson_is_arr(triggers) || yyjson_arr_size(triggers) > 2) {
+            throw std::runtime_error("Flash plan_triggers must contain at most two phrases");
+        }
+        size_t index, count;
+        yyjson_val * item;
+        yyjson_arr_foreach(triggers, index, count, item) {
+            const char * text = yyjson_get_str(item);
+            const auto size = yyjson_get_len(item);
+            if (!text || size > 4096 || std::memchr(text, '\0', size)) {
+                throw std::runtime_error("Invalid Flash plan trigger");
+            }
+            auto word = trim(std::string(text, size));
+            if (!word.empty() && std::find(request.plan_triggers.begin(), request.plan_triggers.end(), word) == request.plan_triggers.end()) {
+                request.plan_triggers.push_back(std::move(word));
+            }
+        }
+    }
+    if (auto * option = yyjson_obj_get(root, "plan_caption_prompt")) {
+        if (!yyjson_is_bool(option)) throw std::runtime_error("Flash plan_caption_prompt must be true or false");
+        request.plan_caption_prompt = yyjson_get_bool(option);
+        if (request.plan_caption_prompt) {
+            if (request.plan_caption.empty()) throw std::runtime_error("Flash plan_caption_prompt needs plan_caption");
+            chat_prompt(request.plan_caption, request.lyrics, true, true);
+        }
+    }
     if (auto * duration = yyjson_obj_get(root, "duration")) {
         request.duration = yyjson_get_num(duration);
         if (!yyjson_is_num(duration) || request.duration < 2.0 / token_rate || request.duration > max_duration) {
@@ -177,13 +282,34 @@ static Request parse_request(const std::string & body) {
         if (!yyjson_is_bool(stream)) throw std::runtime_error("Flash stream must be true or false");
         request.stream = yyjson_get_bool(stream);
     }
+    if (auto * compose_only = yyjson_obj_get(root, "compose_only")) {
+        if (!yyjson_is_bool(compose_only)) throw std::runtime_error("Flash compose_only must be true or false");
+        request.compose_only = yyjson_get_bool(compose_only);
+        if (request.compose_only && request.stream) throw std::runtime_error("Flash compose_only cannot stream");
+    }
     request.lm = request_text(root, "lm", 512);
     request.dit = request_text(root, "dit", 512);
     request.decoder = request_text(root, "decoder", 512);
+    request.lora = request_text(root, "lora", 4096);
+    double lora_scale;
+    if (request_number(root, "lora_scale", 0, 2, false, lora_scale)) request.lora_scale = (float) lora_scale;
+    parse_adapter_dials(root, "lora_scale_", request.lora_dials);
+    if (request_number(root, "lora_plan_scale", 0, 1, false, lora_scale)) request.lora_plan_scale = (float) lora_scale;
+    request.dit_lora = request_text(root, "dit_lora", 4096);
+    double dit_lora_scale;
+    if (request_number(root, "dit_lora_scale", 0, 2, false, dit_lora_scale)) request.dit_lora_scale = (float) dit_lora_scale;
+    parse_adapter_dials(root, "dit_lora_scale_", request.dit_lora_dials);
     if (auto * sampling = yyjson_obj_get(root, "sampling")) parse_sampling(sampling, request);
     if (auto * abc = yyjson_obj_get(root, "abc")) {
         if (!yyjson_is_bool(abc)) throw std::runtime_error("Flash abc must be true or false");
         request.abc = yyjson_get_bool(abc);
+    }
+    if (yyjson_obj_get(root, "score")) {
+        request.score = request_text(root, "score", 32768);
+        if (has_model_marker(request.score) || request.score.find("<abc>") != std::string::npos ||
+            request.score.find("</abc>") != std::string::npos || recover_score(request.score + "\n").empty()) {
+            throw std::runtime_error("Flash score needs a K: header and a complete bar without model markers");
+        }
     }
     if (yyjson_obj_get(root, "sampler")) {
         request.sampler = request_text(root, "sampler", 16);
@@ -204,6 +330,7 @@ static Request parse_request(const std::string & body) {
     } else {
         request.seed = std::mt19937_64(std::random_device{}())();
     }
+    if (plugins) *plugins = parse_plugins(root);
     return request;
 }
 
@@ -231,6 +358,11 @@ static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, 
         SongPipeline pipeline(*tokenizer, job->cancel, [&](Stage stage, int step, int total) {
             job_set_phase(*job, phases[(size_t) stage], step, total);
         });
+        // On the job as they fire, so /job shows them while it runs and after a failure or cancel.
+        pipeline.on_warning = [&](const std::string & warning) {
+            std::lock_guard<std::mutex> lock(job->warnings_mtx);
+            job->warnings.push_back(warning);
+        };
         Chunk chunk = nullptr;
         if (queue) {
             chunk = [&](const std::vector<float> & samples) {
@@ -245,7 +377,7 @@ static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, 
         }
         Result result = pipeline.render(request, lm.c_str(), dit.c_str(), decoder.c_str(), chunk);
         if (job->cancel) throw Cancelled{};
-        if (result.wav.empty()) throw std::runtime_error("Flash WAV encoding failed");
+        if (result.wav.empty() && !request.compose_only) throw std::runtime_error("Flash WAV encoding failed");
 
         auto doc = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>(yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
         auto * plan = yyjson_mut_obj(doc.get());
@@ -254,6 +386,18 @@ static void run_job(const std::shared_ptr<Job> & job, const ModelPaths & paths, 
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "keyscale", result.plan.key.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), plan, "timesignature", result.plan.metre.c_str());
         yyjson_mut_obj_add_real(doc.get(), plan, "duration", result.plan.duration);
+        yyjson_mut_obj_add_strcpy(doc.get(), plan, "language", result.plan.language.c_str());
+        yyjson_mut_obj_add_strcpy(doc.get(), plan, "caption", result.plan.caption.c_str());
+        // How the music ended: the stop token, or "length" / "context" when a limit cut it off.
+        yyjson_mut_obj_add_strcpy(doc.get(), plan, "music_end", result.music_end.c_str());
+        // One line per repeat-guard recovery; present only when the music stage needed one.
+        if (!result.warnings.empty()) {
+            auto * warnings = yyjson_mut_obj_add_arr(doc.get(), plan, "warnings");
+            for (const auto & warning : result.warnings) yyjson_mut_arr_add_strcpy(doc.get(), warnings, warning.c_str());
+        }
+        // The music tokens, so another renderer (YuE2's codec_ids) can play the same song.
+        auto * codes = yyjson_mut_obj_add_arr(doc.get(), plan, "music_codes");
+        for (const int32_t code : result.music) yyjson_mut_arr_add_int(doc.get(), codes, code);
         // The files that rendered it, defaults resolved, so a song records them.
         auto * models = yyjson_mut_obj_add_obj(doc.get(), plan, "models");
         yyjson_mut_obj_add_strcpy(doc.get(), models, "lm", lm_model.name.c_str());
@@ -300,8 +444,9 @@ static void register_routes(httplib::Server & server) {
     });
     server.Post("/flash/synth", [paths](const httplib::Request & http, httplib::Response & response) {
         Request request;
+        MM3PluginSel plugins;
         try {
-            request = parse_request(http.body);
+            request = parse_request(http.body, &plugins);
         } catch (const std::exception & error) {
             response.status = 400;
             json_response(response, [&](auto * doc, auto * root) {
@@ -323,7 +468,11 @@ static void register_routes(httplib::Server & server) {
             streams[job->id] = std::make_shared<MM3StreamQueue>();
         }
         const bool request_stream = request.stream;
-        work_push([job, paths, request = std::move(request)] { run_job(job, *paths, request); });
+        work_push([job, paths, request = std::move(request), plugins]() mutable {
+            // Resolved on the worker, which owns the Lua states (the ACE sampler shares them).
+            if (plugins.any()) request.plugins = plugin_hooks(plugins, request.sampler, request.seed);
+            run_job(job, *paths, request);
+        });
         json_response(response, [&](auto * doc, auto * root) {
             yyjson_mut_obj_add_strcpy(doc, root, "job_id", job->id.c_str());
             yyjson_mut_obj_add_bool(doc, root, "streaming", request_stream);

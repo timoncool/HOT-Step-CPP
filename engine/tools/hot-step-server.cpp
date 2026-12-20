@@ -40,6 +40,7 @@
 #include "audio-resample.h"
 #include "denoiser.h"
 #include "spectral-lifter.h"
+#include "post/hissyfilter.h"
 #include "supersep.h"
 #include "hot-step-params.h"
 #include "lua-plugin-registry.h"
@@ -410,6 +411,10 @@ struct Job {
     // Why a FAILED job failed, for families that report it (the MM3 refiner).
     // Emitted as "error" in the status JSON; empty for every other family.
     std::string       result_error;
+    // Lines a family records while the job runs (Flash repeat-guard recoveries), emitted as
+    // "warnings" in the status JSON in every state, failed and cancelled included.
+    std::mutex               warnings_mtx;
+    std::vector<std::string> warnings;
     std::atomic<bool> cancel{ false };
 
     // Phase tracking (advisory, independent of `status`). phase_step/phase_total
@@ -3529,6 +3534,7 @@ int main(int argc, char ** argv) {
     g_und_params.max_batch   = 1;  // matches a batch-1 /lm job's LM ModelKey (lm_worker sizes KV per job)
     g_und_params.vae_chunk   = g_synth_params.vae_chunk;    // share --vae-chunk with /synth
     g_und_params.vae_overlap = g_synth_params.vae_overlap;  // share --vae-overlap with /synth
+    g_mm3_voc_chunk          = g_synth_params.vae_chunk;    // MM3 vocoder window cap (#350)
     if (have_vae) {
         g_und_params.vae_path = g_registry.vae[0].path.c_str();
     }
@@ -3887,6 +3893,23 @@ int main(int argc, char ** argv) {
             }
             yyjson_mut_doc_free(edoc);
         }
+        {
+            std::lock_guard<std::mutex> lock(job->warnings_mtx);
+            if (!job->warnings.empty()) {
+                yyjson_mut_doc * wdoc  = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val * wroot = yyjson_mut_obj(wdoc);
+                yyjson_mut_doc_set_root(wdoc, wroot);
+                yyjson_mut_val * list = yyjson_mut_obj_add_arr(wdoc, wroot, "warnings");
+                for (const auto & warning : job->warnings) yyjson_mut_arr_add_strcpy(wdoc, list, warning.c_str());
+                if (char * wjson = yyjson_mut_write(wdoc, 0, NULL)) {
+                    std::string frag = wjson;  // {"warnings":[...]}
+                    body.pop_back();
+                    body += "," + frag.substr(1, frag.size() - 2) + "}";
+                    free(wjson);
+                }
+                yyjson_mut_doc_free(wdoc);
+            }
+        }
         res.set_content(body, "application/json");
     });
     svr.Post("/job", [](const httplib::Request & req, httplib::Response & res) {
@@ -3920,6 +3943,76 @@ int main(int argc, char ** argv) {
         }
         json_error(res, 400, "Unknown action");
     });
+
+    // POST /hissyfilter?strength=1.0[&model=<file>][&out_fmt=f32] — Hissyfilter post-filter
+    // (engine/src/post/hissyfilter.h). WAV in, WAV out at the input's rate and length. The weights
+    // file is looked up by name in <models>/flash and <models> on every request, so a download
+    // works without an engine restart. 501 when it is not installed; the chain then skips the stage.
+    svr.Post("/hissyfilter", on_worker([models_dir](const httplib::Request & req, httplib::Response & res) {
+        if (req.body.empty()) {
+            json_error(res, 400, "Empty body (expected WAV audio)");
+            return;
+        }
+        float strength = req.has_param("strength") ? std::strtof(req.get_param_value("strength").c_str(), nullptr) : 1.0f;
+        if (!(strength >= 0.0f)) strength = 0.0f;
+        if (strength > 1.5f) strength = 1.5f;
+        const std::string name = req.has_param("model") ? req.get_param_value("model") : "flash-hissyfilter-f16.gguf";
+        if (name.empty() || name.find_first_of("/\\") != std::string::npos || name.find("..") != std::string::npos) {
+            json_error(res, 400, "model must be a file name");
+            return;
+        }
+        if (strength == 0.0f) {  // off: return the audio as sent, no weights needed
+            int     n0 = 0, sr0 = 0;
+            float * pcm = audio_read_buf((const uint8_t *) req.body.data(), req.body.size(), &n0, &sr0);
+            if (!pcm || n0 <= 0) {
+                free(pcm);
+                json_error(res, 400, "Failed to decode audio");
+                return;
+            }
+            res.set_content(audio_encode_wav(pcm, n0, sr0, wav_fmt_param(req)), "audio/wav");
+            free(pcm);
+            return;
+        }
+        std::string weights;
+        for (const std::string dir : { std::string(models_dir) + REGISTRY_SEP + "flash", std::string(models_dir) }) {
+            const std::string candidate = dir + REGISTRY_SEP + name;
+            if (FILE * f = fopen(candidate.c_str(), "rb")) {
+                fclose(f);
+                weights = candidate;
+                break;
+            }
+        }
+        if (weights.empty()) {
+            json_error(res, 501, ("Hissyfilter weights not installed (" + name + ")").c_str());
+            return;
+        }
+        int     n = 0, sr = 0;
+        float * planar = audio_read_buf((const uint8_t *) req.body.data(), req.body.size(), &n, &sr);
+        if (!planar || n <= 0) {
+            free(planar);
+            json_error(res, 400, "Failed to decode audio");
+            return;
+        }
+        std::vector<float> out;
+        HissyReport        report;
+        std::string        err;
+        const bool         ok = hissy_run(weights.c_str(), planar, n, sr, strength, out, report, err);
+        free(planar);
+        if (!ok) {
+            fprintf(stderr, "[Hissyfilter] failed: %s\n", err.c_str());
+            json_error(res, 500, err.c_str());
+            return;
+        }
+        const WavFormat fmt     = wav_fmt_param(req);
+        size_t          clipped = 0;
+        for (float v : out) clipped += std::fabs(v) > 1.0f;
+        fprintf(stderr,
+                "[Hissyfilter] %.2fs @ %d Hz, strength %.2f, %d chunks, %.1f s, compute %.0f MB, peak %.3f -> %.3f%s\n",
+                (double) n / sr, sr, strength, report.chunks, report.seconds, report.compute_bytes / 1048576.0,
+                report.peak_in, report.peak_out,
+                clipped && fmt != WAV_F32 ? (", " + std::to_string(clipped) + " samples clamped to full scale").c_str() : "");
+        res.set_content(audio_encode_wav(out.data(), n, sr, fmt), "audio/wav");
+    }));
 
     // POST /pp-vae-reencode — synchronous PP-VAE re-encode processing.
     // Accepts WAV audio body. Runs PP-VAE encode→decode round-trip with

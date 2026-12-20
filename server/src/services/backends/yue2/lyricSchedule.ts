@@ -35,6 +35,8 @@ export interface Yue2LyricScheduleOptions {
   leadSec: number;
   behind: number;
   inlineTempo?: boolean;
+  /** The score before Tempo = Free removed its Q:; only its tempo is read. */
+  tempoFrom?: string;
 }
 
 const codepoints = (text: string) => Array.from(text).length;
@@ -49,9 +51,20 @@ const codepoints = (text: string) => Array.from(text).length;
 export function buildYue2LyricSchedule(abc: string, lyrics: string, options: Yue2LyricScheduleOptions):
   { wire: Yue2LyricScheduleWire; untimed: string[] } {
   if (lyrics.includes('\r')) throw new Error('lyric schedule needs \\n line endings in the lyrics');
-  if (!/^[ \t]*Q:/m.test(abc)) throw new Error('lyric schedule needs a score tempo (Q:); free-tempo covers have no clock');
-  const bars = scoreBarClock(abc, options.inlineTempo);
-  const onsets = scoreVocalNoteOnsets(abc, bars);
+  // Free tempo strips every Q: from the score sent; the clock then reads the lead sheet it came from,
+  // which keeps tempo changes at their own bars. Its Vocal bars must match the sent score's.
+  const hasQ = /^[ \t]*Q:/m.test(abc);
+  const source = hasQ ? undefined : options.tempoFrom;
+  if (!hasQ && !/^[ \t]*Q:/m.test(source ?? '')) throw new Error('lyric schedule needs a score tempo (Q:); free-tempo covers have no clock');
+  const clockAbc = source ?? abc;
+  const bars = scoreBarClock(clockAbc, options.inlineTempo);
+  if (source) {
+    const first = source.match(/^[ \t]*Q:[^\r\n]*/m)![0].trim();
+    if (scoreBarClock(abc.replace(/^K:/m, `${first}\n$&`), options.inlineTempo).length !== bars.length) {
+      throw new Error('lyric schedule: the lead sheet and the sent score have different Vocal bars');
+    }
+  }
+  const onsets = scoreVocalNoteOnsets(clockAbc, bars);
   const sections = scoreSections(abc);
   if (!sections.length) throw new Error('lyric schedule needs a score with labelled sections');
   const abcSpans = sectionLineSpans(abc);

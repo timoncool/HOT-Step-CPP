@@ -858,6 +858,149 @@ longer live and fully copied, `linkMirroredMm3Run` points the dataset's album pr
 its last checkpoint (`pointMm3PresetsAt`, as `refreshLinkedMm3Presets` does locally),
 once. Nothing is deleted on the worker.
 
+## Flash DiT latent targets
+
+`flash-prepare` can write training tokens and DiT latents from one labelled dataset. Select an
+installed encoder by registry ID with `--latent-encoder` and pass the catalogue and model root
+with `--model-registry` and `--models`. Each row of the float32 latent array matches the token
+at the same 25 Hz frame. Pass the prepared folder as `flash-dit-train --corpus`.
+
+The default encoder is the [MS2 latent encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder)
+by mcnameface (`flash-latent-encoder-ms2-f16`). Its bass patch renders through the Flash decoder,
+so the server passes the installed `flash-decoder-f16.gguf` as `--decoder` and fails the prepare
+with "MS2 needs the Flash decoder, install flash-decoder-f16" when it is missing; the engine never
+falls back to Roman V2 on its own. When no encoder is chosen, the app picks MS2 if it is installed,
+else Roman V2 if that is installed, else MS2 (`flashLatentEncoderFor` in
+`contracts/flashTraining.ts`). Corpora already prepared with Roman V2 keep their latents and stay
+current until they are prepared again. Convert MS2 with `engine/tools/convert-flash-ms2.py`, and
+gate it against the PyTorch reference with `engine/tools/flash-encoder/ms2-parity.py`, which
+needs one `flash-prepare` output with the bass patch and one with `--no-bass-patch`.
+
+To convert the AceSpecEncoder V2 checkpoint, run `tools/flash-head/convert_latent_encoder.py`.
+The converter folds weight normalization and exports the forward encoder weights. Run
+`engine/tools/flash-encoder/spec-encoder-ggml-parity.py` on a prepared PCM16 dataset to compare
+latent cosine and decoded mel SNR with the upstream one-pass PyTorch encoder.
+
+## Flash LM run control
+
+`ace-train flash-lm-train` (CLI flags in
+[ARCHITECTURE.md](../../engine/docs/ARCHITECTURE.md#ace-train-reference)) has what a
+segmented Studio run needs, with the YuE2 joint trainer's event names on stdout:
+
+- **Exact resume.** Every save writes `state-stepNNNNNN.bin` beside the adapter: the LoRA
+  pairs, both AdamW moments, the step, the loss average and the generator that draws songs
+  and offsets. `--resume <state>` continues in the state's folder (or a new `--out`). The
+  file names a digest of the LM file's bytes (about 2 s for the 4.1 GB BF16 LM), the recipe
+  with its floats written exactly (`%a`), and a hash of the songs it trained on (ids,
+  tokens, labels, split); a resume with any other is refused with both lines printed,
+  before anything in the folder is written. Each process holds `<out>/run.lock` (an
+  exclusive open on Windows, `flock` elsewhere; the OS releases it when the process ends),
+  so two segments never write one folder. `--steps`, `--save-every`
+  and `--pause-at` may change between segments.
+- **Pause.** `--pause-at N` saves at step N, prints `paused` with the state to resume, and
+  exits 0.
+- **Stop on request.** A `STOP` file in `--out`, or Ctrl+C, finishes the step in flight,
+  saves, prints `cancelled` with the state, and exits 130. The request is read before each
+  step's draws, so one that arrives during a save or held-out pass stops on that save. On
+  Windows the trainer turns Ctrl+C handling back on at start, since a process started in a
+  new process group inherits it switched off. A `STOP` left from an earlier
+  segment is deleted at start, so write it only after the `load` event. The Windows server
+  cannot send Ctrl+C to a child, so it uses the file.
+- **Device.** `--device` takes any ggml device name; the default is the best one.
+
+Checked on an RTX 4090 with the BF16 LM, rank 32, 40 steps saved every 20: a run paused at
+step 20 and resumed, and runs stopped by `STOP` at step 13 and by Ctrl+C at step 8 and resumed, logged the same
+losses as an unbroken run for each of the next 20 steps, the same held-out readings, and
+a byte-identical step-40 adapter. A state file is about 375 MB at rank 32.
+
+**VRAM** (RTX 4090, BF16 LM for training, the app's BF16 DiT and F16 decoder for the
+render, a 239-second song at seed 42 with the step-40 adapter, `nvidia-smi` sampled every
+200 ms, 549 MiB in use before):
+
+| Load | Peak on the card | Above idle |
+|---|---:|---:|
+| Training alone (window 512, depth 2) | 7.9 GB | 7.3 GB |
+| One Flash render alone | 6.0 GB | 5.4 GB |
+| Training plus the render at once | 13.1 GB | 12.5 GB |
+
+Score steps (`--score-every`) add 2.1 GB to training, for the whole-vocabulary head at a
+256-token window: 10.4 GB peak above idle against 8.3 GB with music steps only (RTX 5090, BF16
+LM, window 512, depth 2, nothing else on the card). A score step takes a median 0.9 s; a music
+step 1.8 s, or 1.9 s with the score in its prefix. Training with score steps plus one render
+stays under the 20 GB parallel-preview threshold.
+
+Side by side, both slow down: the render took 260 s against 99 s alone, and the median
+training step went from 1.7 s to 4.1 s. The Flash pipeline frees each stage's weights
+before the next, so the render's peak is one stage's, not the three together. A Q8_0
+render should be smaller and a song near the 600-second cap larger; neither was measured.
+Studio parallel previews need a threshold above 13.1 GB with room for both; YuE2's is 28 GB.
+
+## Flash LM Studio runs
+
+Training Studio's `flash` target (CUDA engines only) runs two jobs over `ace-train`; the
+contract is `server/src/contracts/flashTraining.ts`, the routes are `routes/trainingFlash.ts`.
+
+The dataset grid scans the shared Flash run directory once per request and groups
+runs by the dataset ID in each manifest. The per-dataset chips still reflect the
+current corpus and checkpoint files on disk.
+
+- **Prepare** (`flash-prepare`, GPU lane, engine stopped). `flashPrepare.ts` writes
+  `<dataset folder>/flash-input/dataset.json` from the dataset's samples (not excluded, audio on
+  disk, a caption; `caption` falls back to the genre tags; an instrumental trains on
+  `[Instrumental]`; key and metre go through `metadataVocab.ts`, as a built dataset's do; the
+  duration is read from the audio, since the plan's duration field trains from it; `abc` is the
+  song's ABC sidecar with its `Q:` tempo set to the plan's bpm at the score's own beat level and a
+  blank line at the end, as the base model closes its scores, and is absent without one). The
+  corpus is `<dataset folder>/flash-corpus`. The tool claims its `--out` with one directory
+  create, so the runner removes the old corpus first and passes no log sinks to
+  `runYue2AceTrain` (its `logSinks` flag): a folder made by the server would stop the tool.
+  `source.json` beside the manifest fingerprints the samples (audio size and mtime, caption,
+  lyrics, a hash of the score); `stale` is any difference from it. Tokens come from the manifest's `n_tokens`.
+  Models: `flash-lm-bf16.gguf`, `flash-token-head-f16.gguf` (registry pack `flash-lm-training`,
+  under `<models>/flash` or `<models>`) and the YuE2 tokenizer (`resolveYue2TokenizerModel`).
+- **Train** (`flash-train`). One run is one folder, `<adapters>/flash-lm-adapters/<run>/`, named
+  `<dataset slug>-<yyyymmdd>-<hhmmss>`. The generation picker lists that folder, so every saved
+  rung is selectable there. The trainer creates the folder (a fresh `--out` is claimed with one
+  directory create), so the runner never does: `hotstep-run.json`, `train-console.log` and the
+  base take are written once the trainer has printed `load`. The manifest holds the recipe,
+  preview options and the preview prompt (a dataset track's caption and lyrics, resolved once so
+  every take and every Render more sings the same words), the blind letters, the LM file name
+  and the last outcome (`finished`, `stopped`, `failed`). A run is `running` while its job is
+  live, `finished` when the last step has an adapter, `failed` on a recorded failure, else
+  `stopped`; it is resumable while a `state-stepN.bin` exists.
+- **Steps.** The UI computes steps from passes (steps = passes * tokens / window, clamped 300 to
+  3,000; Fast, Balanced and Thorough are 5, 10 and 15 passes). The server defaults a missing
+  `steps` to ten passes and validates every field (`resolveFlashRecipe`).
+- **Stop and resume.** The job's cancel writes `STOP` into the run folder once the trainer has
+  loaded (the Windows server cannot send Ctrl+C to a child), waits for exit 130 and marks the run
+  `stopped`; before `load` it kills the child. `resumeRun` continues from the newest state with
+  the stored recipe; only `steps` and `saveEvery` may change. A resume renders the takes a stop
+  cut short (a render in flight, the rung the stop itself saved) before or beside training.
+  The preview seed, strength, track and base take stay the run's own (`resumePreview`); only whether
+  previews run, and whether beside training, can change. A run started without previews gets its
+  prompt resolved on resume. Deleting a run keeps its rung and album scores.
+- **Previews at every saved rung.** One full-song take per rung from the run's preview prompt, at a
+  fixed seed (default 424242) with the rung's adapter at the preview strength, rendered on the
+  user's selected Flash models (Q8_0 by default) through `POST /flash/synth` (not streamed), plus
+  an optional base take (no adapter) once before training. Records live in `<run>/previews/`
+  (`stepNNNNNN.wav` and `.wav.json`; Render more adds `-s<seed>` takes). The record keeps the
+  engine's `music_end` as `endedOnItsOwn`. The mode is decided at start from the selected card's
+  memory (`FLASH_PARALLEL_PREVIEW_MIN_VRAM_MB`, 20 GB; the 13.1 GB peak of training plus a render
+  is above):
+  - *Parallel*: the engine stays up, each `checkpoint` event queues a render on the GPU lane
+    while training goes on.
+  - *Pause*: each segment runs with `--pause-at` to the next save (exit 0), the engine comes
+    back, the rung renders, the engine stops and the next segment resumes exactly; the last
+    rung renders after the trainer is done.
+  A failed render is logged and never fails the run. Nothing picks or badges a rung by loss.
+- **Ladder and scores** (`flashLadder.ts`, `flashReview.ts`). Blind letters are hashed per run and
+  kept in the manifest, rung and album scores live in `flash_rung_scores` and
+  `flash_album_scores`. "Use this rung" (`/ops/flash/select`) records the dataset's rung and
+  returns its absolute adapter path, which the UI puts in `flashLmAdapter`; it is refused while a
+  job runs for the dataset. Cleanup removes other rungs' adapters and their state files (375 MB
+  each at rank 32), the previews of other rungs (the base take stays), optionally this run's
+  resume state and the dataset's other unfinished runs, then marks the run finished.
+
 ## YuE2 NAR audio-domain loss
 
 `yue2-nar-train` gained two flags on 2026-10-17. `--companion` merges the

@@ -1,5 +1,70 @@
 # Flash audio-to-latent encoder
 
+## MS2 bake-off helpers
+
+The `ms2-bakeoff-*.py` scripts compare the MS2 and Roman V2 references with
+the native Roman encoder and build a blind listening study. Run each with
+`--help` for its required paths. The work directory contains `ms2/` and
+`roman/` (upstream code and weights), `holdout/audio/` and `holdout/latents/`
+(`hold01` through `hold12`), and `real/` (`real01.wav` through `real06.wav`).
+Use `flash-corpus` to make a fresh holdout and `flash-prepare` to produce
+`native/latents/a01.npy` through `a12.npy` in matching order. The evaluation
+scripts write `results/`; the sheet helper writes its blind key in the work
+directory, outside the sheet. Generate `index.html` from `study.json` with
+the ear-test-scoresheet generator. Keep the work directory and its private
+library key out of version control. The native benchmark runs on the GPU worker
+and reports total GPU memory including other resident processes.
+
+`ms2-parity.py` gates the native MS2 port against the PyTorch reference on the
+CPU in f32, with the reference's CUDA bf16 run beside each number as the
+yardstick. Give it the same holdout, plus two `flash-prepare` outputs with
+`--latent-encoder flash-latent-encoder-ms2-f16`: one as it runs, one with
+`--no-bass-patch`. It checks the trunk cosine, the bass patch delta, and the
+latent error, bass error and decoded SNR against the reference's.
+
+## Translator data pilot
+
+`select_translator_data.py --datasets <library> --exclude-albums <holdout.json>
+--out <new.jsonl>` selects
+60-second center windows with a fixed seed, excluding the two real-audio
+evaluation albums and the cache directories. It selects two songs per usable
+album before assigning a third up to the target; it refuses to overwrite a
+manifest. Source files are only read. The manifest records the source path,
+window start and duration so staging can be repeated.
+
+`translator_pilot.py --audio <staged-wavs> --source <flash-source> --decoder
+<decoder-assets> --e1 <checkpoint> --roman <encoder-directory> --out
+<pilot.json>` compares the E1 and community-encoder starting points using the
+existing chunk-grid objective. It records the best mel SNR at every step and
+elapsed time for both trajectories per window; it resumes completed windows.
+This is the warm-start pilot, not stereo-aware refinement or translator training.
+`translator_refinement.refine_stereo` adds a normalized decoded left-minus-right
+waveform L1 term to the same objective. It returns the iterate with the lowest
+combined objective; its effect on held-out side energy still needs measurement.
+`translator_train.py` trains the 42.75M-parameter translator from JSONL pairs
+(`id`, `yue`, `flash`), where the arrays are `.npy` files shaped `[frames,64]`
+and `[frames,128]`. Train and holdout manifests must be disjoint. It normalizes
+both latent spaces using training-only statistics and uses L1 plus L2 loss;
+`--real` alternates real and corpus batches, and `--init` starts that run from
+the corpus checkpoint. `--resume` requires matching manifests and recipe. The
+checkpoint does not hash the referenced arrays, so keep those files unchanged.
+`translator_pairs.py --corpus <corpus> --preprocess <yue2_preprocess.json>
+--out <pairs>` converts the frame-major YuE2 cache to those paired manifests.
+It checks the source IDs and frame counts, requires disabled loudness
+normalization, and uses the fixed corpus holdout (`id % 20 == 19`).
+`translator_stage.py` stages the selected real windows and checks their source
+identity on resume. `translator_refine_run.py` writes stereo-aware targets and
+records model and input hashes. Give each shard its own output directory;
+`translator_stream.py` can send windows to `translator_stream_worker.py` over
+SSH when the worker cannot mount the data drive. The worker keeps window data
+in memory; the controller verifies the transfer and writes the results locally.
+`translator_real_pairs.py` checks and combines their reports using the same
+holdout configuration. `--skip-silent` omits staged PCM windows whose samples
+are all zero, and prints their IDs. The E2 path is
+`translator_e2_stage.py`, YuE2 preprocess, `translator_eval_pairs.py`, then
+`translator_eval.py`. The trainer, refinement runner and E2 path still need a
+full GPU run before their scores can be used as a gate.
+
 E0 learns the stored DiT latents from paired 48 kHz stereo audio. It takes
 the complex STFT at FFT 4096 and hop 480, reduces time by four and frequency
 by 256, then uses a 1-D bottleneck to produce 128 channels at 25 frames/s.
@@ -142,7 +207,7 @@ tools\detach.ps1 engine\tools\flash-encoder\album-latents.cmd   # refinement, be
 & $py "$scripts/prepare_album.py" manifest --manifest "$album/album.jsonl" --dir $album
 ```
 
-Tokens come from the token head, one per latent frame. Latents are the encoder's output as
+Tokens come from the token head, one per latent frame. `tokens` also writes the head's top `--topk` ids and probabilities per frame (`topk/<id>.ids.npy`, `.probs.npy`, default 8, `0` skips) for `flash-lm-train --soft`; column 0 is always the hard token. Latents are the encoder's output as
 a warm start, then refined song by song through the frozen decoder, never used as training
 targets: an ear test on 10 clips scored the encoder round trip well below the original and
 the refined round trip, which matched it. Refinement optimises the whole song at once on

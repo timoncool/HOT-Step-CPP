@@ -9,16 +9,77 @@ import { aceClient, type AceJobStatus } from '../../aceClient.js';
 import { isEngineSuspended } from '../../aceEngineProcess.js';
 import { wavDurationSec } from '../../audioCrop.js';
 import { captionTitle, libraryAudioFilename } from '../../library/audioFilename.js';
+import { flashCoverInput } from './cover.js';
+import { flashCodesPath, validFlashCodes } from './codes.js';
+import { flashYue2Options, renderWithYue2 } from './yue2Render.js';
+import type { RegistryFileEntry } from '../../../contracts/modelManager.js';
+import { flashRegistryPath } from '../../training/flashTrain.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
-import { scoreRawTracks } from '../../generation/postProcessing.js';
-import { logGeneration } from '../../logger.js';
+import { runPostProcessingChain, scoreRawTracks, type TrackQualityScores } from '../../generation/postProcessing.js';
+import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../../logger.js';
+import { engineSupportsFlashTraining } from '../../training/aceTrain.js';
+import { samplerPlugins } from '../samplerPlugins.js';
+import { readAdapterTrigger } from '../../adapters/stMetadata.js';
+import { applyTriggers, resolveAdapterTriggers } from '../../generation/triggerWords.js';
 import type {
-  BackendCapabilities, BackendExtensionParam, BackendModelSelection, EngineBackend, GenerationContext,
+  BackendCapabilities, BackendExtensionParam, BackendModelSelection, EngineBackend, GenerationArtifact, GenerationContext,
   GenerationOutcome, ResolvedRequest,
 } from '../types.js';
 
 const MAX_DURATION = 600;
 const MIN_DURATION = 2 / 25;
+const adapterRoot = () => path.join(config.aceServer.adapters, 'flash-lm-adapters');
+const ditAdapterRoot = () => path.join(config.aceServer.adapters, 'flash-dit-adapters');
+
+const ADAPTER_SLOTS = [
+  { prefix: 'flashLmAdapter', wire: 'lora', label: 'LM', root: adapterRoot },
+  { prefix: 'flashDitAdapter', wire: 'dit_lora', label: 'DiT', root: ditAdapterRoot },
+] as const;
+type AdapterSlot = typeof ADAPTER_SLOTS[number];
+
+const SCALE_DIALS = [
+  ['', 'Strength'], ['Attn', 'Attention'], ['Delta', 'Delta-net'], ['Mlp', 'MLP'],
+  ['Early', 'Early third'], ['Mid', 'Middle third'], ['Late', 'Late third'],
+] as const;
+const adapterScales = ADAPTER_SLOTS.flatMap(slot => [
+  ...SCALE_DIALS.map(([suffix, label]) => ({
+    slot, key: slot.prefix + 'Scale' + suffix, label: slot.label + ' adapter ' + label.toLowerCase(),
+    wireKey: slot.wire + '_scale' + (suffix ? '_' + suffix.toLowerCase() : ''), max: 2,
+  })),
+  ...(slot.label === 'LM' ? [{
+    slot, key: 'flashLmAdapterPlanScale', label: 'LM adapter plan scale', wireKey: 'lora_plan_scale', max: 1,
+  }] : []),
+]);
+
+function scanAdapterSlot(slot: AdapterSlot, folder = flashSettings()[slot.prefix + 'Folder']): string[] {
+  const installed = flashAdapters(slot.root());
+  return folder ? [...new Set([...installed, ...flashAdapters(folder)])].sort() : installed;
+}
+
+export function flashAdapters(root = adapterRoot()): string[] {
+  const files: string[] = [];
+  const scan = (dir: string, depth: number) => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory() && depth < 3) scan(full, depth + 1);
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.safetensors')) files.push(path.resolve(full));
+    }
+  };
+  scan(root, 0);
+  return files.sort();
+}
+
+export function flashTriggerCaptions(caption: string, planCaption: string | undefined, adapterPaths: string[]) {
+  const triggers = resolveAdapterTriggers(adapterPaths, [], readAdapterTrigger)
+    .map(spec => ({ ...spec, placement: 'prepend' as const }));
+  return {
+    prompt: applyTriggers(caption, triggers, { skipPresent: true }),
+    plan: planCaption === undefined ? undefined : applyTriggers(planCaption, triggers, { skipPresent: true }),
+    words: [...new Set(triggers.map(spec => spec.word))],
+  };
+}
 const stagesByPhase: Readonly<Record<string, readonly [string, number]>> = {
   plan: ['Flash: writing the plan', 10],
   score: ['Flash: writing the score', 20],
@@ -39,13 +100,23 @@ interface FlashPlan {
   keyscale: string;
   timesignature: string;
   duration: number;
+  language?: string;
+  caption?: string;
+  /** The stop token, or "length" / "context" when a limit cut the music off. */
+  music_end?: string;
+  /** One line per music-stage repeat-guard recovery (a stuck token run dropped and resampled). */
+  warnings?: string[];
   models?: { lm: string; dit: string; decoder: string };
+  /** The music tokens that rendered it; saved beside the song, not in its params. */
+  music_codes?: number[];
 }
 
 interface FlashStatus extends AceJobStatus {
   flash_plan?: FlashPlan;
   abc?: string;
   error?: string;
+  /** Repeat-guard recoveries, recorded on the engine job as they fire (also on failure). */
+  warnings?: string[];
 }
 
 async function props(): Promise<FlashProps | null> {
@@ -85,25 +156,47 @@ const FIELDS: readonly (readonly [Field, string, string, number, number, number,
 ];
 const samplingKey = (stage: string, field: string) => `flash${stage}${field}`;
 const SAMPLERS = ['ab3', 'midpoint', 'euler'] as const;
+// Mirrors flow_default_steps in engine/src/flash/dit-generate.h.
+const SOLVER_STEPS = { ab3: 15, midpoint: 16, euler: 16 } as const;
 const DEFAULT_SAMPLER = 'midpoint';
 const REDO = ['12', '16', '32'];
 
 export const flashExtensions: BackendExtensionParam[] = [
+  ...ADAPTER_SLOTS.map(({ prefix, label }) => ({
+    key: prefix, group: 'adapter' as const, label: 'Flash ' + label + ' adapter', type: 'text' as const, default: '',
+  })),
+  ...adapterScales.map(({ key, label, max }) => ({
+    key, group: 'adapter' as const, label, type: 'slider' as const, min: 0, max, step: 0.05, default: 1,
+  })),
   {
-    key: 'flashSampler', label: 'Solver', type: 'select', default: DEFAULT_SAMPLER,
-    options: [
-      { value: 'ab3', label: 'AB3' },
-      { value: 'midpoint', label: 'Midpoint' },
-      { value: 'euler', label: 'Euler' },
-    ],
-    hint: 'Midpoint defaults to 16 steps and runs 32 DiT passes per window. '
-      + 'For faster renders, AB3 defaults to 15 steps and runs 16 passes per window. '
-      + 'Euler is the first-order solver.',
+    key: 'flashRenderer', label: 'Renderer', type: 'select', default: 'flash',
+    options: [{ value: 'flash', label: 'Flash DiT' }, { value: 'yue2', label: 'YuE2' }],
+    hint: 'What turns the music tokens into audio. Flash DiT is Flash’s own renderer. YuE2 renders the '
+      + 'same tokens with the YuE2 model and decoder chosen below, using the ODE steps and solver last set '
+      + 'in YuE2 mode: the same song with YuE2’s sound. YuE2 starts once the music is written, so Play '
+      + 'While Rendering is off.',
+  },
+  {
+    key: 'flashSampler', label: 'Native solver', type: 'select', default: DEFAULT_SAMPLER,
+    options: ([['ab3', 'AB3'], ['midpoint', 'Midpoint'], ['euler', 'Euler']] as const)
+      .map(([value, label]) => ({ value, label, default_steps: SOLVER_STEPS[value] })),
+    hint: `Midpoint defaults to ${SOLVER_STEPS.midpoint} steps and runs ${SOLVER_STEPS.midpoint * 2} DiT passes per window. `
+      + `For faster renders, AB3 defaults to ${SOLVER_STEPS.ab3} steps and runs ${SOLVER_STEPS.ab3 + 1} passes per window. `
+      + 'Euler is the first-order solver. A selected Lua solver takes over the denoising loop.',
   },
   {
     key: 'flashSteps', label: 'DiT steps', type: 'slider', default: 0, min: 0, max: 100, step: 1,
-    hint: '0 uses the solver\'s own count: 15 for AB3, 16 for midpoint and Euler. DiT passes per window are '
+    hint: `0 uses the solver's own count: ${SOLVER_STEPS.ab3} for AB3, ${SOLVER_STEPS.midpoint} for midpoint and ${SOLVER_STEPS.euler} for Euler. DiT passes per window are `
       + 'AB3 steps + 1, midpoint 2 x steps, Euler steps.',
+  },
+  {
+    key: 'samplerPluginsEnabled', type: 'toggle', label: 'Sampler Plugins', default: false,
+    hint: 'Use Lua solvers and schedulers for Flash denoising. Choose Native in the plugin solver picker to use the native solver above.',
+  },
+  {
+    key: 'flashFlowShift', label: 'Schedule shift', type: 'slider', default: 1, min: 0.1, max: 10, step: 0.05,
+    visible_when: { key: 'samplerPluginsEnabled', equals: 'true' },
+    hint: 'Shift passed to the selected scheduler plugin. 1 leaves its curve as written.',
   },
   {
     key: 'flashStream', type: 'toggle', label: 'Play While Rendering', default: true,
@@ -149,10 +242,16 @@ function knob(input: Readonly<Record<string, unknown>>, key: string): number {
 // when one is installed, otherwise the largest file of each kind.
 const SETTING = 'flash_models';
 const ROLES = ['lm', 'dit', 'decoder'] as const;
-export function flashSelection(): BackendModelSelection {
+const FOLDER_KEYS = ADAPTER_SLOTS.map(slot => slot.prefix + 'Folder');
+function flashSettings(): BackendModelSelection {
   let saved: BackendModelSelection = {};
   try { saved = JSON.parse(getSetting(SETTING, '{}')); } catch { /* use defaults */ }
-  return Object.fromEntries(ROLES.map(k => [k, typeof saved?.[k] === 'string' ? saved[k] : '']));
+  return Object.fromEntries([...ROLES, ...FOLDER_KEYS].map(k => [k, typeof saved?.[k] === 'string' ? saved[k] : '']));
+}
+
+export function flashSelection(): BackendModelSelection {
+  const saved = flashSettings();
+  return Object.fromEntries(ROLES.map(k => [k, saved[k]]));
 }
 
 async function capabilities(): Promise<BackendCapabilities> {
@@ -162,19 +261,19 @@ async function capabilities(): Promise<BackendCapabilities> {
     up: model?.synth_ready === true,
     core: {
       duration: { max: MAX_DURATION, auto: true },
-      bpm: false, keyscale: false, negativePrompt: false, batch: { max: 1 }, seed: true,
-      // The plan picks tempo, key, metre and the sung language itself, so Create hides those
-      // controls and vocal gender.
-      bpmKeyControls: false, timeSignature: false, languageMeans: 'lyrics',
-      loraTrigger: false, modelsMissing: model?.synth_ready === false,
+      bpm: true, keyscale: true, negativePrompt: false, batch: { max: 1 }, seed: true,
+      bpmKeyControls: true, timeSignature: true, languageMeans: 'lyrics',
+      loraTrigger: true, modelsMissing: model?.synth_ready === false,
       modelsMissingHint: 'the Flash LM, DiT and decoder GGUFs',
     },
     features: {
-      models: true, lm: false, plugins: false, samplerPlugins: false,
-      adapters: false, lmAdapters: false, lmAdapterSelectable: false,
-      postProcess: false, stableStep: false, whisper: false, lyricTimestamps: false,
-      forcedAlignment: false, cover: false, repaint: false, lego: false, extract: false,
-      streaming: false, training: false, midi: false, stems: false, understand: false,
+      models: true, lm: false, plugins: false, samplerPlugins: true,
+      adapters: false, lmAdapters: true, lmAdapterSelectable: false, lmAdapterCatalogue: true,
+      postProcess: true, stableStep: false, whisper: false, lyricTimestamps: false,
+      forcedAlignment: false, cover: true, repaint: false, lego: false, extract: false,
+      streaming: false,
+      // Training Studio's `flash` target: the trainer's backward ops run on CUDA and Metal.
+      training: engineSupportsFlashTraining(), midi: false, stems: false, understand: false,
       conceptSteering: false,
     },
     extensions: flashExtensions,
@@ -189,8 +288,64 @@ function firstText(input: Readonly<Record<string, unknown>>, keys: readonly stri
   return '';
 }
 
+const modelMarker = /<\/?think>|<\|/;
+const lineBreak = /[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]/;
+
+function flashPlanText(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || Buffer.byteLength(value) > 512 || /\0/.test(value)
+      || lineBreak.test(value) || modelMarker.test(value)) {
+    throw new Error("Flash " + label + " must be one line without model markers");
+  }
+  return value.trim() || undefined;
+}
+
+function flashPlanOptions(input: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const bpm = input.flashPlanBpm;
+  if (bpm !== undefined && bpm !== 0 && (typeof bpm !== 'number' || !(bpm >= 0.08 && bpm <= 300))) {
+    throw new Error('Flash BPM must be between 0.08 and 300');
+  }
+  const language = flashPlanText(input.flashPlanLanguage, 'language')?.toLowerCase();
+  if (language && !/^[a-z]{2,3}$/.test(language)) throw new Error('Flash language must be a two- or three-letter code');
+  const caption = input.flashPlanCaption;
+  if (caption !== undefined && (typeof caption !== 'string' || /\0/.test(caption))) {
+    throw new Error('Flash plan caption must be text');
+  }
+  const description = caption?.replace(/[\t-\r\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g, ' ').trim();
+  if (description && ([...description].length > 2048 || modelMarker.test(description)
+      || /^(?:n\/a|none|null|~|-1)$/i.test(description))) {
+    throw new Error('Flash plan caption must be a description of at most 2048 characters without model markers');
+  }
+  const prompt = input.flashPlanCaptionPrompt ?? false;
+  if (typeof prompt !== 'boolean') throw new Error('Flash plan caption prompt must be on or off');
+  if (prompt && !description) throw new Error('Flash plan caption prompt needs a plan caption');
+  return {
+    flashPlanBpm: bpm || undefined,
+    flashPlanKey: flashPlanText(input.flashPlanKey, 'key'),
+    flashPlanTimeSignature: flashPlanText(input.flashPlanTimeSignature, 'time signature'),
+    flashPlanLanguage: language,
+    flashPlanCaption: description || undefined,
+    flashPlanCaptionPrompt: prompt || undefined,
+  };
+}
+
 /** The declared knobs of one request, validated, with the defaults filled in. */
-export function flashOptions(input: Readonly<Record<string, unknown>>): Record<string, unknown> {
+export function flashOptions(
+  input: Readonly<Record<string, unknown>>,
+  adapters = scanAdapterSlot(ADAPTER_SLOTS[0]),
+  ditAdapters = scanAdapterSlot(ADAPTER_SLOTS[1]),
+): Record<string, unknown> {
+  const adapter = input.flashLmAdapter ?? '';
+  const ditAdapter = input.flashDitAdapter ?? '';
+  if (typeof adapter !== 'string' || (adapter && !adapters.includes(adapter))) throw new Error('Flash LM adapter is not installed');
+  if (typeof ditAdapter !== 'string' || (ditAdapter && !ditAdapters.includes(ditAdapter))) throw new Error('Flash DiT adapter is not installed');
+  const scales = Object.fromEntries(adapterScales.map(({ key, label, max }) => {
+    const value = input[key] === undefined ? 1 : input[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) {
+      throw new Error('Flash ' + label + ' must be from 0 to ' + max);
+    }
+    return [key, value];
+  }));
   const depth = input.flashDepth ?? 2;
   if (depth !== 1 && depth !== 2 && depth !== 3) throw new Error('Flash depth must be 1, 2 or 3');
   const stream = input.flashStream ?? true;
@@ -201,9 +356,24 @@ export function flashOptions(input: Readonly<Record<string, unknown>>): Record<s
   if (!REDO.includes(redo)) throw new Error('Flash seam redo must be 12, 16 or 32 frames');
   const abc = input.flashAbc ?? true;
   if (typeof abc !== 'boolean') throw new Error('Flash score writing must be on or off');
+  const pluginsEnabled = input.samplerPluginsEnabled ?? false;
+  if (typeof pluginsEnabled !== 'boolean') throw new Error('Flash sampler plugins must be on or off');
+  const plugins = samplerPlugins(input, 'flashFlowShift');
+  if (Array.isArray(plugins.plugin_params)) throw new Error('Flash plugin params must be an object');
+  const flashCover = flashCoverInput(input.flashCover);
+  const renderer = input.flashRenderer ?? 'flash';
+  if (renderer !== 'flash' && renderer !== 'yue2') throw new Error('Flash renderer must be flash or yue2');
   const options: Record<string, unknown> = {
+    flashRenderer: renderer, ...(renderer === 'yue2' ? flashYue2Options(input) : {}),
+    ...flashPlanOptions(input),
+    samplerPluginsEnabled: pluginsEnabled, flashFlowShift: plugins.flow_shift ?? 1,
+    ...(plugins.flow_shift !== undefined ? {
+      samplerPluginRequest: plugins, inferMethod: plugins.infer_method ?? '', scheduler: plugins.scheduler ?? '',
+      pluginParams: plugins.plugin_params,
+    } : {}),
+    ...(flashCover ? { flashCover } : {}),
     flashDepth: depth, flashStream: stream, flashSampler: sampler, flashSteps: knob(input, 'flashSteps'),
-    flashRedo: redo, flashAbc: abc,
+    flashRedo: redo, flashAbc: flashCover ? true : abc, flashLmAdapter: adapter, flashDitAdapter: ditAdapter, ...scales,
   };
   for (const [, name] of STAGES) {
     for (const [, fieldName] of FIELDS) options[samplingKey(name, fieldName)] = knob(input, samplingKey(name, fieldName));
@@ -219,6 +389,7 @@ function resolveRequest(input: Readonly<Record<string, unknown>>): ResolvedReque
     throw new Error('Flash duration must be between 0.08 and 600 seconds');
   }
   const options = flashOptions(input);
+  if (input.taskType === 'cover' && !options.flashCover) throw new Error('Flash cover requires an approved score');
   if (input.batchSize !== undefined && input.batchSize !== 1) throw new Error('Flash renders one song per request');
   const caption = firstText(input, ['caption', 'prompt', 'songDescription', 'style']);
   const lyrics = input.instrumental === true ? '' : input.lyrics ?? '';
@@ -241,30 +412,88 @@ function resolveRequest(input: Readonly<Record<string, unknown>>): ResolvedReque
   };
 }
 
+// Read on first use, not at import: test harnesses load this module from a temp root with no registry.
+let scorelessLmCache: Set<string> | undefined;
+function scorelessLms(): Set<string> {
+  if (!scorelessLmCache) {
+    const files: RegistryFileEntry[] = JSON.parse(fs.readFileSync(flashRegistryPath(), 'utf8')).files;
+    scorelessLmCache = new Set(files
+      .filter(file => file.role === 'flash' && file.variant === 'lm' && file.noScore)
+      .map(file => file.filename));
+  }
+  return scorelessLmCache;
+}
+
+export function flashLmScore(knobs: Readonly<Record<string, unknown>>, selected: string, available: readonly string[]) {
+  const lm = available.includes(selected) ? selected : available[0];
+  if (!lm) throw new Error('No Flash LM is available on this worker');
+  const cover = flashCoverInput(knobs.flashCover);
+  if (scorelessLms().has(lm)) {
+    if (cover) throw new Error('Flash Cover needs an ABC-capable LM. Select a standard Flash LM in Models.');
+    return { lm, abc: false };
+  }
+  const abc = cover ? true : knobs.flashAbc === undefined ? undefined : knobs.flashAbc !== false;
+  return { lm, abc, ...(cover && { score: cover.score }) };
+}
+
 async function generate(job: GenerationJob, ctx: GenerationContext): Promise<GenerationOutcome> {
   const started = performance.now();
   const { caption, lyrics, duration, seed: requestedSeed, title: inputTitle } = ctx.envelope.common;
-  const knobs = (ctx.envelope.options.flash ?? {}) as Record<string, unknown>;
+  const { samplerPluginRequest, ...knobs } = (ctx.envelope.options.flash ?? {}) as Record<string, unknown> & {
+    samplerPluginRequest?: ReturnType<typeof samplerPlugins>;
+  };
+  const adapters: Record<string, unknown> = {};
+  const adapterPaths: string[] = [];
+  for (const slot of ADAPTER_SLOTS) {
+    const adapter = knobs[slot.prefix];
+    if (typeof adapter !== 'string' || !adapter) continue;
+    if (!scanAdapterSlot(slot).includes(adapter)) throw new Error('Flash ' + slot.label + ' adapter is no longer installed');
+    adapters[slot.wire] = adapter;
+    adapterPaths.push(adapter);
+  }
+  for (const { slot, key, wireKey } of adapterScales) {
+    if (adapters[slot.wire]) adapters[wireKey] = knobs[key] ?? 1;
+  }
   const depth = knobs.flashDepth;
-  const stream = knobs.flashStream !== false;
+  // Renderer YuE2: Flash only composes; YuE2 renders once the music is written.
+  const yue2Renders = knobs.flashRenderer === 'yue2';
+  const stream = !yue2Renders && knobs.flashStream !== false;
   const seed = requestedSeed ?? randomInt(2 ** 32);
   // A chosen file deleted since falls back to the default, as the picker shows it.
   const listed = await props();
-  const [lm, dit, decoder] = ROLES.map(k => {
+  if (!listed) throw new Error('Could not resolve Flash models on this worker');
+  const { lm, abc, score } = flashLmScore(knobs, ctx.envelope.models.lm ?? '', listed.lm);
+  const [dit, decoder] = (['dit', 'decoder'] as const).map(k => {
     const name = ctx.envelope.models[k] ?? '';
-    return listed?.[k].includes(name) ? name : '';
+    return listed[k].includes(name) ? name : '';
   });
   // A job queued before these knobs existed lacks them; JSON drops the undefined ones and the
   // engine keeps its defaults.
   const sampling = Object.fromEntries(STAGES.map(([stage, name]) => [stage, Object.fromEntries(
     FIELDS.map(([field, fieldName]) => [field, knobs[samplingKey(name, fieldName)]]))]));
+  const { prompt, plan, words } = flashTriggerCaptions(caption,
+    typeof knobs.flashPlanCaption === 'string' ? knobs.flashPlanCaption : undefined, adapterPaths);
   const wire = {
-    caption, lyrics, duration, seed, depth, stream, lm, dit, decoder, sampling,
-    abc: knobs.flashAbc === undefined ? undefined : knobs.flashAbc !== false,
+    caption: prompt.caption, lyrics, duration, seed, depth, stream, lm, dit, decoder, sampling,
+    score, abc,
+    bpm: knobs.flashPlanBpm, keyscale: knobs.flashPlanKey, timesignature: knobs.flashPlanTimeSignature,
+    language: knobs.flashPlanLanguage, plan_caption: plan?.caption, plan_caption_prompt: knobs.flashPlanCaptionPrompt,
+    plan_triggers: words.length ? words : undefined,
+    ...adapters,
+    ...samplerPluginRequest,
     sampler: knobs.flashSampler,
     steps: knobs.flashSteps || undefined,  // 0: the solver's own count
     redo: knobs.flashRedo === undefined ? undefined : Number(knobs.flashRedo),
+    compose_only: yue2Renders || undefined,
   };
+  startGenerationLog(job.id, 'flash');
+  if (words.length && !plan) logGeneration(job.id, 'INFO', `[Trigger] Preserve "${words.join(', ')}" in the Flash model-written plan`);
+  for (const [label, result] of [['caption', prompt], ['plan override', plan]] as const) {
+    if (result?.applied.length) logGeneration(job.id, 'INFO', `[Trigger] Applied "${result.applied.join(', ')}" to Flash ${label}`);
+    if (result?.skipped.length) logGeneration(job.id, 'INFO', `[Trigger] Already present in Flash ${label}: "${result.skipped.join(', ')}"`);
+  }
+  logGenerationParams(job.id, wire);
+  logGeneration(job.id, 'INFO', `Flash parameters: ${JSON.stringify(wire)}`);
   ctx.signal.throwIfAborted();
   ctx.attempt.effective.seed = seed;
   job.status = 'synth_running';
@@ -294,10 +523,11 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
 
 async function finishJob(
   job: GenerationJob, ctx: GenerationContext, engineJob: string,
-  wire: { caption: string; lyrics: string; duration?: number; seed: number; stream: boolean;
+  wire: { caption: string; lyrics: string; duration?: number; seed: number; stream: boolean; abc?: boolean;
     lm: string; dit: string; decoder: string },
   knobs: Record<string, unknown>, inputTitle: string | undefined, started: number,
 ): Promise<GenerationOutcome> {
+  let yue2Ms = 0;
   // Use the phases the shared poller already fetched for this job.
   const ticker = setInterval(() => {
     const stage = stagesByPhase[job.acePhase ?? ''];
@@ -310,6 +540,7 @@ async function finishJob(
   } catch (error) {
     if (!ctx.signal.aborted) {
       const status = await aceClient.pollJob(engineJob).catch(() => null) as FlashStatus | null;
+      for (const warning of status?.warnings ?? []) logGeneration(job.id, 'WARNING', `Flash: ${warning}`);
       if (status?.error) throw new Error(status.error);
     }
     throw error;
@@ -317,10 +548,21 @@ async function finishJob(
     clearInterval(ticker);
   }
   const detail: FlashStatus = await aceClient.pollJob(engineJob);
+  for (const warning of detail.warnings ?? []) logGeneration(job.id, 'WARNING', `Flash: ${warning}`);
   if (!detail.flash_plan) throw new Error('Flash returned no plan');
-  const response = await aceClient.getJobResult(engineJob);
-  if (!response.ok) throw new Error('Could not download the Flash render');
-  const wav = Buffer.from(await response.arrayBuffer());
+  let wav: Buffer;
+  if (knobs.flashRenderer === 'yue2') {
+    const codes = detail.flash_plan.music_codes;
+    if (!validFlashCodes(codes)) throw new Error('Flash returned no music codes for YuE2 to render');
+    const yue2Started = performance.now();
+    wav = await renderWithYue2(job, ctx, knobs, { caption: wire.caption, lyrics: wire.lyrics, seed: wire.seed,
+      bpm: Number(detail.flash_plan.bpm) || undefined, keyScale: detail.flash_plan.keyscale }, codes);
+    yue2Ms = Math.round(performance.now() - yue2Started);
+  } else {
+    const response = await aceClient.getJobResult(engineJob);
+    if (!response.ok) throw new Error('Could not download the Flash render');
+    wav = Buffer.from(await response.arrayBuffer());
+  }
   ctx.signal.throwIfAborted();
 
   job.status = 'saving';
@@ -333,43 +575,70 @@ async function finishJob(
   const audioUrl = '/audio/' + filename;
   const id = randomUUID();
   // The engine reports the files that rendered the song, defaults resolved.
-  const { flash_plan: { models, ...plan }, abc } = detail;
+  const { flash_plan: { models, music_codes: codes, ...plan }, abc } = detail;
+  const codesPath = flashCodesPath(filename);
+  const codeFrames = validFlashCodes(codes) ? codes.length : 0;
   const bpm = Number(plan.bpm) || 0;
+  const log: Parameters<typeof runPostProcessingChain>[4] = (level, text) => logGeneration(job.id, level, text);
+  const total = Math.round(performance.now() - started);
+  const stages = yue2Ms ? [{ name: 'Flash compose', ms: total - yue2Ms }, { name: 'YuE2 render', ms: yue2Ms }]
+    : [{ name: 'Flash render', ms: total }];
+  let masteredUrl = '';
   let duration: number;
   try {
     duration = wavDurationSec(filepath);
     if (!(duration > 0)) throw new Error('Flash returned an invalid WAV');
-    // Flash has no post-processing chain, so score the raw render like the
-    // other backends do when post-processing is off (#448).
-    const quality = scoreRawTracks([audioUrl], (level, text) => logGeneration(job.id, level, text))[0];
+    if (codeFrames) fs.writeFileSync(codesPath, JSON.stringify(codes));
+    let quality: TrackQualityScores | undefined;
+    if (job.params.postProcessingEnabled !== false) {
+      try {
+        const processed = await runPostProcessingChain([audioUrl], {
+          ...job.params, ppVaeReencode: false, spectralLifterEnabled: false, stableStepOn: false,
+        }, 1, job.id, log, stage => { job.stage = stage; });
+        masteredUrl = processed.masteredUrls[0] || '';
+        quality = processed.qualityScores[0];
+        stages.push(...processed.timing);
+      } catch (error) {
+        ctx.signal.throwIfAborted();
+        log('WARNING', `Post-processing failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      quality = scoreRawTracks([audioUrl], log)[0];
+    }
+    ctx.signal.throwIfAborted();
     const stored = {
       backend: 'flash', caption: wire.caption, lyrics: wire.lyrics, seed: wire.seed, randomSeed: false,
-      duration: wire.duration, ...knobs, flashStream: wire.stream, flashPlan: plan, flashScore: abc ?? '',
+      duration: wire.duration, ...knobs, flashAbc: wire.abc, flashStream: wire.stream, flashPlan: plan, flashScore: abc ?? '',
       flashLm: models?.lm || wire.lm || undefined, flashDit: models?.dit || wire.dit || undefined,
       flashDecoder: models?.decoder || wire.decoder || undefined,
+      ...(codeFrames ? { flashCodeFrames: codeFrames } : {}),
     };
     getDb().prepare(
-      'INSERT INTO songs (id, user_id, title, lyrics, style, caption, audio_url, duration, bpm, key_scale, time_signature, generation_params, quality_scores, backend)'
-        + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO songs (id, user_id, title, lyrics, style, caption, audio_url, duration, bpm, key_scale, time_signature, generation_params, mastered_audio_url, quality_scores, backend)'
+        + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(id, ctx.envelope.userId, title, wire.lyrics, wire.caption, wire.caption, audioUrl,
       duration, bpm, plan.keyscale, plan.timesignature, JSON.stringify(stored),
-      quality?.unmastered ? JSON.stringify(quality) : null, 'flash');
+      masteredUrl, quality?.unmastered || quality?.mastered ? JSON.stringify(quality) : null, 'flash');
   } catch (error) {
     fs.rmSync(filepath, { force: true });
+    fs.rmSync(codesPath, { force: true });
+    if (masteredUrl) fs.rmSync(path.join(config.data.audioDir, path.basename(masteredUrl)), { force: true });
     throw error;
   }
 
   const totalMs = Math.round(performance.now() - started);
-  const stages = [{ name: 'Flash render', ms: totalMs }];
+  const artifacts: GenerationArtifact[] = [{ kind: 'audio', trackIndex: 0, url: audioUrl }];
+  if (masteredUrl) artifacts.push({ kind: 'mastered', trackIndex: 0, url: masteredUrl });
   const result = {
     audioUrls: [audioUrl], songIds: [id], duration, bpm: bpm || undefined,
     keyScale: plan.keyscale, timeSignature: plan.timesignature, timing: stages, totalMs,
+    ...(masteredUrl ? { masteredAudioUrl: masteredUrl, masteredAudioUrls: [masteredUrl] } : {}),
   };
   job.result = result;
   job.stage = 'Complete';
   job.progress = 100;
   job.status = 'succeeded';
-  return { endReason: 'completed', stages, artifacts: [{ kind: 'audio', trackIndex: 0, url: audioUrl }], songIds: [id], result };
+  return { endReason: 'completed', stages, artifacts, songIds: [id], result };
 }
 
 export const flashBackend: EngineBackend = {
@@ -387,26 +656,43 @@ export const flashBackend: EngineBackend = {
     const buckets = { lm: model?.lm ?? [], dit: model?.dit ?? [], decoder: model?.decoder ?? [] };
     // The engine lists its default first (a Q8_0 LM if installed, else the largest file) and
     // renders with it when nothing is chosen.
-    const saved = flashSelection();
+    const saved = flashSettings();
     const defaults = Object.fromEntries(Object.entries(buckets).map(([key, names]) =>
       [key, names.includes(saved[key]) ? saved[key] : names[0] ?? '']));
-    return { buckets, defaults };
+    for (const key of FOLDER_KEYS) defaults[key] = saved[key];
+    return {
+      buckets, defaults,
+      lmAdapters: scanAdapterSlot(ADAPTER_SLOTS[0], defaults.flashLmAdapterFolder),
+      adapters: scanAdapterSlot(ADAPTER_SLOTS[1], defaults.flashDitAdapterFolder),
+    };
   },
   async selectModel(update) {
-    const previous = flashSelection();
-    for (const key of Object.keys(update)) {
-      if (!(key in previous) || typeof update[key] !== 'string') throw new Error(`Unknown Flash model bucket: ${key}`);
+    const previous = flashSettings();
+    const next = { ...previous };
+    for (const [key, value] of Object.entries(update)) {
+      if (!Object.hasOwn(previous, key) || typeof value !== 'string') throw new Error('Unknown Flash model bucket: ' + key);
+      if (FOLDER_KEYS.includes(key)) {
+        const folder = value.trim();
+        if (folder && (!path.isAbsolute(folder) || !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory())) {
+          throw new Error('Flash adapter folder must be an absolute path to an existing folder');
+        }
+        next[key] = folder;
+      } else {
+        next[key] = value;
+      }
     }
-    const next = { ...previous, ...update };
     setSetting(SETTING, JSON.stringify(next));
     return { changed: ROLES.some(k => previous[k] !== next[k]) };
   },
-  operations: ['text2music'],
+  operations: ['text2music', 'cover'],
   resolveRequest,
   async generate(job, ctx) {
     try {
-      return await generate(job, ctx);
+      const outcome = await generate(job, ctx);
+      finishGenerationLog(job.id, 'flash');
+      return outcome;
     } catch (error) {
+      failGenerationLog(job.id, error instanceof Error ? error.message : String(error), 'flash');
       if (!ctx.signal.aborted && job.status !== 'cancelled'
           && !(error instanceof Error && error.message.startsWith('Cancelled'))) throw error;
       job.status = 'cancelled';

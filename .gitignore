@@ -62,6 +62,7 @@ engine/.clangd
 *.wav
 !noise_samples/*.wav
 *.mp3
+!ui/public/soundfonts/fluidr3-gm-cbd6b6f/**/*.mp3
 *.flac
 *.ogg
 *.aac
@@ -84,6 +85,10 @@ tools/*
 !tools/mm3-refiner/
 !tools/flash-corpus/
 !tools/flash-quant-ladder.mjs
+!tools/extract-flash-arrangement-notes.mjs
+!tools/extract-flash-arrangement-notes.test.mjs
+!tools/flash-head/
+tools/flash-head/__pycache__/
 tools/mm3-refiner/artifacts/
 !tools/prod/
 !tools/cg
@@ -186,6 +191,9 @@ release/node_modules/
 release/package-lock.json
 release-staging/
 runtime/
+# ...but not the app's own runtime hooks: "runtime/" above is the release bundle,
+# and it would swallow ui/src/app/runtime/ out of a fresh clone.
+!ui/src/app/runtime/
 *.tar.gz
 
 # Windows NUL device phantom

@@ -23,6 +23,8 @@
 #include "../gguf-weights.h"
 #include "../safetensors.h"
 #include "../weight-ctx.h"
+#include "flash-adapter-scales.h"
+#include "flash-adapter-sites.h"
 #include "flash-safetensors.h"
 #include "gguf.h"
 
@@ -35,8 +37,9 @@
 #include <string>
 #include <vector>
 
-// LoRA on the backbone (ace-train flash-dit-train): y = W x + scale * B (A x) on every backbone
-// matrix. The adapter keys are backbone.layer.<i>.<name>.lora_a (r, in) and .lora_b (out, r).
+// Adapter on the backbone (ace-train flash-dit-train): LoRA, DoRA or LoKr on every backbone matrix
+// (flash-adapter-sites.h). The adapter keys are backbone.layer.<i>.<name>.lora_a (r, in) and
+// .lora_b (out, r) for LoRA, and the site keys flash-adapter-sites.h lists for the others.
 enum {
     FLASH_DIT_LORA_QKV,
     FLASH_DIT_LORA_Z,
@@ -68,9 +71,14 @@ struct DitLayer {
     struct ggml_tensor *q, *k, *v, *o, *q_norm, *k_norm;
     // Gated delta network.
     struct ggml_tensor *qkv, *z, *a, *b, *out, *conv, *dt_bias, *decay, *gdn_norm;
-    // Inference adapter pair per FLASH_DIT_LORA_* slot: A [in, r], B [r, out]; null without an adapter.
-    struct ggml_tensor *lora_a[FLASH_DIT_LORA_SLOTS], *lora_b[FLASH_DIT_LORA_SLOTS];
+    // Inference adapter site per FLASH_DIT_LORA_* slot, empty without an adapter. Its scale is the
+    // slot's strength now (dit_set_lora_scales); 0 skips the site.
+    FlashLoraPair lora[FLASH_DIT_LORA_SLOTS];
 };
+
+static FlashAdapterGroup dit_lora_group(int slot) {
+    return slot >= FLASH_DIT_LORA_GATE ? FLASH_GROUP_MLP : slot >= FLASH_DIT_LORA_Q ? FLASH_GROUP_ATTN : FLASH_GROUP_DELTA;
+}
 
 // The weight a LoRA slot adapts, or null where the layer has none.
 static ggml_tensor * dit_lora_weight(const DitLayer & l, int slot) {
@@ -106,7 +114,8 @@ struct Dit {
     WeightCtx            weights;
 
     // Backbone adapter from ace-train flash-dit-train, run beside the weights (see dit_load_lora).
-    float                 lora_scale;
+    float                 lora_base;   // the adapter file's alpha / rank
+    FlashAdapterScales    lora_dials;  // master, group and third dials the pairs' strengths were filled from
     ggml_context *        lora_ctx;
     ggml_backend_buffer_t lora_buf;
 
@@ -295,10 +304,33 @@ static void dit_load(Dit * m, const char * path, const char * expected_refiner =
     m->evaluations      = 0;
 }
 
-// Load a backbone adapter written by ace-train flash-dit-train and run it beside the weights,
-// scaled by its lora.scale (alpha / rank) times `multiplier`. Pairs the file lacks stay off. It
-// runs in the graph rather than merging: W in F16 or a quantized type would round away most of
-// a LoRA delta. Call once after dit_load, before the first dit_velocity.
+// Fill every pair's strength from the dials: master x group x third, the third by backbone layer.
+static void dit_fill_lora_scales(Dit * m) {
+    const int n = (int) m->backbone.layers.size();
+    for (int il = 0; il < n; il++) {
+        DitLayer & l = m->backbone.layers[il];
+        for (int s = 0; s < FLASH_DIT_LORA_SLOTS; s++) {
+            if (flash_pair_on(l.lora[s])) {
+                l.lora[s].scale = flash_adapter_effective(m->lora_base, m->lora_dials, dit_lora_group(s), il, n);
+            }
+        }
+    }
+}
+
+// Change the dials of a loaded adapter; the next evaluation rebuilds the backbone graph.
+static void dit_set_lora_scales(Dit * m, const FlashAdapterScales & dials) {
+    if (!m->lora_buf || dials == m->lora_dials) {
+        return;
+    }
+    m->lora_dials = dials;
+    dit_fill_lora_scales(m);
+    m->graph_audio = -1;
+}
+
+// Load a backbone adapter written by ace-train flash-dit-train (LoRA, DoRA or LoKr) and run it
+// beside the weights, scaled by its lora.scale (alpha / rank) times `multiplier`. Sites the file
+// lacks stay off. It runs in the graph rather than merging: W in F16 or a quantized type would
+// round away most of a delta. Call once after dit_load, before the first dit_velocity.
 static bool dit_load_lora(Dit * m, const char * path, float multiplier) {
     if (m->lora_buf) {
         fprintf(stderr, "[DiT] an adapter is already loaded\n");
@@ -312,11 +344,10 @@ static bool dit_load_lora(Dit * m, const char * path, float multiplier) {
     const float * scale = flash_st_f32(st, "lora.scale", { 1 });
     struct Want {
         int           il, slot;
-        const float * a, *b;
-        int64_t       r;
+        FlashSiteData d;
     };
     std::vector<Want> want;
-    int               bad = 0;
+    int               bad = 0, kinds[3] = { 0, 0, 0 };
     for (int il = 0; il < (int) m->backbone.layers.size() && scale && std::isfinite(*scale); il++) {
         for (int s = 0; s < FLASH_DIT_LORA_SLOTS; s++) {
             const ggml_tensor * w = dit_lora_weight(m->backbone.layers[il], s);
@@ -324,59 +355,69 @@ static bool dit_load_lora(Dit * m, const char * path, float multiplier) {
                 continue;
             }
             const std::string base = "backbone.layer." + std::to_string(il) + "." + flash_dit_lora_names[s];
-            const STEntry *   ea   = st_find(st, (base + ".lora_a").c_str());
-            if (!ea) {
-                continue;
-            }
-            // r comes from the file; flash_st_f32 rejects r <= 0 and any shape whose bytes do not
-            // fit the file before multiplying, so a huge r cannot wrap the size checks
-            const int64_t r = ea->n_dims == 2 ? ea->shape[0] : 0;
-            const float * a = flash_st_f32(st, (base + ".lora_a").c_str(), { r, w->ne[0] });
-            const float * b = flash_st_f32(st, (base + ".lora_b").c_str(), { w->ne[1], r });
-            if (!a || !b) {
+            Want              one  = { il, s, {} };
+            const int         got  = flash_site_read(st, base, w->ne[0], w->ne[1], &one.d);
+            if (got < 0) {
                 fprintf(stderr, "[DiT] adapter %s: %s does not fit the model\n", path, base.c_str());
                 bad++;
-                continue;
+            } else if (got > 0) {
+                kinds[one.d.kind]++;
+                want.push_back(one);
             }
-            want.push_back({ il, s, a, b, r });
         }
     }
-    if (!scale || !std::isfinite(*scale) || bad || want.empty()) {
+    if (!scale || !std::isfinite(*scale) || bad || want.empty() || (kinds[0] + kinds[1] + kinds[2] != kinds[want[0].d.kind]) ||
+        (kinds[FLASH_ADAPTER_DORA] && !(*scale > 0.0f))) {
         fprintf(stderr, "[DiT] adapter %s: %s\n", path,
-                !scale || !std::isfinite(*scale) ? "no usable lora.scale" : bad ? "rejected" : "no pairs");
+                !scale || !std::isfinite(*scale) ? "no usable lora.scale" : bad ? "rejected" : want.empty() ? "no pairs" :
+                kinds[0] + kinds[1] + kinds[2] != kinds[want[0].d.kind] ? "mixes LoRA, DoRA and LoKr sites" :
+                                                                           "DoRA needs a lora.scale above 0");
         st_close(&st);
         return false;
     }
-    ggml_init_params ip = { (2 * want.size() + 1) * ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params ip = { (4 * want.size() + 1) * ggml_tensor_overhead(), nullptr, true };
     m->lora_ctx         = ggml_init(ip);
     for (const Want & w : want) {
-        DitLayer &          l    = m->backbone.layers[w.il];
+        DitLayer & l = m->backbone.layers[w.il];
         const ggml_tensor * base = dit_lora_weight(l, w.slot);
-        l.lora_a[w.slot]         = ggml_new_tensor_2d(m->lora_ctx, GGML_TYPE_F32, base->ne[0], w.r);
-        l.lora_b[w.slot]         = ggml_new_tensor_2d(m->lora_ctx, GGML_TYPE_F32, w.r, base->ne[1]);
+        flash_site_alloc(m->lora_ctx, w.d, base->ne[0], base->ne[1], &l.lora[w.slot]);
     }
     m->lora_buf = ggml_backend_alloc_ctx_tensors(m->lora_ctx, m->backends.backend);
-    if (!m->lora_buf) {
+    std::vector<FlashDoraJob> dora;
+    if (m->lora_buf) {
+        for (const Want & w : want) {
+            DitLayer & l = m->backbone.layers[w.il];
+            flash_site_upload(w.d, l.lora[w.slot]);
+            if (l.lora[w.slot].g) {
+                dora.push_back({ dit_lora_weight(l, w.slot), &l.lora[w.slot], w.d.m });
+            }
+        }
+    }
+    // the DoRA pass reads m from the mapping, so it runs before st_close
+    if (!m->lora_buf || !flash_dora_factors(dora, *scale, "DiT-DoRA")) {
         fprintf(stderr, "[DiT] cannot allocate adapter %s\n", path);
         for (DitLayer & l : m->backbone.layers) {
-            std::fill(std::begin(l.lora_a), std::end(l.lora_a), nullptr);
-            std::fill(std::begin(l.lora_b), std::end(l.lora_b), nullptr);
+            std::fill(std::begin(l.lora), std::end(l.lora), FlashLoraPair{});
+        }
+        if (m->lora_buf) {
+            ggml_backend_buffer_free(m->lora_buf);
+            m->lora_buf = nullptr;
         }
         ggml_free(m->lora_ctx);
         m->lora_ctx = nullptr;
         st_close(&st);
         return false;
     }
-    for (const Want & w : want) {
-        const DitLayer & l = m->backbone.layers[w.il];
-        ggml_backend_tensor_set(l.lora_a[w.slot], w.a, 0, ggml_nbytes(l.lora_a[w.slot]));
-        ggml_backend_tensor_set(l.lora_b[w.slot], w.b, 0, ggml_nbytes(l.lora_b[w.slot]));
-    }
-    m->lora_scale = *scale * multiplier;  // before st_close unmaps it
+    m->lora_base         = *scale;  // before st_close unmaps it
+    m->lora_dials        = {};
+    m->lora_dials.master = multiplier;
     st_close(&st);
-    m->graph_audio = -1;                  // the next evaluation rebuilds the graph with the pairs
-    fprintf(stderr, "[DiT] adapter %s: %zu pairs, rank %lld, scale %g\n", path, want.size(), (long long) want[0].r,
-            m->lora_scale);
+    dit_fill_lora_scales(m);
+    m->graph_audio = -1;                  // the next evaluation rebuilds the graph with the sites
+    const FlashSiteData & d0 = want[0].d;
+    fprintf(stderr, "[DiT] adapter %s: %s, %zu sites, %s %lld, scale %g\n", path, flash_adapter_kind_name(d0.kind),
+            want.size(), d0.kind == FLASH_ADAPTER_LOKR ? "dim" : "rank",
+            (long long) (d0.kind == FLASH_ADAPTER_LOKR ? d0.k.dim : d0.r), m->lora_base * multiplier);
     return true;
 }
 
@@ -395,16 +436,10 @@ static struct ggml_tensor * dit_linear(struct ggml_context * ctx,
     return ggml_add(ctx, ggml_mul_mat(ctx, weight, x), bias);
 }
 
-// W x, plus the adapter's pair for this slot when one is loaded.
+// W x, plus the adapter's site for this slot when one is loaded.
 static ggml_tensor * dit_mm(ggml_context * ctx, const Dit * m, const DitLayer & l, int slot, ggml_tensor * w,
                             ggml_tensor * x) {
-    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
-    if (l.lora_a[slot]) {
-        y = ggml_add(ctx, y,
-                     ggml_scale(ctx, ggml_mul_mat(ctx, l.lora_b[slot], ggml_mul_mat(ctx, l.lora_a[slot], x)),
-                                m->lora_scale));
-    }
-    return y;
+    return flash_adapter_apply(ctx, l.lora[slot], m->lora_base, ggml_mul_mat(ctx, w, x), x);
 }
 
 // Both the native mixer and the audio refiner dispatch through ggml's backend-selected attention kernel.

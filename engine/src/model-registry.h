@@ -236,6 +236,20 @@ static bool registry_is_file(const char * path) {
 #    define REGISTRY_SEP "/"
 #endif
 
+// Stock VAE file: lowercased "vae-<precision>.gguf|.safetensors", i.e. "vae-"
+// plus a stem with no further '-'. Variants (vae-DreamVAE-F32, vae-Regrind-*,
+// scragvae-*) have more dashes or another prefix.
+static bool registry_is_stock_vae(const std::string & name) {
+    std::string l = name;
+    std::transform(l.begin(), l.end(), l.begin(), ::tolower);
+    size_t dot = l.rfind('.');
+    if (dot == std::string::npos || l.compare(0, 4, "vae-") != 0) {
+        return false;
+    }
+    std::string ext = l.substr(dot);
+    return (ext == ".gguf" || ext == ".safetensors") && l.find('-', 4) == std::string::npos;
+}
+
 // scan a directory for .gguf files, classify each by architecture.
 // returns true if at least one model was found.
 static bool registry_scan(ModelRegistry * reg, const char * models_dir) {
@@ -262,6 +276,7 @@ static bool registry_scan(ModelRegistry * reg, const char * models_dir) {
             if (lower.find("sa3-") == 0)       owner = "StableStep";
             else if (lower.find("mm3-") == 0)  owner = "MiniMax-Music3";
             else if (lower.find("yue2-") == 0) owner = "YuE2";
+            else if (lower.find("flash-hissyfilter") == 0) owner = "the Hissyfilter post-process stage";
             if (owner) {
                 fprintf(stderr, "[Registry] %s -> %s (loaded by its own backend, not an ACE-Step model)\n",
                         fname.c_str(), owner);
@@ -488,6 +503,25 @@ static bool registry_scan(ModelRegistry * reg, const char * models_dir) {
 
         fprintf(stderr, "[Registry] %s/ -> %s (ONNX: %s)\n", dname.c_str(), type.c_str(), onnx_name.c_str());
         count++;
+    }
+
+    // Every "first VAE" fallback (server, resolve_name, UI picker) takes
+    // vae[0]. Directory order would make DreamVAE/ScragVAE/Regrind the implicit
+    // default whenever the stock file is a safetensors (GGUFs scan first), so
+    // put the stock VAE first. Behaviour change: an implicit default is now
+    // always stock when present.
+    // Rank: stock, then other variants, then DreamVAE (optional, never an
+    // implicit default unless it is the only VAE installed).
+    auto vae_rank = [](const ModelEntry & e) {
+        if (registry_is_stock_vae(e.name)) return 0;
+        std::string l = e.name;
+        std::transform(l.begin(), l.end(), l.begin(), ::tolower);
+        return l.find("dreamvae") != std::string::npos ? 2 : 1;
+    };
+    std::stable_sort(reg->vae.begin(), reg->vae.end(),
+                     [&](const ModelEntry & a, const ModelEntry & b) { return vae_rank(a) < vae_rank(b); });
+    if (!reg->vae.empty()) {
+        fprintf(stderr, "[Registry] Default VAE: %s\n", reg->vae[0].name.c_str());
     }
 
     return count > 0;

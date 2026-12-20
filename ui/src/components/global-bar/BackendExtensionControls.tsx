@@ -13,12 +13,14 @@
 import React, { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
+import { useQuery } from '@tanstack/react-query';
 import { useGlobalParamsStore } from '@/stores/globalParamsStore';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { Slider } from '@/components/shared/controls/Slider';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
-import { ToggleSwitch } from './BarSection';
+import { Toggle } from '@/components/shared/controls/Toggle';
+import { backendModelsOptions, registryOptions } from '@/queries/global-models/options';
 import type { BackendExtensionGroup, BackendExtensionParam } from '@/stores/backendStore';
 import { readJson, writeJson } from '@/utils/storage/storageJson';
 
@@ -34,6 +36,9 @@ export function useBackendExtensions(group: BackendExtensionGroup): BackendExten
 }
 
 type Accent = 'pink' | 'amber' | 'sky' | 'emerald' | 'purple' | 'teal' | 'cyan' | 'violet';
+
+const YUE2_COMPOSER_SECTIONS = ['Planner (lead sheet)', 'Composer (song)', 'Lead sheet', 'Re-planning'];
+const YUE2_COMPOSER_KEYS = ['yue2Cot', 'yue2MaxMinutes', 'yue2CfgScale', 'yue2CfgLyrics', 'yue2PreviewScore', 'yue2CaptionBpmKey'];
 
 export const BackendExtensionControls: React.FC<{
   group: BackendExtensionGroup;
@@ -57,8 +62,14 @@ export const BackendExtensionControls: React.FC<{
   // The dependency is looked up across ALL extensions, not just this group's,
   // so a control can depend on one that renders in another cluster.
   const { capabilities } = useCapabilities();
+  const flashLmControls = capabilities?.backend === 'flash' && group === 'lm';
+  const { data: models } = useQuery({ ...backendModelsOptions('flash'), enabled: flashLmControls });
+  const { data: registry } = useQuery({ ...registryOptions(), enabled: flashLmControls });
+  const scoreDisabled = flashLmControls && registry?.files.some(file =>
+    file.role === 'flash' && file.variant === 'lm' && file.noScore && file.filename === models?.defaults?.lm);
   const all = capabilities?.extensions ?? [];
   const valueOf = (key: string): unknown => {
+    if (scoreDisabled && key === 'flashAbc') return false;
     const dep = all.find((d) => d.key === key);
     return gp.backendParams?.[key] ?? dep?.default;
   };
@@ -73,13 +84,38 @@ export const BackendExtensionControls: React.FC<{
     return cur === vw.equals;
   });
 
-  const renderParam = (p: BackendExtensionParam): React.ReactNode => {
-        const value = gp.backendParams?.[p.key] ?? p.default;
+  // YuE2 rendering a Flash song's codes samples nothing: the composer's knobs are inert.
+  const codesOff = (p: BackendExtensionParam) => capabilities?.backend === 'yue2' && !!gp.backendParams?.yue2FlashCodes
+    && (YUE2_COMPOSER_SECTIONS.includes(p.section ?? '') || YUE2_COMPOSER_KEYS.includes(p.key));
+  const renderParam = (p: BackendExtensionParam): React.ReactNode => !codesOff(p) ? renderControl(p) : (
+    <fieldset key={p.key} disabled className="opacity-40" title="Not used: YuE2 is rendering a Flash song's codes">
+      {renderControl(p)}
+    </fieldset>
+  );
+
+  const renderControl = (p: BackendExtensionParam): React.ReactNode => {
+        const locked = !!scoreDisabled && p.key === 'flashAbc';
+        const value = locked ? false : gp.backendParams?.[p.key] ?? p.default;
         // Icon only while the value has moved from the schema default, and
         // only for params that declare one — an undeclared default has
         // nothing to reset to.
-        const showReset = p.default !== undefined && value !== p.default;
+        const showReset = !locked && p.default !== undefined && value !== p.default;
         const resetParam = () => gp.setBackendParam?.(p.key, p.default);
+        if (capabilities?.backend === 'flash' && p.key === 'flashSteps' && Number(value) === 0) {
+          const solver = all.find(d => d.key === 'flashSampler');
+          const selected = gp.backendParams?.flashSampler ?? solver?.default;
+          const option = solver?.options?.find(o => o.value === selected) as { default_steps?: number } | undefined;
+          return (
+            <div key={p.key}>
+              <div className="flex items-center justify-between min-h-6 mb-1.5">
+                <ParamLabel label={p.label} info={p.hint} className="text-xs font-medium text-zinc-500 uppercase tracking-wider" />
+                <span className="text-xs text-zinc-600 dark:text-zinc-400 font-mono">{option?.default_steps ?? '—'} (default)</span>
+              </div>
+              <input type="range" value={0} min={p.min ?? 0} max={p.max ?? 100} step={p.step ?? 1}
+                aria-label={p.label} onChange={e => gp.setBackendParam?.(p.key, Number(e.target.value))} className="w-full" />
+            </div>
+          );
+        }
         if (p.type === 'slider') {
           return (
             <div key={p.key}>
@@ -104,15 +140,18 @@ export const BackendExtensionControls: React.FC<{
           return (
             <div key={p.key} className="flex items-start justify-between gap-3">
               <div className="flex-1 min-w-0">
-                <ParamLabel label={p.label} info={p.hint}
+                <ParamLabel label={p.label} info={locked ? 'The selected Flash LM skips ABC score writing.' : p.hint}
                   className="text-xs font-medium text-zinc-500 uppercase tracking-wider"
                   onReset={showReset ? resetParam : undefined} />
               </div>
               <div className="pt-0.5">
-                <ToggleSwitch
+                <Toggle
+                  size="sm"
                   checked={!!value}
+                  disabled={locked}
+                  aria-label={p.label}
                   onChange={(on) => gp.setBackendParam?.(p.key, on)}
-                  accentColor={accentColor}
+                  accent={accentColor}
                 />
               </div>
             </div>

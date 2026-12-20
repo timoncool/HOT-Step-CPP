@@ -3,50 +3,21 @@ import ReactDOM from 'react-dom';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { MetadataMeasurementBackends, MetadataMeasurementDevice, MetadataMeasurementJobStatus, MetadataMeasurementResult } from '../../../../server/src/contracts/preferences';
-import type { Song } from '@/types';
+import type { MetadataMeasurementBackends } from '../../../../server/src/contracts/preferences';
 import { notify } from '@/components/shared/feedback/Toast';
 import { SelectRow } from '../settings/SettingsPrimitives';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
-import { usePersistedState } from '@/hooks/usePersistedState';
 import { songApi } from '../../services/api';
-import { apiClient, ApiError } from '../../services/httpClient';
+import { ApiError } from '../../services/httpClient';
 import { songOptions } from '../../queries/shell-queue/songs';
 import { events, writeAndInvalidate } from '../../queries/writes';
-import { measuredMetadata } from './measuredMetadata';
-
-const DEFAULT_METADATA_BACKENDS: MetadataMeasurementBackends = {
-  bpmBackend: 'beat-this',
-  keyBackend: 'sheetsage2',
-  device: 'auto',
-};
-
-const backendNames = { 'beat-this': 'Beat This!', sheetsage2: 'SheetSage2', essentia: 'Essentia' };
-const BPM_BACKEND_OPTIONS = (['beat-this', 'essentia'] as const).map(value => ({ value, label: backendNames[value] }));
-const KEY_BACKEND_OPTIONS = (['sheetsage2', 'essentia'] as const).map(value => ({ value, label: backendNames[value] }));
-
-function useMeasurementDeviceControl() {
-  const { t } = useTranslation();
-  const options: { value: MetadataMeasurementDevice; label: string }[] = [
-    { value: 'auto', label: t('metadata.measureDeviceAuto', 'Auto') },
-    { value: 'gpu', label: t('metadata.measureDeviceGpu', 'GPU') },
-    { value: 'cpu', label: t('metadata.measureDeviceCpu', 'CPU') },
-  ];
-  return {
-    label: t('metadata.measureDevice', 'Detector device'),
-    description: t('metadata.measureDeviceDesc', 'For Beat This! and SheetSage2. Auto uses the GPU when its queue is free and the CPU when it is busy. GPU waits its turn. CPU skips the GPU queue.'),
-    options,
-  };
-}
-
-function useMetadataMeasurementDefaults() {
-  return usePersistedState('hs-metadata-measurement-backends', DEFAULT_METADATA_BACKENDS, stored => ({
-    bpmBackend: stored?.bpmBackend === 'essentia' ? 'essentia' : DEFAULT_METADATA_BACKENDS.bpmBackend,
-    keyBackend: stored?.keyBackend === 'essentia' ? 'essentia' : DEFAULT_METADATA_BACKENDS.keyBackend,
-    device: stored?.device === 'cpu' || stored?.device === 'gpu' ? stored.device : DEFAULT_METADATA_BACKENDS.device,
-  }));
-}
+import { measurementKeyFor, runMeasurement, type Measurement } from '../../services/measureMetadataJob';
+import {
+  BPM_BACKEND_OPTIONS, DEFAULT_METADATA_BACKENDS, KEY_BACKEND_OPTIONS, backendNames,
+  useMeasurementDeviceControl, useMetadataMeasurementDefaults,
+} from './measureMetadataControls';
+import { useBackdropDismiss } from '@/components/shared/overlays/useBackdropDismiss';
 
 export function MetadataMeasurementSettings() {
   const { t } = useTranslation();
@@ -73,17 +44,6 @@ export function MetadataMeasurementSettings() {
   );
 }
 
-type Measurement = {
-  selection: MetadataMeasurementBackends;
-  progress?: Extract<MetadataMeasurementJobStatus, { status: 'queued' | 'running' }>;
-  result?: {
-    song: Song;
-    patch: NonNullable<ReturnType<typeof measuredMetadata>>;
-    bpmBackend: MetadataMeasurementResult['bpmBackend'];
-    keyBackend: MetadataMeasurementResult['keyBackend'];
-  };
-};
-
 /** Measurement is a command. Opening the dialog never analyzes or saves audio. */
 export const MeasureMetadataDialog: React.FC<{ songId: string; onClose: () => void }> = ({ songId, onClose }) => {
   const { t } = useTranslation();
@@ -92,7 +52,7 @@ export const MeasureMetadataDialog: React.FC<{ songId: string; onClose: () => vo
   const songQuery = songOptions(songId);
   const { data, isPending, error: songError, refetch } = useQuery({ ...songQuery, staleTime: 0 });
   const [defaults] = useMetadataMeasurementDefaults();
-  const measurementKey = [...songQuery.queryKey, 'metadata-measurement'];
+  const measurementKey = measurementKeyFor(songId);
   const { data: measurement, error: measureError, isFetching: measuring } = useQuery<Measurement>({
     queryKey: measurementKey, queryFn: skipToken, gcTime: 30 * 60_000,
   });
@@ -123,34 +83,7 @@ export const MeasureMetadataDialog: React.FC<{ songId: string; onClose: () => vo
   const startMeasurement = async () => {
     save.reset();
     try {
-      const fresh = await client.fetchQuery({
-        queryKey: measurementKey,
-        retry: false,
-        gcTime: 30 * 60_000,
-        // Keep polling if the dialog unmounts. The result stays in the cache
-        // so reopening this track lets the user review and confirm it.
-        queryFn: async (): Promise<Measurement> => {
-          client.setQueryData<Measurement>(measurementKey, { selection: backends });
-          const { song } = await client.fetchQuery({ ...songQuery, staleTime: 0 });
-          const audioUrl = song.audioUrl || song.audio_url;
-          if (!audioUrl) throw new Error(t('metadata.measureNoAudio', 'This track has no audio to measure.'));
-          const { id } = await apiClient.post<{ id: string }>('/analyze/jobs', { audioUrl, ...backends }, { silent: true });
-          for (;;) {
-            const job = await apiClient.get<MetadataMeasurementJobStatus>('/analyze/jobs/' + id, { silent: true });
-            if (job.status === 'failed') throw new Error(job.error);
-            if (job.status === 'done') {
-              const patch = measuredMetadata(job.result);
-              if (!patch) throw new Error(t('metadata.measureNoResult', 'No BPM or key could be measured. No metadata was saved.'));
-              return {
-                selection: backends,
-                result: { song, patch, bpmBackend: job.result.bpmBackend, keyBackend: job.result.keyBackend },
-              };
-            }
-            client.setQueryData<Measurement>(measurementKey, { selection: backends, progress: job });
-            await new Promise(resolve => setTimeout(resolve, 1000));
-          }
-        },
-      });
+      const fresh = await runMeasurement({ client, songId, backends, t });
       if (!visible.current) {
         notify(t('metadata.measureReady', 'BPM and key estimates for {{title}} are ready. Reopen Measure BPM and key to review them.', {
           title: fresh.result?.song.title,
@@ -170,6 +103,7 @@ export const MeasureMetadataDialog: React.FC<{ songId: string; onClose: () => vo
     if (!measuring) void client.resetQueries({ queryKey: measurementKey, exact: true });
     onClose();
   };
+  const backdropDismiss = useBackdropDismiss(close);
   const busy = measuring || save.isPending;
   const error = measureError || (save.error instanceof ApiError ? null : save.error);
   const changeBackends = (next: MetadataMeasurementBackends) => {
@@ -187,7 +121,7 @@ export const MeasureMetadataDialog: React.FC<{ songId: string; onClose: () => vo
 
   return ReactDOM.createPortal(
     <div data-portal-layer className="fixed inset-0 z-[150] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
-      onClick={e => { e.stopPropagation(); close(); }}>
+      {...backdropDismiss}>
       <section role="dialog" aria-modal="true" aria-labelledby="measure-metadata-title"
         className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-white/10 p-5 space-y-4 shadow-2xl"
         onClick={e => e.stopPropagation()} onKeyDown={e => { e.stopPropagation(); if (e.key === 'Escape') close(); }}>

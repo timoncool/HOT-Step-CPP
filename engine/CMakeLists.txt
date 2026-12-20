@@ -820,6 +820,10 @@ link_ggml_backends(flash-dit-base-loss)
 add_executable(flash-roundtrip tools/flash-roundtrip.cpp)
 target_link_libraries(flash-roundtrip PRIVATE acestep-core yyjson)
 link_ggml_backends(flash-roundtrip)
+# Hissyfilter post-filter on one file: the parity tool for engine/src/post/hissyfilter.h.
+add_executable(hissy-filter tools/hissy-filter.cpp)
+target_link_libraries(hissy-filter PRIVATE acestep-core)
+link_ggml_backends(hissy-filter)
 # Flash LM LoRA: parity gates 2 and 3 against the PyTorch oracle, gate 4 inference vs training (HOTSTEP-1516/1517).
 add_executable(flash-lm-train-gate tools/flash-lm-train-gate.cpp)
 target_link_libraries(flash-lm-train-gate PRIVATE yyjson)
@@ -828,6 +832,10 @@ link_ggml_backends(flash-lm-train-gate)
 add_executable(flash-dit-train-gate tools/flash-dit-train-gate.cpp)
 target_link_libraries(flash-dit-train-gate PRIVATE yyjson)
 link_ggml_backends(flash-dit-train-gate)
+# Flash music tokens from the token head's top-k re-ranked by the base LM (token fusion, measured).
+add_executable(flash-fuse tools/flash-fuse.cpp)
+target_link_libraries(flash-fuse PRIVATE yyjson)
+link_ggml_backends(flash-fuse)
 # HeartCodec decode parity probe (RVQ, flow, scalar decoder) against S1's fixtures.
 add_executable(heartcodec-probe tools/heartcodec-probe.cpp)
 target_link_libraries(heartcodec-probe PRIVATE yyjson)
@@ -1119,6 +1127,9 @@ add_dependencies(vst-host version)
 # macOS: vst-host also needs Apple frameworks
 if(APPLE)
     target_link_libraries(vst-host PRIVATE ${COCOA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+    # --gui editor window (NSWindow hosting the plugin's NSView)
+    target_sources(vst-host PRIVATE tools/vst-host-gui-mac.mm)
+    set_source_files_properties(tools/vst-host-gui-mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()
 
 # Monitor chain unit test (no VST plugins needed). Off by default so it is not
@@ -1145,6 +1156,25 @@ if(BUILD_TESTING)
 
     add_executable(yue2-arabic-align-test tests/test-yue2-arabic-align.cpp)
     add_test(NAME yue2-arabic-align COMMAND yue2-arabic-align-test)
+
+    # Flash plan given fields (flash-contract.h given_plan_prefix): no models.
+    add_executable(flash-given-plan-test tests/test-flash-given-plan.cpp)
+    link_ggml_backends(flash-given-plan-test)
+    target_link_libraries(flash-given-plan-test PRIVATE yyjson)
+    add_test(NAME flash-given-plan COMMAND flash-given-plan-test)
+
+    # Flash lyric/caption marks and the music-stage repeat guard (flash-contract.h): no models.
+    add_executable(flash-input-guard-test tests/test-flash-input-guard.cpp)
+    link_ggml_backends(flash-input-guard-test)
+    target_link_libraries(flash-input-guard-test PRIVATE yyjson)
+    add_test(NAME flash-input-guard COMMAND flash-input-guard-test)
+
+    # Flash sampler plugins (flash-plugins.h) on a synthetic velocity field: no models.
+    # Loads engine/plugins, so it runs from the repo root.
+    add_executable(flash-plugins-test tests/test-flash-plugins.cpp)
+    link_ggml_backends(flash-plugins-test)
+    target_link_libraries(flash-plugins-test PRIVATE yyjson luajit)
+    add_test(NAME flash-plugins COMMAND flash-plugins-test WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
     # MM3 planning-stage VRAM ladder (mm3-vram-fit.h): pure arithmetic.
     add_executable(mm3-vram-fit-test tests/test-mm3-vram-fit.cpp)

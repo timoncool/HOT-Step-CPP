@@ -23,16 +23,18 @@ export const TrainPanel: React.FC<{ target: TrainingTargetId; section?: Training
   // ACE owns its status-dependent gates, including the initial dataset picker.
   if (target === 'ace') return <>{plugin.renderTrain?.({ datasetId: detail?.id ?? '', slug: detail?.slug ?? '', trigger: detail?.customTag || '', section })}</>;
 
-  // Review is the plug-in's own page (HeartMuLa's checkpoint previews); it sits here for the job stream above.
+  // Review is the plug-in's own page (HeartMuLa's checkpoint previews, Flash's ladder); it sits here for the job stream above.
   if (section === 'review' && plugin.renderReview) {
-    return detail
-      ? <div className="flex flex-col gap-4">{plugin.renderReview({ datasetId: detail.id, slug: detail.slug, trigger: detail.customTag || '', section })}</div>
+    // Flash's Review lists every dataset's runs, so it needs no open dataset.
+    return detail || target === 'flash'
+      ? <div className="flex flex-col gap-4">{plugin.renderReview({ datasetId: detail?.id ?? '', slug: detail?.slug ?? '', trigger: detail?.customTag || '', section })}</div>
       : <p className="text-xs text-zinc-500">{t('trainingStudio.heartmula.reviewPickDataset', 'Open a dataset to review its checkpoint previews.')}</p>;
   }
 
   // HeartMuLa owns readiness through its status route, including preparation
   // from source audio. ACE capabilities and its built manifest are unrelated.
-  if (target === 'heartmula' && detail) {
+  // Flash reads its own status route too: the built manifest and ACE capabilities are unrelated.
+  if ((target === 'heartmula' || target === 'flash') && detail) {
     const render = section === 'prepare' ? plugin.renderPrepare : plugin.renderTrain;
     return <React.Fragment key={`${trainingWorker}:${detail.id}:${section}`}>
       {render?.({ datasetId: detail.id, slug: detail.slug, trigger: detail.customTag || '', section })}

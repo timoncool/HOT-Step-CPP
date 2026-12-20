@@ -15,7 +15,7 @@ source choice; MuScriptor and dettato chords are estimates.
 
 ## Where to find it
 
-Sidebar: **Cover Studio**, listed while ACE-Step 1.5, YuE2, Stable Audio 3 or HeartMuLa is the
+Sidebar: **Cover Studio**, listed while ACE-Step 1.5, YuE2, Stable Audio 3, HeartMuLa, MiniMax-Music3 or ACE Music Flash is the
 active backend. Each offers a different workflow. On backends without covers,
 switching away while Cover Studio is open moves the app to Custom-Gen. You need to be signed in to upload
 a source track. The [engine picker](../backends.md#switching-backends) appears once a second
@@ -24,7 +24,7 @@ have to make.
 
 ## Lead-sheet sources in Prepare
 
-YuE2 and HeartMuLa have the same **Lead-sheet source** picker in Prepare.
+YuE2, HeartMuLa and Flash have the same **Lead-sheet source** picker in Prepare.
 Unavailable sources stay selectable; the score panel says what is missing.
 
 | Source | What needs installing |
@@ -87,6 +87,18 @@ includes the HeartMuLa codec and tokenizer. A render needs the MuLaCover model
 files and the Qwen3 Embedding BF16 text encoder; without them you can prepare and save drafts, and a submitted
 render reports which file is missing.
 Submission errors remain visible beside Generate cover and in the queue.
+
+## ACE Music Flash lead-sheet cover
+
+1. Select ACE Music Flash, open Cover Studio and upload a recording.
+2. Use Prepare to transcribe the recording, review the score, and confirm
+   the lyrics or choose Instrumental. Approve the score.
+3. Enter a caption for the new arrangement. **Key shift** moves the score by
+   up to 12 semitones in either direction. **Vocal octave** moves only the
+   vocal melody, by up to two octaves in either direction.
+4. Select **Generate Cover**. Flash uses the score's tempo, key and metre
+   where the ABC headers provide them. The render targets the source
+   recording's duration, up to 600 seconds.
 
 ## Stable Audio 3 audio transform
 
@@ -342,7 +354,11 @@ Cover Studio draft to resume the workflow.
    it, click a chord to edit or clear it, use **+ chord** to add one at the start
    of a bar, and click the tempo to change it (20 to 300 BPM). Those edits count
    as structure edits too. The lead sheet's player sounds the Vocal voice on a
-   choir patch so it stands apart from the piano Ins line. **MIDI**, beside the ABC/Chart
+   choir patch so it stands apart from the piano Ins line. The installed app supplies
+   the samples for the score and bar click, so playback works offline. The notation and
+   section colours follow the app theme. The preview
+   plays other MIDI programs on piano and shows an error if a sample fails to load.
+   **MIDI**, beside the ABC/Chart
    switch, downloads the score as a MIDI file: the vocal and instrumental lines as
    separate tracks and the chord symbols as a comping track, at the score's tempo
    and meter, for a DAW or notation app.
@@ -400,6 +416,11 @@ Cover Studio draft to resume the workflow.
    are gone. **Sections from lyrics** in step 1 re-sections the score from the
    lyrics, and the lyric suggestions in step 2 never rewrite the score.
    Prepare edits only this cover's draft. Dataset files are not touched.
+   If a score has no markers, **Use the entire score as one section** creates
+   a starting section. Select a section and use **Add section** to split it at
+   a chosen bar. **Sections from written lyrics** uses the written `[tag]`
+   lines and spaces them evenly across the score; check and move the boundaries
+   afterwards. Replacing sections can clear existing lyric assignments.
    When a dataset song's tempo or key differs from the score's, Analysis
    shows the score's values with **Save to dataset**. After a confirmation it
    replaces the BPM and key in the song's `.txt`, keeping the old file as a backup.

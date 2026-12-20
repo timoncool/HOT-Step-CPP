@@ -20,6 +20,7 @@ import { runVocalNaturalizer, type NaturalizerParams } from './vocalNaturalizer.
 import { evaluateAudioQuality, formatQualityLog, type QualityResult } from './audioQualityEvaluator.js';
 import { tokenizeForSa3, buildStableStepPrompt } from '../sa3Tokenizer.js';
 import { wavDurationSec } from '../audioCrop.js';
+import { trimWavFile } from '../autoTrim.js';
 import { stemCacheKey, readStemCache, writeStemCache } from './stemCache.js';
 import { runMm3Refiner, normalizeMm3RefinerParams, type Mm3RefinerParams } from './mm3Refiner.js';
 
@@ -100,6 +101,11 @@ const FINAL_CEILING_DB = -0.3;
 
 export interface PostProcessParams extends Mm3RefinerParams {
   postProcessingEnabled?: boolean;
+  /** Hissyfilter: removes the decoder hiss the ACE Music v1 Flash decoder puts
+   *  on high frequencies. Runs first, on the raw render, because the filter
+   *  works on the decoder's 480-sample STFT grid. Strength 0..1.5, default 1. */
+  hissyEnabled?: boolean;
+  hissyStrength?: number;
   ppVaeReencode?: boolean;
   ppVaeBlend?: number;
   // StableStep — SA3 (Stable Audio 3) SDEdit refine of the instrumental
@@ -223,6 +229,9 @@ export interface PostProcessResult {
   /** Declined optional stages. Re-processing can keep the raw track and
    *  report a warning rather than fail when no stage produced a master. */
   warnings?: string[];
+  /** Stages that failed outright. Re-processing reports these as the error
+   *  when no stage produced a master. */
+  errors?: string[];
 }
 
 // ── Shared vocal separation ─────────────────────────────────────────────────
@@ -382,7 +391,11 @@ export async function runPostProcessingChain(
   jobId: string,
   log: LogFn,
   setStage: StageFn,
-  onVocalStem?: VocalStemFn
+  onVocalStem?: VocalStemFn,
+  /** Server-internal, never from a request: per track, the untrimmed render
+   *  when auto-trim already cut the raw file. Hissyfilter filters this copy and
+   *  repeats the same cut and fade. The caller owns and deletes the file. */
+  internal?: { hissyPreTrim?: Array<{ source: string; trimSample: number; fadeSamples: number } | null> },
 ): Promise<PostProcessResult> {
   const ppMasterOn = params.postProcessingEnabled !== false;
   const stableStepOn = ppMasterOn && !!(params.stableStepOn ?? params.stableStep);
@@ -411,6 +424,7 @@ export async function runPostProcessingChain(
   const qualityScores: TrackQualityScores[] = [];
   const timing: Array<{ name: string; ms: number }> = [];
   const warnings: string[] = [];
+  const errors: string[] = [];
   const qeOn = !!params.qualityEvalEnabled;
   const qeTarget = params.qualityEvalTarget || 'unmastered';
 
@@ -456,6 +470,43 @@ export async function runPostProcessingChain(
       qePrePromise = runQePre();
     } else {
       await runQePre();
+    }
+
+    // ── Hissyfilter (first: it needs the raw render's 480-sample grid) ──
+    const hissyStrength = Math.min(1.5, Math.max(0, params.hissyStrength ?? 1));
+    if (ppMasterOn && params.hissyEnabled && hissyStrength > 0) {
+      const started = performance.now();
+      setStage(`Hissyfilter${totalTracks > 1 ? ` (${i+1}/${totalTracks})` : ''}...`);
+      try {
+        const pre = internal?.hissyPreTrim?.[i];
+        const untrimmed = !!pre && fs.existsSync(pre.source);
+        const res = await aceClient.submitHissyfilter(fs.readFileSync(untrimmed ? pre!.source : processedPath),
+          hissyStrength, 'f32');
+        if (Buffer.isBuffer(res.body)) {
+          // Trim a side file first, so a failed trim never leaves an overlength master.
+          const staged = processedPath + '.hissy.tmp.wav';
+          try {
+            fs.writeFileSync(staged, res.body);
+            if (untrimmed) trimWavFile(staged, pre!.trimSample, pre!.fadeSamples);
+            fs.renameSync(staged, processedPath);
+          } finally {
+            fs.rmSync(staged, { force: true });
+          }
+          anyStageRan = true;
+          log('INFO', `[Hissyfilter] Strength ${hissyStrength} applied to ${audioFilename}`);
+        } else {
+          // 501 is a declined stage (no weights); anything else is a failure.
+          const message = res.status === 501
+            ? `[Hissyfilter] Skipped: the weights are not installed (Model Manager, Flash)`
+            : `[Hissyfilter] Failed (${res.status}): ${res.body}`;
+          (res.status === 501 ? warnings : errors).push(message);
+          log('WARNING', message);
+        }
+      } catch (err: any) {
+        errors.push(`[Hissyfilter] Failed: ${err.message}`);
+        log('WARNING', `[Hissyfilter] Failed: ${err.message}`);
+      }
+      timing.push({ name: 'Hissyfilter', ms: Math.round(performance.now() - started) });
     }
 
     if (ppMasterOn && params.mm3RefinerEnabled && params.mm3RefinerMix !== 0) {
@@ -1039,7 +1090,7 @@ export async function runPostProcessingChain(
     }
   }
 
-  return { masteredUrls, qualityScores, timing, ...(warnings.length ? { warnings } : {}) };
+  return { masteredUrls, qualityScores, timing, ...(warnings.length ? { warnings } : {}), ...(errors.length ? { errors } : {}) };
 }
 
 // ── WAV mix helpers (StableStep recombine) ─────────────────────────

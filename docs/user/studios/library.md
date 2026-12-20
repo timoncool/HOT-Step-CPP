@@ -8,6 +8,10 @@ panel all live alongside it and are covered on this page too.
 
 ![Library](../../images/hot-step-library.webp)
 
+Open **YuE2 lead sheet** in Song Details to view and play the stored ABC score
+for a YuE2 track. This view is read-only. The score player synthesizes the
+notation, and the main player plays the rendered track.
+
 ## Where to find it
 
 Sidebar entry: Library. No model or backend has to be loaded first, it works
@@ -338,6 +342,11 @@ audio file's tags on download without changing what the library displays
 for the track.
 
 ### Measure BPM and key
+
+After a track finishes generating, the app estimates any missing BPM or key
+from the original audio. Measurement runs on the CPU in the background, and
+the Library updates when results are ready. You can keep generating and using
+the Library while it runs. Existing BPM and key values are kept.
 
 Choose **Measure BPM and key** in a track's menu. The dialog starts with
 your defaults from **Settings → General**. Choose the BPM and key detectors

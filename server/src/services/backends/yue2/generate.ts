@@ -33,6 +33,7 @@ import { performance } from 'perf_hooks';
 import { v4 as uuidv4 } from 'uuid';
 import { clampYue2SemanticSampling } from './semanticGuard.js';
 import { applyContinuation, buildContinuation, jobContinuation } from './continuation.js';
+import { readFlashCodes } from '../flash/codes.js';
 
 import { config } from '../../../config.js';
 import { libraryAudioFilename } from '../../library/audioFilename.js';
@@ -54,7 +55,8 @@ import { yue2LyricsJson } from './align.js';
 import { applyYue2DurationCap, YUE2_TRIM_FADE_SEC } from './durationCap.js';
 import { buildYue2LyricSchedule } from './lyricSchedule.js';
 import { openingScoreBpm } from './scoreClock.js';
-import { classifyYue2Score, repairYue2ScoreHeader, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
+import { abcKeyString } from '../../training/abcSidecar.js';
+import { classifyYue2Score, lyricSectionTags, repairYue2ScoreHeader, type Yue2ScoreHealth, yue2PlanUsable, yue2PickPlan, yue2PlanDraws, readYue2StyleNorms, type Yue2StyleNorms } from './scoreHealth.js';
 import {
   yue2PickFromModels, yue2ResolvePick, yue2StackFrom, yue2PlanStackFrom, yue2PlanScaleDiffers, yue2CoverFromSubmission,
   type Yue2PersistedSelection, type Yue2CoverSubmission,
@@ -651,6 +653,17 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
   const abc = moveMelody ? yue2InstrumentalAbc(abcUsed!, notes, yue2InstrumentalMode(params)) : abcUsed;
   if (abcUsed && !lyrics && !moveMelody) notes.push('Instrumental: melody kept on Vocal, as the LM adapter trained it');
 
+  // Follow lyric tags (#434): the planner writes one section per [Tag] line,
+  // in order, labelled with the tag's text, so the score pairs with the lyrics
+  // as written. On by default; only meaningful when there is a plan to write.
+  const tagCount = lyricSectionTags(lyrics).length;
+  const plan_follow_tags = params.yue2FollowLyricTags !== false && cot !== 'off' && !abc && tagCount > 0;
+  if (plan_follow_tags) {
+    notes.push(yue2PropsCached()?.plan_follow_tags
+      ? `Planner follows the lyrics' ${tagCount} section tag(s).`
+      : 'Follow lyric tags is on, but this engine cannot follow them yet (update it): the planner chooses its own sections.');
+  }
+
   // C6 lyric schedule: ties each sung lyric block to its score section's
   // timing. Off by default (2026-10-12: condition strength 1 with the old
   // soft-by-default ruined lyric adherence) — soft (bias, -4) and hard (mask)
@@ -688,6 +701,7 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
           abc: params.yue2LyricScheduleAbc === true, leadSec: num(params.yue2LyricScheduleLeadSec, 0),
           behind: num(params.yue2LyricScheduleBehind, -1),
           inlineTempo: params.yue2TempoSource === 'score',
+          tempoFrom: typeof params.yue2Cover?.clockScore === 'string' ? params.yue2Cover.clockScore : undefined,
         });
         lyric_schedule = built.wire;
         notes.push(`Lyric schedule: ${scheduleMode}${scheduleMode === 'bias' ? ` ${built.wire.bias}` : ''}, `
@@ -744,6 +758,7 @@ export function mapYue2Params(params: any, pick: Yue2PersistedSelection = yue2Re
     ...(synth_batch_size > 1 ? { synth_batch_size } : {}),
     ...(noise_seed !== undefined ? { noise_seed } : {}),
     ...(abc ? { abc } : {}),
+    ...(plan_follow_tags ? { plan_follow_tags } : {}),
     ...(lyric_schedule ? { lyric_schedule } : {}),
     ...(cfg_scale !== undefined ? { cfg_scale } : {}),
     ...(cfg_lyrics !== undefined ? { cfg_lyrics } : {}),
@@ -847,7 +862,7 @@ export interface Yue2PreparedJob {
  *  render reads them. */
 function yue2JobParams(job: GenerationJob): any {
   const captured = jobCover(job);
-  return captured ? { ...job.params, yue2Abc: captured.abc,
+  return captured ? { ...job.params, yue2Abc: captured.abc, yue2Cover: captured.cover,
     ...(captured.cover.cfgScale !== undefined ? { yue2CfgScale: captured.cover.cfgScale } : {}) } : job.params;
 }
 
@@ -911,6 +926,17 @@ async function prepareYue2Job(job: GenerationJob, attempt?: GenerationAttempt, s
     }
     delete req.semantic_retries;
     log('INFO', `[YuE2] Rendering ${render.codec_ids!.length} kept codec frames from build session ${String(build.session)}`);
+  }
+  // Same music: a Flash song's tokens rendered as they are, under this job's
+  // style and lyrics. The composer samples nothing, so it has no score to plan.
+  // A cover, continuation or build session brings its own source and wins.
+  const flashSong = job.params?.yue2FlashCodes;
+  if (typeof flashSong === 'string' && flashSong && build?.session === undefined && !section && !captured) {
+    req.codec_ids = readFlashCodes(flashSong, job.userId);
+    for (const key of ['abc', 'lyric_schedule', 'semantic_retries', 'songs', 'continue_codec_ids'] as const) delete req[key];
+    req.cot = 'off';
+    req.lm_batch_size = 1;
+    log('INFO', `[YuE2] Rendering ${req.codec_ids.length} Flash codec frames from song ${flashSong}`);
   }
 
   // Follow source: the cover's recording steers the composer too. Not for a
@@ -1793,6 +1819,14 @@ async function finishYue2Job(
       timing.push({ name: 'Align', ms: Math.round(performance.now() - alStart) });
     }
 
+    // Preserve metadata supplied with the request or an approved score.
+    const suppliedScore = p.abcSupplied ? req.abc ?? '' : '';
+    const requestedBpm = Number(job.params.bpm);
+    const bpm = openingScoreBpm(suppliedScore) ??
+      (Number.isFinite(requestedBpm) && requestedBpm > 0 ? requestedBpm : 0);
+    const keyScale = abcKeyString(suppliedScore) ||
+      (typeof job.params.keyScale === 'string' ? job.params.keyScale.trim() : '');
+
     // ── Persist: one song row per track ──
     const songIds: string[] = [];
     for (let i = 0; i < parts.length; i++) {
@@ -1839,7 +1873,7 @@ async function finishYue2Job(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         songId, job.userId, trackTitle, req.lyrics || '', style, req.style,
-        audioUrls[i], duration, 0, '', '',
+        audioUrls[i], duration, bpm, keyScale, '',
         JSON.stringify([]), 'yue2', JSON.stringify(trackParams),
         masteredUrls[i] || '', '', (q => (q?.unmastered || q?.mastered) ? JSON.stringify(q) : '')(ppQualityScores[i]),
         '', 'yue2',

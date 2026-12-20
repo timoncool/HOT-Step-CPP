@@ -30,6 +30,9 @@ import type {
   HeartmulaCheckpointNowRequest, HeartmulaDatasetAssets, HeartmulaPrepareRequest, HeartmulaPreviewListResponse, HeartmulaPreviewRenderRequest,
   HeartmulaStatusResponse, HeartmulaTrainRequest,
 } from '../../../server/src/contracts/heartmulaTraining';
+import type {
+  FlashBatchRecipe, FlashDatasetAssets, FlashReviewRow, FlashLadderPreview, FlashLadderResponse, FlashPrepareRequest, FlashStatusResponse, FlashTrainRequest, FlashTrainStarted,
+} from '../../../server/src/contracts/flashTraining';
 import { byNumber } from '@/utils/sort';
 
 /** `silent` rides here too: a caller that renders the command's failure
@@ -130,6 +133,8 @@ export type TrainingJobKind =
   | 'preprocess' | 'train-lm' | 'train-dit' | 'sa3-train'
   // HeartMuLa backbone LoRA; both GPU-lane and engine-stopping.
   | 'heartmula-prepare' | 'heartmula-train'
+  // Flash LM LoRA (contracts/flashTraining.ts); GPU-lane.
+  | 'flash-prepare' | 'flash-train'
   | 'lm-calibrate' | 'dit-calibrate'
   // MiniMax-Music3. Both GPU-lane and engine-stopping — an MM3 training step
   // peaks at 31.7 GB of a 32 GB card.
@@ -1521,6 +1526,46 @@ export interface TrainingAdapterHit {
   trainedAt: string;          // ISO or ''
 }
 
+// ── Flash LM LoRA (contracts/flashTraining.ts) ────────────────────────────
+// Flash trains on this PC only: the status, ladder and review routes are local,
+// and a job start follows "Train on" like every other target's.
+
+/** Every dataset's Flash runs, newest first: the Review page (a batch spreads runs over datasets). */
+export function getFlashReview(opts?: ReadOptions): Promise<{ rows: FlashReviewRow[] }> {
+  return localRequest('/flash-review', undefined, opts);
+}
+
+export function getFlashStatus(id: string, opts?: ReadOptions): Promise<FlashStatusResponse> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash`, undefined, opts);
+}
+
+export function startFlashPrepare(id: string, opts: FlashPrepareRequest = {}, target?: TrainingTarget): Promise<{ jobId: string }> {
+  return request(`/datasets/${encodeURIComponent(id)}/flash-prepare`, { method: 'POST', ...jsonBody(opts) }, target);
+}
+
+export function startFlashTraining(id: string, opts: FlashTrainRequest, target?: TrainingTarget): Promise<FlashTrainStarted> {
+  return request(`/datasets/${encodeURIComponent(id)}/flash-train`, { method: 'POST', ...jsonBody(opts) }, target);
+}
+
+/** A Flash run's rungs, takes, scores, blind letters and loss: GET /datasets/:id/flash-previews?run=. */
+export function getFlashLadder(id: string, run: string, reqOpts?: ReadOptions): Promise<FlashLadderResponse> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews?run=${encodeURIComponent(run)}`, undefined, reqOpts);
+}
+
+/** One more take of a saved step (0 = the base model). Silent: the ladder shows the error. */
+export function renderFlashLadderTake(id: string, run: string, step: number): Promise<{ previews: FlashLadderPreview[] }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-previews/render`,
+    { method: 'POST', ...jsonBody({ run, step }), timeout: 0, silent: true });
+}
+
+export function deleteFlashRun(id: string, run: string): Promise<{ run: string; unlinked: string[] }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-runs/${encodeURIComponent(run)}`, { method: 'DELETE', silent: true });
+}
+
+export function setFlashReviewComplete(id: string, run: string, complete: boolean): Promise<{ reviewComplete: boolean }> {
+  return localRequest(`/datasets/${encodeURIComponent(id)}/flash-review-complete`, { method: 'POST', ...jsonBody({ run, complete }), silent: true });
+}
+
 /** Per-dataset pipeline progress, read fresh off disk on every request. Both
  *  the ACE fields and the `mm3`/`yue2` blocks are always present on the wire —
  *  the server computes them unconditionally — so DatasetAssetChips.tsx picks
@@ -1530,6 +1575,8 @@ export interface DatasetAssets {
   sa3?: Sa3DatasetAssets;
   /** Verified HeartMuLa prepare cache and published adapter. */
   heartmula?: HeartmulaDatasetAssets;
+  /** Flash LM: prepared tokens and trained runs. */
+  flash?: FlashDatasetAssets;
   labeled: boolean;          // at least one caption — shared across backends
   built: boolean;             // dataset.json written — shared across backends
   tensorVariants: number;     // preprocessed variant dirs
@@ -3254,7 +3301,7 @@ export type Yue2BatchItemStatus = 'pending' | 'running' | 'done' | 'failed' | 'c
 export interface Yue2BatchStageResult { stage: Yue2BatchStage; jobId: string; status: Yue2BatchItemStatus; error: string | null; startedAt: number | null; finishedAt: number | null }
 export interface Yue2BatchItem { datasetId: string; name: string; status: Yue2BatchItemStatus; currentStage: Yue2BatchStage | null; stages: Yue2BatchStageResult[]; error: string | null; refineRun?: string; pickStep?: number }
 export interface Yue2BatchSummary {
-  family?: 'yue2' | 'heartmula' | 'mm3';
+  family?: 'yue2' | 'heartmula' | 'mm3' | 'flash';
   id: string;
   status: 'running' | 'paused' | 'done' | 'failed' | 'cancelled';
   items: Yue2BatchItem[];
@@ -3272,6 +3319,11 @@ export async function startYue2Batch(input: { datasetIds: string[]; lyricTiming:
 /** One MM3 recipe (the mm3-train-lm body, minus per-dataset fields) for every dataset, in turn. */
 export async function startMm3Batch(datasetIds: string[], recipe: Mm3TrainLmRequest, reqOpts?: TrainingTarget, clearCache?: boolean): Promise<Yue2BatchSummary> {
   const data = await request<{ batch: Yue2BatchSummary }>('/mm3-batch', { method: 'POST', ...jsonBody({ datasetIds, recipe, ...(clearCache ? { clearCache } : {}) }) }, reqOpts);
+  return data.batch;
+}
+/** Flash Train multiple: prepare where needed, then train, one recipe for every dataset in turn. */
+export async function startFlashBatch(datasetIds: string[], recipe: FlashBatchRecipe, reqOpts?: TrainingTarget): Promise<Yue2BatchSummary> {
+  const data = await request<{ batch: Yue2BatchSummary }>('/flash-batch', { method: 'POST', ...jsonBody({ datasetIds, recipe }) }, reqOpts);
   return data.batch;
 }
 export async function startHeartmulaBatch(datasetIds: string[], recipe: HeartmulaTrainRequest, reqOpts?: TrainingTarget): Promise<Yue2BatchSummary> {
@@ -3334,6 +3386,11 @@ export async function dispatchYue2Batch(worker: string, input: { datasetIds: str
 export async function dispatchMm3Batch(worker: string, input: { datasetIds: string[]; clearCache?: boolean; recipe: Mm3TrainLmRequest }): Promise<WorkerDispatch> {
   // silent: the store error line under Mm3TrainCard is the sole notifier.
   return (await workersRequest<{ dispatch: WorkerDispatch }>(`/${encodeURIComponent(worker)}/mm3-dispatch`, { method: 'POST', ...jsonBody(input), silent: true })).dispatch;
+}
+/** Push each dataset and queue it on the worker's Flash batch (prepare, then train); the mirror copies each run back. */
+export async function dispatchFlashBatch(worker: string, input: { datasetIds: string[]; recipe: FlashBatchRecipe }): Promise<WorkerDispatch> {
+  // silent: the store error line under FlashTrainCard is the sole notifier.
+  return (await workersRequest<{ dispatch: WorkerDispatch }>(`/${encodeURIComponent(worker)}/flash-dispatch`, { method: 'POST', ...jsonBody(input), silent: true })).dispatch;
 }
 export async function getWorkerDispatch(worker: string, reqOpts?: ReadOptions): Promise<WorkerDispatch | null> {
   return (await workersRequest<{ dispatch: WorkerDispatch | null }>(`/${encodeURIComponent(worker)}/yue2-dispatch`, undefined, reqOpts)).dispatch;
