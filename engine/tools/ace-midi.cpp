@@ -33,6 +33,7 @@
 #include "ggml.h"
 #include "midi-abc.h"
 #include "midi-grid.h"
+#include "midi-time-limit.h"
 #include "safetensors.h"
 #include "chordnet/inference.h"
 #include "train/yue2-aitk-sha256.h"
@@ -1441,6 +1442,7 @@ static TranscribeResult transcribe_wav(MidiModel * m, const float * wav, int n_s
                                        MidiModel * draft = nullptr, int draft_k = 0) {
     TranscribeResult res;
     OpenNoteTracker  tracker;
+    const MidiTimeLimit limit{ n_samples / double(MIDI_SAMPLE_RATE), MIN_NOTE_DUR };
 
     // open (program,pitch) -> (event index, onset) for pairing + note assembly
     std::vector<std::pair<std::pair<int, int>, std::pair<int, double>>> open_ev;
@@ -1455,15 +1457,18 @@ static TranscribeResult transcribe_wav(MidiModel * m, const float * wav, int n_s
                         int    idx   = open_ev[i].second.first;
                         double onset = open_ev[i].second.second;
                         open_ev.erase(open_ev.begin() + (long) i);
-                        res.events.push_back({ false, idx, a.pitch, a.time, a.program });
-                        res.notes.push_back({ false, a.program, onset, a.time, a.pitch });
+                        const double offset = limit.end_time(onset, a.time);
+                        res.events.push_back({ false, idx, a.pitch, offset, a.program });
+                        res.notes.push_back({ false, a.program, onset, offset, a.pitch });
                         if (jsonl) {
-                            printf("{\"type\":\"note_end\",\"index\":%d,\"time\":%.6f}\n", idx, a.time);
+                            printf("{\"type\":\"note_end\",\"index\":%d,\"time\":%.6f}\n", idx, offset);
                             fflush(stdout);
                         }
                         break;
                     }
                 }
+            } else if (!limit.can_start(a.time)) {
+                continue;
             } else if (a.kind == NoteAction::START) {
                 int idx = next_index++;
                 open_ev.push_back({ { a.program, a.pitch }, { idx, a.time } });
@@ -1475,13 +1480,14 @@ static TranscribeResult transcribe_wav(MidiModel * m, const float * wav, int n_s
                 }
             } else {  // DRUM_HIT: instantaneous start/end pair
                 int idx = next_index++;
+                const double offset = limit.end_time(a.time, a.time);
                 res.events.push_back({ true, idx, a.pitch, a.time, DRUM_PROGRAM });
-                res.events.push_back({ false, idx, a.pitch, a.time + MIN_NOTE_DUR, DRUM_PROGRAM });
-                res.notes.push_back({ true, DRUM_PROGRAM, a.time, a.time + MIN_NOTE_DUR, a.pitch });
+                res.events.push_back({ false, idx, a.pitch, offset, DRUM_PROGRAM });
+                res.notes.push_back({ true, DRUM_PROGRAM, a.time, offset, a.pitch });
                 if (jsonl) {
                     printf("{\"type\":\"note_start\",\"index\":%d,\"pitch\":%d,\"time\":%.6f,\"instrument\":\"drums\"}\n",
                            idx, a.pitch, a.time);
-                    printf("{\"type\":\"note_end\",\"index\":%d,\"time\":%.6f}\n", idx, a.time + MIN_NOTE_DUR);
+                    printf("{\"type\":\"note_end\",\"index\":%d,\"time\":%.6f}\n", idx, offset);
                     fflush(stdout);
                 }
             }
