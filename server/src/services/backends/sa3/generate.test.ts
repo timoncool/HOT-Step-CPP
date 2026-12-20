@@ -446,3 +446,9 @@ test('a 404 from /worker-drain keeps the lane held', async () => {
     assert.equal(((await p) as Error).name, 'AbortError');
   });
 });
+
+test('SA3 reports streaming so STORM can render one whole /sa3-synth call per slot', async () => {
+  const { sa3Backend } = await import('./index.js');
+  const caps = await sa3Backend.capabilities();
+  assert.equal(caps.features.streaming, true);
+});

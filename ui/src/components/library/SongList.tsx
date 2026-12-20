@@ -37,10 +37,39 @@ import { formatPercent } from '@/utils/format/format';
 import { writeJson } from '@/utils/storage/storageJson';
 import { plural } from '@/utils/format/plural';
 import { clamp01 } from '@/utils/format/clamp';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
+import { StarRating } from './StarRating';
+import { sortSongs, SORT_KEYS, DEFAULT_SORT, type SortKey, type SortSpec } from './songSort';
 
 /** Grid card size: the minimum card width in px, one saved setting for every song grid. */
 const CARD_SIZE_KEY = 'hs-songGridCardSize';
 const CARD_SIZE = { min: 120, max: 320, default: 150 };
+
+const SORT_LABEL: Record<SortKey, [string, string]> = {
+  name: ['library.sort.name', 'Name'], date: ['library.sort.date', 'Date'],
+  duration: ['library.sort.duration', 'Duration'], rating: ['library.sort.rating', 'Rating'],
+};
+
+function SortControls({ sort, onChange }: { sort: SortSpec; onChange: (s: SortSpec) => void }) {
+  const { t } = useTranslation();
+  const label = (k: SortKey) => t(SORT_LABEL[k][0], SORT_LABEL[k][1]);
+  const keyOptions = SORT_KEYS.map(k => ({ value: k, label: label(k) }));
+  const thenOptions = [{ value: 'none' as const, label: t('library.sort.none', 'No tie-breaker') },
+    ...SORT_KEYS.filter(k => k !== sort.key).map(k => ({ value: k, label: t('library.sort.then', 'then {{key}}', { key: label(k) }) }))];
+  return (
+    <div className="flex items-center gap-1">
+      <StyledSelect size="sm" value={sort.key} options={keyOptions} className="w-28" aria-label={t('library.sort.by', 'Sort by')}
+        onChange={key => onChange({ ...sort, key, then: sort.then === key ? 'none' : sort.then })} />
+      <button
+        onClick={() => onChange({ ...sort, dir: sort.dir === 'asc' ? 'desc' : 'asc' })}
+        className="px-1.5 py-1 rounded-lg text-xs text-zinc-500 hover:text-zinc-300 hover:bg-white/5 border border-zinc-200 dark:border-white/10 transition-colors"
+        title={sort.dir === 'asc' ? t('library.sort.asc', 'Ascending') : t('library.sort.desc', 'Descending')}
+      >{sort.dir === 'asc' ? '↑' : '↓'}</button>
+      <StyledSelect size="sm" value={sort.then} options={thenOptions} className="w-36" aria-label={t('library.sort.thenBy', 'Then sort by')}
+        onChange={then => onChange({ ...sort, then })} />
+    </div>
+  );
+}
 
 function SongParameterBadges({ song }: { song: Song }) {
   const { t } = useTranslation();
@@ -159,7 +188,10 @@ const PaginationControls: React.FC<{
 interface SongListProps {
   songs: Song[];
   currentSongId?: string;
-  onPlay: (song: Song) => void;
+  /** `list` is what the user sees (filtered and sorted): the player queues it, so playback runs track by track. */
+  onPlay: (song: Song, list: Song[]) => void;
+  /** Set or clear (null) a 1-5 star rating. */
+  onRate?: (song: Song, rating: number | null) => void;
   onDelete: (song: Song) => void;
   onBulkDelete?: (ids: string[]) => void;
   /** Open the selected songs in a new Compare session (Library only). */
@@ -190,7 +222,7 @@ interface SongListProps {
 }
 
 export const SongList: React.FC<SongListProps> = ({
-  songs, currentSongId, onPlay, onDelete, onBulkDelete, onCompare, onSelect, onShowDetails, onReuse, onDownload, onRename, onAddToPlaylist, onExportZip,
+  songs, currentSongId, onPlay, onRate, onDelete, onBulkDelete, onCompare, onSelect, onShowDetails, onReuse, onDownload, onRename, onAddToPlaylist, onExportZip,
   onSendToCover, onEditMetadata, showFilters = true, showImport = false,
   viewMode = 'list', title = 'Library',
 }) => {
@@ -233,10 +265,13 @@ export const SongList: React.FC<SongListProps> = ({
   }, [storageKey]);
 
   // Client-side source filtering
+  const [sort, setSort] = usePersistedState<SortSpec>(`hs-songlist-sort-${title}`, DEFAULT_SORT);
   const filteredSongs = useMemo(() => {
-    if (sourceFilter === 'all') return songs;
-    return songs.filter(s => getSongSource(s) === sourceFilter);
-  }, [songs, sourceFilter]);
+    const shown = sourceFilter === 'all' ? songs : songs.filter(s => getSongSource(s) === sourceFilter);
+    // A live render has no date or duration yet; it stays on top, as it is the newest thing here.
+    return [...shown.filter(s => s.streamJobId), ...sortSongs(shown.filter(s => !s.streamJobId), sort)];
+  }, [songs, sourceFilter, sort]);
+  const playFromList = useCallback((song: Song) => onPlay(song, filteredSongs), [onPlay, filteredSongs]);
 
   // Count songs per source for filter badges. Keys are derived from
   // SOURCE_FILTERS so adding a new source can't drift out of sync.
@@ -377,7 +412,7 @@ export const SongList: React.FC<SongListProps> = ({
       } else if (action === 'playFocused') {
         const song = pagedSongs.find(s => s.id === focusedId);
         if (!song) return;
-        onPlay(song);
+        playFromList(song);
       } else if (action === 'deleteSelection') {
         const ids = selectedIds.size > 0 ? Array.from(selectedIds) : (focusedId ? [focusedId] : []);
         if (ids.length === 0 || !onBulkDelete) return;
@@ -395,7 +430,7 @@ export const SongList: React.FC<SongListProps> = ({
     };
     window.addEventListener(HOTKEY_EVENT, onHotkey);
     return () => window.removeEventListener(HOTKEY_EVENT, onHotkey);
-  }, [pagedOrder, pagedSongs, focusedId, selectedIds, selectionMode, onPlay, onBulkDelete, exitSelectionMode]);
+  }, [pagedOrder, pagedSongs, focusedId, selectedIds, selectionMode, playFromList, onBulkDelete, exitSelectionMode]);
 
   const [bulkDownloading, setBulkDownloading] = useState(false);
   const { token } = useAuth();
@@ -474,6 +509,9 @@ export const SongList: React.FC<SongListProps> = ({
               {t('library.import', 'Upload into Library')}
             </button>
           )}
+
+          {/* Sort: primary key + direction, then a tie-breaker */}
+          <SortControls sort={sort} onChange={setSort} />
 
           {/* View mode toggle */}
           <div className="flex items-center rounded-lg border border-zinc-200 dark:border-white/10 overflow-hidden">
@@ -744,7 +782,8 @@ export const SongList: React.FC<SongListProps> = ({
               selectionMode={selectionMode}
               isSelected={selectedIds.has(song.id)}
               onToggleSelect={(e) => toggleSelection(song.id, e)}
-              onPlay={() => onPlay(song)}
+              onPlay={() => playFromList(song)}
+              onRate={onRate ? (r) => onRate(song, r) : undefined}
               onSelect={() => onSelect?.(song)}
               onShowDetails={onShowDetails ? () => onShowDetails(song) : undefined}
               onDelete={() => onDelete(song)}
@@ -773,7 +812,8 @@ export const SongList: React.FC<SongListProps> = ({
               selectionMode={selectionMode}
               isSelected={selectedIds.has(song.id)}
               onToggleSelect={(e) => toggleSelection(song.id, e)}
-              onPlay={() => onPlay(song)}
+              onPlay={() => playFromList(song)}
+              onRate={onRate ? (r) => onRate(song, r) : undefined}
               onSelect={() => onSelect?.(song)}
               onShowDetails={onShowDetails ? () => onShowDetails(song) : undefined}
               onDelete={() => onDelete(song)}
@@ -800,7 +840,8 @@ export const SongList: React.FC<SongListProps> = ({
           selectionMode={selectionMode}
           selectedIds={selectedIds}
           onToggleSelect={toggleSelection}
-          onPlay={onPlay}
+          onPlay={playFromList}
+          onRate={onRate}
           onSelect={onSelect}
           onShowDetails={onShowDetails}
           onDelete={onDelete}
@@ -923,6 +964,7 @@ interface SongItemProps {
   isSelected: boolean;
   onToggleSelect: (e?: React.MouseEvent) => void;
   onPlay: () => void;
+  onRate?: (rating: number | null) => void;
   onSelect?: () => void;
   onShowDetails?: () => void;
   onDelete: () => void;
@@ -970,7 +1012,7 @@ function useStreamingSong(song: Song): { isStreaming: boolean; frac: number; aud
 
 const SongItem: React.FC<SongItemProps> = ({
   song, isActive, isPlaying, selectionMode, isSelected, onToggleSelect,
-  onPlay, onSelect, onShowDetails, onDelete, onReuse, onDownload, onRename, onAddToPlaylist, onSendToCover, onEditMetadata, showSourceBadge,
+  onPlay, onRate, onSelect, onShowDetails, onDelete, onReuse, onDownload, onRename, onAddToPlaylist, onSendToCover, onEditMetadata, showSourceBadge,
   abTrackAId, abTrackBId,
 }) => {
   const { isStreaming, frac: streamFrac, audible: streamAudible } = useStreamingSong(song);
@@ -1142,6 +1184,8 @@ const SongItem: React.FC<SongItemProps> = ({
         <QualityBadge song={song} />
       </div>
 
+      <StarRating rating={song.rating} onRate={onRate} />
+
       {/* Duration */}
       <span className="text-xs text-zinc-500 font-mono flex-shrink-0 w-12 text-right">
         {formatDuration(song.duration)}
@@ -1187,6 +1231,7 @@ interface SongCardProps {
   isSelected: boolean;
   onToggleSelect: (e?: React.MouseEvent) => void;
   onPlay: () => void;
+  onRate?: (rating: number | null) => void;
   onSelect?: () => void;
   onShowDetails?: () => void;
   onDelete: () => void;
@@ -1218,7 +1263,7 @@ const DetailsButton: React.FC<{ onClick: () => void; size: number; className: st
 
 const SongCard: React.FC<SongCardProps> = ({
   song, isActive, isPlaying, selectionMode, isSelected, onToggleSelect,
-  onPlay, onSelect, onShowDetails, onDelete, onReuse, onDownload, onRename, onAddToPlaylist, onSendToCover, onEditMetadata,
+  onPlay, onRate, onSelect, onShowDetails, onDelete, onReuse, onDownload, onRename, onAddToPlaylist, onSendToCover, onEditMetadata,
   abTrackAId: _abTrackAId, abTrackBId: _abTrackBId,
 }) => {
   const { t } = useTranslation();
@@ -1411,6 +1456,7 @@ const SongCard: React.FC<SongCardProps> = ({
               {formatRelativeDay(song.created_at || song.createdAt)}
             </span>
           </div>
+          <StarRating rating={song.rating} onRate={onRate} size={11} />
 
           {!selectionMode && !isStreaming && onShowDetails && (
             <DetailsButton onClick={onShowDetails} size={14}
@@ -1531,6 +1577,7 @@ interface SongTableProps {
   selectedIds: Set<string>;
   onToggleSelect: (id: string, e?: React.MouseEvent) => void;
   onPlay: (song: Song) => void;
+  onRate?: (song: Song, rating: number | null) => void;
   onSelect?: (song: Song) => void;
   /** The i button: open the Song Details panel for this track. */
   onShowDetails?: (song: Song) => void;
@@ -1568,6 +1615,7 @@ const BASE_COLS: ColDef[] = [
   { id: 'key',     label: 'Key',     defaultW: 60,  minW: 40,  align: 'left', resizable: true },
   { id: 'model',   label: 'Model',   defaultW: 110, minW: 60,  align: 'left', resizable: true },
   { id: 'quality', label: 'Quality', defaultW: 70,  minW: 50,  align: 'left', resizable: true },
+  { id: 'rating',  label: 'Rating',  defaultW: 96,  minW: 80,  align: 'left', resizable: true },
   { id: 'time',    label: 'Time',    defaultW: 56,  minW: 44,  align: 'left', resizable: true },
   { id: 'date',    label: 'Date',    defaultW: 80,  minW: 50,  align: 'left', resizable: true },
   // ── Generation data (hidden by default; enable via Columns menu) ──
@@ -1641,7 +1689,7 @@ function baseName(p?: string): string {
 
 const SongTable: React.FC<SongTableProps> = ({
   songs, currentSongId, isPlaying, selectionMode, selectedIds, onToggleSelect,
-  onPlay, onSelect, onShowDetails, onDelete, onReuse, onDownload, onRename, onSendToCover, showSourceBadge,
+  onPlay, onRate, onSelect, onShowDetails, onDelete, onReuse, onDownload, onRename, onSendToCover, showSourceBadge,
   abTrackAId: _abTrackAId, abTrackBId: _abTrackBId, topRight,
 }) => {
   const { t } = useTranslation();
@@ -1845,6 +1893,7 @@ const SongTable: React.FC<SongTableProps> = ({
               key: <span className="text-zinc-500">{keyScale || '—'}</span>,
               model: <span className="text-violet-400/60 truncate block" title={model}>{modelShort || '—'}</span>,
               quality: <QualityBadge song={song} />,
+              rating: <StarRating rating={song.rating} onRate={onRate ? (r) => onRate(song, r) : undefined} size={11} />,
               time: <span className="text-zinc-500 font-mono">{formatDuration(song.duration)}</span>,
               date: <span className="text-zinc-600">{formatRelativeDay(song.created_at || song.createdAt)}</span>,
               // ── Generation data (hidden by default) ──

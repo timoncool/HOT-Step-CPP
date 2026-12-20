@@ -1,4 +1,4 @@
-// flashLadder.test.ts — what deleting a run keeps, and that a late take never brings a deleted run back.
+// flashLadder.test.ts — album presets following the picked rung, what deleting a run keeps, and that a late take never brings a deleted run back.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,8 +35,30 @@ test('deleting a run keeps its scores, and a late take does not recreate the fol
     review.scoreFlashRung(ds, info, { step: 50, likeness: 4, corruption: 2, notes: 'good' });
     review.scoreFlashAlbum(ds, run, { score: 3 });
 
+    // "Use this rung" moves the exported-to album (creating its preset) and any album on an older
+    // rung of this dataset; an album on another dataset's adapter stays.
+    const lireek = await import('../../db/lireekDb.js');
+    const { pointFlashPresetsAt } = await import('./lyricStudioExport.js');
+    const artist = lireek.getOrCreateArtist('Fixture');
+    const [own, linked, other] = ['A', 'B', 'C'].map(n => Number(lireek.saveLyricsSet(Number(artist.id), n, 0, []).id));
+    fs.writeFileSync(train.flashAdapterFile(dir, 100), 'b');
+    lireek.upsertPreset(linked, { adapterPath: 'keep', flashLmAdapterPath: train.flashAdapterFile(dir, 50) });
+    lireek.upsertPreset(other, { flashLmAdapterPath: path.join(root, 'elsewhere.safetensors') });
+    const pick = train.flashAdapterFile(dir, 100);
+    assert.equal(pointFlashPresetsAt({ lyricsSetId: own }, [dir], pick), 2);
+    assert.equal(lireek.getPreset(own)?.flash_lm_adapter_path, pick);
+    assert.equal(lireek.getPreset(linked)?.flash_lm_adapter_path, pick);
+    assert.equal(lireek.getPreset(linked)?.adapter_path, 'keep', 'other columns survive');
+    assert.equal(lireek.getPreset(other)?.flash_lm_adapter_path, path.join(root, 'elsewhere.safetensors'));
+    // A save that does not send the column keeps it.
+    lireek.upsertPreset(own, { adapterPath: 'x' });
+    assert.equal(lireek.getPreset(own)?.flash_lm_adapter_path, pick);
+
     await ladder.deleteFlashRun('ds1', run);
     assert.ok(!fs.existsSync(dir), 'the run folder is gone');
+    assert.equal(lireek.getPreset(own)?.flash_lm_adapter_path, null, 'presets on the deleted run are cleared');
+    assert.equal(lireek.getPreset(linked)?.flash_lm_adapter_path, null);
+    assert.ok(lireek.getPreset(other)?.flash_lm_adapter_path);
     assert.equal(review.listFlashRungScores('ds1', run).length, 1, 'the rung score stays');
     assert.equal(review.listFlashRungScores('ds1', run)[0].likeness, 4);
     assert.equal(review.getFlashAlbumScore(run)?.score, 3, 'the album score stays');

@@ -110,6 +110,11 @@ struct SynthState {
     // region
     int repaint_t0;
     int repaint_t1;
+    // Seam controls, set only when the request carries them. repaint_src
+    // empty = no per-step injection and no blend (hard splice at t0/t1).
+    std::vector<float> repaint_src;      // [T * Oc] source latents padded with silence
+    float              repaint_inj = 0.0f;
+    int                repaint_cf  = 0;  // latent frames each side kept out of the hard splice
 
     // DiT instruction
     std::string instruction_str;  // main DiT instruction (set by orchestrator)

@@ -219,7 +219,7 @@ export const LyricEditorTimeline: React.FC<LyricEditorTimelineProps> = ({
         onPointerCancel={gestures.cancelPan}
         onLostPointerCapture={gestures.cancelPan}
         className="relative flex-1 overflow-auto"
-        title={t('lyrics.editor.panHint', 'Drag the timeline to pan, click to seek')}
+        title={t('lyrics.editor.panHint', 'Scroll or drag the timeline to pan. Click to seek.')}
       >
         {lines.length === 0 ? (
           <div className="p-6 text-center text-xs text-zinc-500">
@@ -379,7 +379,7 @@ export const LyricEditorTimeline: React.FC<LyricEditorTimelineProps> = ({
                         isFocus
                           ? 'z-20 bg-pink-500 text-white ring-2 ring-pink-300'
                           : isSelected
-                            ? 'z-10 bg-pink-500/40 text-white ring-1 ring-pink-400'
+                            ? 'z-10 border border-dashed border-pink-500 bg-pink-500/10 text-pink-800 dark:border-pink-400 dark:text-white'
                             : isBacking
                               ? 'bg-sky-500/15 text-sky-300 hover:bg-sky-500/30'
                               : 'bg-pink-500/15 text-pink-300 hover:bg-pink-500/30'
@@ -501,14 +501,17 @@ export const LyricEditorTimeline: React.FC<LyricEditorTimelineProps> = ({
             <div
               className="pointer-events-none absolute top-0 bottom-0 w-px bg-pink-400"
               style={{ left: currentTime * pxPerSec }}
-            />
+              aria-hidden="true"
+            >
+              <span className="absolute -left-1 top-0 h-1.5 w-[9px] rounded-b-sm bg-pink-400" />
+            </div>
           </div>
         )}
       </div>
 
       <HintButton
         label={t('lyrics.editor.pageBack', 'Page back')}
-        info={t('lyrics.editor.pageBackInfo', 'Scrolls left so the last word on screen becomes the first one, about one window at a time. Drag the timeline for smaller moves.')}
+        info={t('lyrics.editor.pageBackInfo', 'Scrolls left so the last word on screen becomes the first one, about one window at a time. Scroll or drag the timeline for smaller moves.')}
         className={PAN_BTN}
         rootClassName="absolute left-1 top-1/2 z-30 -translate-y-1/2"
         onClick={() => onPage(-1)}

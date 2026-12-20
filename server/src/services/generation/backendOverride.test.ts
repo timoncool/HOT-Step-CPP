@@ -44,5 +44,5 @@ test('without the override, raw.backend stays log-only (upstream behavior)', () 
 
 test('the submittedBackendMismatch log call is still in the route', () => {
   const route = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../../routes/generate.ts'), 'utf8').replace(/\r\n/g, '\n');
-  assert.ok(route.includes("if (envelope.submittedBackendMismatch !== undefined) {\n    console.log(`[Generate] Job ${job.id} submitted for '${envelope.submittedBackendMismatch}' but runs on '${envelope.backendId}'`);"));
+  assert.ok(route.includes("if (envelope.submittedBackendMismatch !== undefined) {\n    leveledConsole.log(`[Generate] Job ${job.id} submitted for '${envelope.submittedBackendMismatch}' but runs on '${envelope.backendId}'`);"));
 });

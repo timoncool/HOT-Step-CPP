@@ -142,12 +142,14 @@ export function FlashLmAdapterDropdown() {
   const backend = useBackendStore(s => s.activeBackendId);
   const { data, error, isPending, refetch } = useQuery(backendModelsOptions(backend));
   const disabled = isPending || !!error;
+  // YuE2 renders the music, so Flash's DiT and its adapter never run.
+  const yue2Renders = useGlobalParamsStore(s => s.backendParams?.flashRenderer === 'yue2');
   return <div className="space-y-4 divide-y divide-zinc-200 dark:divide-white/10 [&>section+section]:pt-4">
     {error && <QueryError error={error} onRetry={() => void refetch()} compact />}
     <FlashAdapterSlot slot="flashLmAdapter" paths={data?.lmAdapters ?? []}
       savedFolder={String(data?.defaults?.flashLmAdapterFolder ?? '')} disabled={disabled} />
-    <FlashAdapterSlot slot="flashDitAdapter" paths={data?.adapters ?? []}
-      savedFolder={String(data?.defaults?.flashDitAdapterFolder ?? '')} disabled={disabled} />
+    {!yue2Renders && <FlashAdapterSlot slot="flashDitAdapter" paths={data?.adapters ?? []}
+      savedFolder={String(data?.defaults?.flashDitAdapterFolder ?? '')} disabled={disabled} />}
   </div>;
 }
 

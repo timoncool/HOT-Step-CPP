@@ -7,6 +7,11 @@ Central configuration hub for the engine, the server, LLM providers, downloads, 
 
 ## Where to find it
 
+For server diagnostics, `HOT_LOG_LEVEL` can be set in `.env` to `debug`,
+`info`, `warn` or `error` before restarting. It filters selected server console
+messages; engine log files and other server sources are unchanged. See
+[Configuration](../../dev/config.md#logging-level).
+
 The "Settings" entry in the sidebar, below Training. The page title shows the app version (`dev` in a source checkout).
 
 A few related controls live outside the Settings page itself, directly in the sidebar or in the right-hand activity column:

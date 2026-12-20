@@ -1,0 +1,32 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import type { AddressInfo } from 'node:net';
+import { config } from '../config.js';
+import { mm3SourceIdentity, writeMm3PlankFromCodes } from '../services/backends/minimax/plank.js';
+import router from './backends.js';
+
+test('matching plank lookup is read-only and matches source bytes', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mm3-lookup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'audio'));
+  t.mock.getter(config.data, 'audioDir', () => path.join(root, 'audio'));
+  const source = path.join(root, 'source.wav');
+  const other = path.join(root, 'other.wav');
+  fs.writeFileSync(source, Buffer.alloc(96)); fs.writeFileSync(other, Buffer.alloc(96, 1));
+  const identity = await mm3SourceIdentity(source);
+  const plank = writeMm3PlankFromCodes(source, 'match', { jobId: 'match', caption: '', lyrics: '', laundered: true, ...identity, launderSteps: 30, launderSeed: 42, launderCaption: 'source' });
+  const app = express(); app.use('/api', router);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/mm3/cover/matching-plank?sourceAudioUrl=`;
+  const lookup = async (file: string) => (await fetch(base + encodeURIComponent(file))).json();
+  assert.deepEqual(await lookup(source), { plank });
+  assert.deepEqual(await lookup(other), { plank: null });
+  assert.equal((await fetch(base)).status, 400);
+  assert.deepEqual(await lookup(source), { plank });
+});

@@ -37,7 +37,37 @@ export interface ProcessResponse { ok: true; skipped?: true; elapsed?: number }
 export interface MonitorStartResponse { ok: true; pid: number | undefined; plugins: number }
 export interface MonitorStopResponse { ok: true; wasRunning: boolean }
 export interface MonitorSwitchResponse { ok: true }
-export interface MonitorStatusResponse { running: boolean; paused: boolean; pid: number | null; position: number; duration: number }
+export type MonitorSource = 'raw' | 'chain';
+
+export interface MonitorAuditionRequest {
+  range?: { start: number; end: number } | null;
+  ab?: MonitorSource;
+  bypass?: { uid: string; bypassed: boolean };
+  wetGainDb?: number;
+}
+
+export interface MonitorStatusResponse {
+  supported: boolean;
+  running: boolean;
+  paused: boolean;
+  pid: number | null;
+  position: number;
+  duration: number;
+  trackUrl: string | null;
+  plugins: { uid: string; name: string; bypassed: boolean }[];
+  loopIn: number | null;
+  loopOut: number | null;
+  ab: MonitorSource;
+  wetGainDb: number;
+  dryDb: number | null;
+  wetDb: number | null;
+  latency: number;
+  savedSeq: number;
+  saveError: string | null;
+}
+
+export interface MonitorAuditionResponse { ok: true }
+export interface MonitorSaveResponse { ok: true; saveSeq: number }
 export interface MonitorSeekResponse { ok: true; position: number }
 export interface MonitorPauseResponse { ok: true }
 export interface MonitorResumeResponse { ok: true }

@@ -151,13 +151,13 @@ stray click away. Either door opens the editor over the app:
 
 - **Transport**, along the bottom, is the player itself: play/pause, seek by 1 s or 0.1 s, speed
   at 0.5x, 0.75x or 1x, volume, and Follow, which keeps the playhead in view while it plays.
-  Follow can be switched off and the choice is remembered. Dragging the timeline while it is on
-  switches Follow off with a toast saying Follow has been disabled, so the pan is never snapped
-  back; the paging arrows do the same.
+  Follow can be switched off and the choice is remembered. Panning with the wheel or
+  by dragging switches Follow off, as do the paging arrows.
 - **The timeline** is one row per lyric line with a chip per word, against a seconds ruler with
   tenths. Drag a chip to move that word: a timestamp follows its leading edge so the exact
-  landing time is visible while you move it. Click a chip to select it. Dragging empty timeline
-  pans the view (it never moves the playhead); a click that does not drag seeks there. The grey
+  landing time is visible while you move it. The focused word is solid and other selected words
+  have a dashed outline. The playhead is a thin line with a cap. Scroll the mouse wheel or drag
+  an empty part of the timeline to pan the view. Click empty space to seek. The grey
   strip above it is the track's waveform, tall enough to place a word against the transient you
   hear rather than by arithmetic. Arrows on the left and right edges page the view by words: back
   scrolls left one window so the first word on screen ends up last, forward scrolls right one

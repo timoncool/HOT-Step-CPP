@@ -1,3 +1,4 @@
+import { leveledConsole } from '../utils/log.js';
 // generate.ts — Generation orchestration route
 //
 // Orchestrates the two-step generation flow:
@@ -16,7 +17,7 @@ import { config } from '../config.js';
 import { getUserId } from './auth.js';
 import { logGeneration, failGenerationLog } from '../services/logger.js';
 import { engineReady, engineBootStatus } from '../engineState.js';
-import { isEngineSuspended, engineCrashSeq } from '../services/aceEngineProcess.js';
+import { isEngineSuspended, engineCrashSeq, enginePausedError } from '../services/aceEngineProcess.js';
 import { pushLog } from './logs.js';
 import { getBackend, getActiveBackendId } from '../services/backends/registry.js';
 import { mm3StreamUrl } from '../services/backends/minimax/client.js';
@@ -70,7 +71,7 @@ registerJobsBusyCheck('generation', jobs);
 let ledgerInstance: GenerationJobLedger | null = null;
 function withLedger(what: string, fn: (ledger: GenerationJobLedger) => void): void {
   try { fn(ledgerInstance ??= new GenerationJobLedger(getDb())); } catch (err) {
-    console.warn(`[Generate] job ledger ${what} failed: ${(err as Error).message}`);
+    leveledConsole.warn(`[Generate] job ledger ${what} failed: ${(err as Error).message}`);
   }
 }
 
@@ -98,7 +99,7 @@ setInterval(() => {
       pruned++;
     }
   }
-  if (pruned > 0) console.log(`[Generate] Pruned ${pruned} terminal job(s) from memory`);
+  if (pruned > 0) leveledConsole.log(`[Generate] Pruned ${pruned} terminal job(s) from memory`);
 }, 10 * 60 * 1000).unref();
 
 // translateParams is now imported from ../services/generation/translateParams.ts
@@ -248,7 +249,7 @@ function queueGeneratedSongMetadata(job: GenerationJob): void {
         fillGeneratedSongMetadata(getDb(), config.data.audioDir, job.userId, songId));
       if (changed) pushLog('[Generate] Measured missing BPM or key');
     }).catch((err: unknown) => {
-      console.warn(`[Generate] Automatic metadata measurement failed for song ${songId}:`, err);
+      leveledConsole.warn(`[Generate] Automatic metadata measurement failed for song ${songId}:`, err);
     });
   }
 }
@@ -257,7 +258,7 @@ function enqueueGeneration(job: GenerationJob): void {
   const family = job.envelope.backendId;
   noteEnqueued(family);
   if (gpuLaneBusy()) {
-    console.log(`[Generate] Job ${job.id} queued (${gpuLaneDepth() + 1} waiting)`);
+    leveledConsole.log(`[Generate] Job ${job.id} queued (${gpuLaneDepth() + 1} waiting)`);
   }
 
   const run = runOnWorkerLane(async (lease) => {
@@ -295,7 +296,7 @@ function enqueueGeneration(job: GenerationJob): void {
         finalizeAttempt(attempt, job, undefined, msg);
 
         if (isRetryable && attemptNumber < retryPolicy.maxAttempts) {
-          console.log(`[Generate] Job ${job.id} failed (attempt ${attemptNumber}), retrying: ${msg}`);
+          leveledConsole.log(`[Generate] Job ${job.id} failed (attempt ${attemptNumber}), retrying: ${msg}`);
           logGeneration(job.id, 'WARNING', `[Retry] Attempt ${attemptNumber} failed: ${msg} — retrying with new seed...`);
 
           // Reset job state for retry
@@ -321,7 +322,7 @@ function enqueueGeneration(job: GenerationJob): void {
           job.status = 'failed';
           job.error = msg;
           job.stage = 'Failed';
-          console.error(`[Generate] Job ${job.id} failed permanently${attemptNumber > 1 ? ` after ${attemptNumber} attempt(s)` : ''}: ${msg}`);
+          leveledConsole.error(`[Generate] Job ${job.id} failed permanently${attemptNumber > 1 ? ` after ${attemptNumber} attempt(s)` : ''}: ${msg}`);
           failGenerationLog(job.id, msg, 'unknown');
           break;
         }
@@ -335,7 +336,7 @@ function enqueueGeneration(job: GenerationJob): void {
     // means the lane never ran the job (no engine worker can take it) or broke.
     // End the job with the error unless a cancel or reset already ended it.
     const msg = err?.message || String(err);
-    console.error(`[Generate] Job ${job.id} lane error:`, msg);
+    leveledConsole.error(`[Generate] Job ${job.id} lane error:`, msg);
     if (isActiveJob(job)) {
       job.status = 'failed';
       job.error = msg;
@@ -367,7 +368,7 @@ function enqueueGeneration(job: GenerationJob): void {
 // `yue2Abc` on an ordinary POST / with the seed pinned.
 router.post('/yue2/plan', async (req, res) => {
   if (isEngineSuspended()) {
-    res.status(503).json({ error: 'Engine is paused for training preprocessing — try again when the job finishes' });
+    res.status(503).json({ error: enginePausedError().message });
     return;
   }
   if (!engineReady) {
@@ -449,7 +450,7 @@ export async function submitGeneration(raw: any, userId: string | null): Promise
   };
 
   if (envelope.submittedBackendMismatch !== undefined) {
-    console.log(`[Generate] Job ${job.id} submitted for '${envelope.submittedBackendMismatch}' but runs on '${envelope.backendId}'`);
+    leveledConsole.log(`[Generate] Job ${job.id} submitted for '${envelope.submittedBackendMismatch}' but runs on '${envelope.backendId}'`);
   }
 
   jobs.set(job.id, job);
@@ -485,7 +486,7 @@ async function prepareGeneration(raw: any, userId: string | null): Promise<Prepa
   // The engine is deliberately stopped while a training preprocess job owns the
   // GPU — say so instead of the generic "not ready" boot message.
   if (isEngineSuspended()) {
-    return { ok: false, status: 503, body: { error: 'Engine is paused for training preprocessing — try again when the job finishes' } };
+    return { ok: false, status: 503, body: { error: enginePausedError().message } };
   }
 
   // Reject requests while engine is still bootstrapping (downloading DLLs, etc.)
@@ -734,7 +735,7 @@ router.get('/mm3/stream/:id', async (req, res) => {
     res.end();
   } catch (err: any) {
     if (err?.name === 'AbortError') { try { res.end(); } catch {} return; }
-    console.warn(`[MM3 Stream] job ${job.id}: ${err?.message ?? err}`);
+    leveledConsole.warn(`[MM3 Stream] job ${job.id}: ${err?.message ?? err}`);
     if (!res.headersSent) res.status(502).json({ error: String(err?.message ?? err) });
     else { try { res.end(); } catch {} }
   } finally {
@@ -835,7 +836,7 @@ router.post('/reset-queue', (_req, res) => {
   // Drain the pending execution queue
   const drained = resetGpuLane();
 
-  console.log(`[Generate] Queue reset: ${cancelled} job(s) cancelled, ${drained} pending drained`);
+  leveledConsole.log(`[Generate] Queue reset: ${cancelled} job(s) cancelled, ${drained} pending drained`);
 
   res.json({
     success: true,
@@ -960,7 +961,7 @@ router.post('/storm/stream', async (req, res) => {
   // every stream instantly. res emits 'close' when the connection terminates.
   res.on('close', () => {
     if (streamRunning.get(streamId) && !res.writableFinished) {
-      console.log(`[STORM ${streamId}] client disconnected — stopping stream`);
+      leveledConsole.log(`[STORM ${streamId}] client disconnected — stopping stream`);
       stopStream(streamId);
     }
   });
@@ -984,7 +985,7 @@ router.post('/storm/stream', async (req, res) => {
   ctrl.drift = resolveStartDrift(ctrl.drift, ctrl.driftPending === true, baseParams.drift, baseSeed);
   ctrl.driftPending = false;
 
-  console.log(`[STORM ${streamId}] stream started (baseSeed=${baseSeed}, backend=${streamBackend})`);
+  leveledConsole.log(`[STORM ${streamId}] stream started (baseSeed=${baseSeed}, backend=${streamBackend})`);
   pushLog(`[STORM ${streamId}] stream started`);
 
   try {
@@ -999,10 +1000,10 @@ router.post('/storm/stream', async (req, res) => {
       // Log one-shot fields before buildSlotRequest reads them (they are
       // cleared below after the helper returns).
       if (ctrl.nextPrompt !== null) {
-        console.log(`[STORM ${streamId}] slot ${slotIdx}: applying queued prompt`);
+        leveledConsole.log(`[STORM ${streamId}] slot ${slotIdx}: applying queued prompt`);
       }
       if (ctrl.nextLyrics !== null) {
-        console.log(`[STORM ${streamId}] slot ${slotIdx}: lyrics applied (one-shot), instrumental off`);
+        leveledConsole.log(`[STORM ${streamId}] slot ${slotIdx}: lyrics applied (one-shot), instrumental off`);
       }
 
       // Build the per-backend wire request via the shared slot helper.
@@ -1062,20 +1063,20 @@ router.post('/storm/stream', async (req, res) => {
             onTimeout: () => streamRunning.set(streamId, false),
             engineCrashSeq,
             timeoutMs: STREAM_SLOT_TIMEOUT_MS,
-            log: msg => console.warn(`[STORM ${streamId}] slot ${slotIdx}: ${msg}`),
+            log: msg => leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: ${msg}`),
           });
         } finally {
           streamAceJob.delete(streamId);
         }
         if (end !== 'done') {
-          console.warn(`[STORM ${streamId}] slot ${slotIdx}: ${end}`);
+          leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: ${end}`);
           return null;
         }
         if (!streamRunning.get(streamId)) return null;
 
         const audioRes = await aceClient.getJobResult(synthJobId);
         if (!audioRes.ok) {
-          console.warn(`[STORM ${streamId}] slot ${slotIdx}: result fetch failed (${audioRes.status})`);
+          leveledConsole.warn(`[STORM ${streamId}] slot ${slotIdx}: result fetch failed (${audioRes.status})`);
           return null;
         }
         const audioBody = Buffer.from(await audioRes.arrayBuffer());
@@ -1100,7 +1101,7 @@ router.post('/storm/stream', async (req, res) => {
       slotIdx++;
     }
   } catch (err) {
-    console.error(`[STORM stream ${streamId}] error:`, err);
+    leveledConsole.error(`[STORM stream ${streamId}] error:`, err);
   } finally {
     stopStream(streamId);
     // Keep a drift that a POST /storm/control set as pending after the stream
@@ -1114,7 +1115,7 @@ router.post('/storm/stream', async (req, res) => {
       fresh.drift = pendingDrift;
       fresh.driftPending = true;
     }
-    console.log(`[STORM ${streamId}] stream ended after ${slotIdx} slot(s)`);
+    leveledConsole.log(`[STORM ${streamId}] stream ended after ${slotIdx} slot(s)`);
     pushLog(`[STORM ${streamId}] stream ended after ${slotIdx} slot(s)`);
     res.end();
   }

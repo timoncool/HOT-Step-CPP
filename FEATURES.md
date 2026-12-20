@@ -167,6 +167,7 @@ Full manual control of caption, lyrics and music parameters. Flash supports opti
 | Generate with AI | A configured LLM writes caption, lyrics, title and metadata from a genre and subject. |
 | Compose Caption | Builds an editable MiniMax-Music3 Structured Caption and keeps the original style description available across engines. |
 | Caption source | On MiniMax-Music3 and YuE2, borrow a training dataset's caption: nearest tempo, a named track, or your own. |
+| Supplied lead sheet | YuE2 tells you when a supplied sheet skips the planner. Clear it from the form or edit the style or lyrics to clear it and the replay noise seed. |
 | Latent import | Continue from a saved `.latent` file, with its embedded metadata. |
 | Backend-aware fields | BPM, duration, key, time signature, vocal gender and language show only where the active backend uses them. |
 | YuE2 lead sheet preview | Review, transpose or align lyrics by section before render, and download the score as `.abc`. |
@@ -216,7 +217,7 @@ AI-assisted lyric writing from a learned style profile, plus caption-based sound
 | Style profiles | An LLM profiles themes, tone and structure; rhyme, meter and vocabulary statistics are computed locally without one. |
 | Lyric generation | Streams new songs from a profile, with an optional subject and count, avoiding subjects, keys and titles used before. |
 | Write Lyrics | Local Ollama writes a complete song from a theme, style, structure or starter lines, without source songs or a learned profile, and saves it under Generated Lyrics. |
-| Refine | An LLM revises lyrics and title, saved as a linked new generation. |
+| Refine | An LLM revises lyrics and title, saved as a linked new generation. Defaults to the first available provider. |
 | Per-backend captions | ACE-Step/YuE2 caption, MiniMax-Music3 Structured Caption and YuE2 planner caption per song. |
 | Caption source picker | Borrow a caption from the album's captioned training tracks. |
 | Generate Audio | Queue a render through the active backend with the album's preset. |

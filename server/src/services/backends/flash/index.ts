@@ -22,7 +22,7 @@ import { samplerPlugins } from '../samplerPlugins.js';
 import { readAdapterTrigger } from '../../adapters/stMetadata.js';
 import { applyTriggers, resolveAdapterTriggers } from '../../generation/triggerWords.js';
 import type {
-  BackendCapabilities, BackendExtensionParam, BackendModelSelection, EngineBackend, GenerationArtifact, GenerationContext,
+  BackendCapabilities, BackendExtensionParam, BackendModels, BackendModelSelection, EngineBackend, GenerationArtifact, GenerationContext,
   GenerationOutcome, ResolvedRequest,
 } from '../types.js';
 
@@ -238,11 +238,19 @@ function knob(input: Readonly<Record<string, unknown>>, key: string): number {
   return value;
 }
 
-// The chosen LM, DiT and decoder files. Empty lets the engine take its default: a Q8_0 LM
-// when one is installed, otherwise the largest file of each kind.
 const SETTING = 'flash_models';
 const ROLES = ['lm', 'dit', 'decoder'] as const;
+type FlashRole = typeof ROLES[number];
+type FlashBuckets = Pick<FlashProps, FlashRole>;
+const preferredFiles = { lm: '', dit: 'flash-dit-bf16.gguf', decoder: 'flash-decoder-f16.gguf' };
 const FOLDER_KEYS = ADAPTER_SLOTS.map(slot => slot.prefix + 'Folder');
+
+export function flashModelDefault(role: FlashRole, selected: string, available: readonly string[]): string {
+  if (available.includes(selected)) return selected;
+  const preferred = preferredFiles[role];
+  return preferred && available.includes(preferred) ? preferred : available[0] ?? '';
+}
+
 function flashSettings(): BackendModelSelection {
   let saved: BackendModelSelection = {};
   try { saved = JSON.parse(getSetting(SETTING, '{}')); } catch { /* use defaults */ }
@@ -335,8 +343,11 @@ export function flashOptions(
   adapters = scanAdapterSlot(ADAPTER_SLOTS[0]),
   ditAdapters = scanAdapterSlot(ADAPTER_SLOTS[1]),
 ): Record<string, unknown> {
+  const renderer = input.flashRenderer ?? 'flash';
+  if (renderer !== 'flash' && renderer !== 'yue2') throw new Error('Flash renderer must be flash or yue2');
   const adapter = input.flashLmAdapter ?? '';
-  const ditAdapter = input.flashDitAdapter ?? '';
+  // YuE2 renders the music, so Flash's DiT never runs: drop its adapter and trigger word.
+  const ditAdapter = renderer === 'yue2' ? '' : input.flashDitAdapter ?? '';
   if (typeof adapter !== 'string' || (adapter && !adapters.includes(adapter))) throw new Error('Flash LM adapter is not installed');
   if (typeof ditAdapter !== 'string' || (ditAdapter && !ditAdapters.includes(ditAdapter))) throw new Error('Flash DiT adapter is not installed');
   const scales = Object.fromEntries(adapterScales.map(({ key, label, max }) => {
@@ -361,8 +372,6 @@ export function flashOptions(
   const plugins = samplerPlugins(input, 'flashFlowShift');
   if (Array.isArray(plugins.plugin_params)) throw new Error('Flash plugin params must be an object');
   const flashCover = flashCoverInput(input.flashCover);
-  const renderer = input.flashRenderer ?? 'flash';
-  if (renderer !== 'flash' && renderer !== 'yue2') throw new Error('Flash renderer must be flash or yue2');
   const options: Record<string, unknown> = {
     flashRenderer: renderer, ...(renderer === 'yue2' ? flashYue2Options(input) : {}),
     ...flashPlanOptions(input),
@@ -412,23 +421,34 @@ function resolveRequest(input: Readonly<Record<string, unknown>>): ResolvedReque
   };
 }
 
-// Read on first use, not at import: test harnesses load this module from a temp root with no registry.
-let scorelessLmCache: Set<string> | undefined;
-function scorelessLms(): Set<string> {
-  if (!scorelessLmCache) {
+// Test harnesses can import this module from a temp root without a registry.
+let flashRegistryCache: Map<string, RegistryFileEntry> | undefined;
+function flashRegistry(): Map<string, RegistryFileEntry> {
+  if (!flashRegistryCache) {
     const files: RegistryFileEntry[] = JSON.parse(fs.readFileSync(flashRegistryPath(), 'utf8')).files;
-    scorelessLmCache = new Set(files
-      .filter(file => file.role === 'flash' && file.variant === 'lm' && file.noScore)
-      .map(file => file.filename));
+    flashRegistryCache = new Map(files.filter(file => file.role === 'flash').map(file => [file.filename, file]));
   }
-  return scorelessLmCache;
+  return flashRegistryCache;
+}
+
+export function flashModelMeta(buckets: FlashBuckets): NonNullable<BackendModels['meta']> {
+  return Object.fromEntries(ROLES.map(role => [role, Object.fromEntries(buckets[role].flatMap(name => {
+    const entry = flashRegistry().get(name);
+    if (entry?.variant !== role) return [];
+    return [[name, {
+      label: entry.displayName.replace(` (${entry.quant})`, ''),
+      quant: entry.quant,
+      bytes: entry.sizeBytes,
+    }]];
+  }))]));
 }
 
 export function flashLmScore(knobs: Readonly<Record<string, unknown>>, selected: string, available: readonly string[]) {
-  const lm = available.includes(selected) ? selected : available[0];
+  const lm = flashModelDefault('lm', selected, available);
   if (!lm) throw new Error('No Flash LM is available on this worker');
   const cover = flashCoverInput(knobs.flashCover);
-  if (scorelessLms().has(lm)) {
+  const entry = flashRegistry().get(lm);
+  if (entry?.variant === 'lm' && entry.noScore) {
     if (cover) throw new Error('Flash Cover needs an ABC-capable LM. Select a standard Flash LM in Models.');
     return { lm, abc: false };
   }
@@ -463,10 +483,8 @@ async function generate(job: GenerationJob, ctx: GenerationContext): Promise<Gen
   const listed = await props();
   if (!listed) throw new Error('Could not resolve Flash models on this worker');
   const { lm, abc, score } = flashLmScore(knobs, ctx.envelope.models.lm ?? '', listed.lm);
-  const [dit, decoder] = (['dit', 'decoder'] as const).map(k => {
-    const name = ctx.envelope.models[k] ?? '';
-    return listed[k].includes(name) ? name : '';
-  });
+  const [dit, decoder] = (['dit', 'decoder'] as const).map(k =>
+    flashModelDefault(k, ctx.envelope.models[k] ?? '', listed[k]));
   // A job queued before these knobs existed lacks them; JSON drops the undefined ones and the
   // engine keeps its defaults.
   const sampling = Object.fromEntries(STAGES.map(([stage, name]) => [stage, Object.fromEntries(
@@ -654,14 +672,11 @@ export const flashBackend: EngineBackend = {
   async models() {
     const model = await props();
     const buckets = { lm: model?.lm ?? [], dit: model?.dit ?? [], decoder: model?.decoder ?? [] };
-    // The engine lists its default first (a Q8_0 LM if installed, else the largest file) and
-    // renders with it when nothing is chosen.
     const saved = flashSettings();
-    const defaults = Object.fromEntries(Object.entries(buckets).map(([key, names]) =>
-      [key, names.includes(saved[key]) ? saved[key] : names[0] ?? '']));
+    const defaults = Object.fromEntries(ROLES.map(key => [key, flashModelDefault(key, saved[key], buckets[key])]));
     for (const key of FOLDER_KEYS) defaults[key] = saved[key];
     return {
-      buckets, defaults,
+      buckets, defaults, meta: flashModelMeta(buckets),
       lmAdapters: scanAdapterSlot(ADAPTER_SLOTS[0], defaults.flashLmAdapterFolder),
       adapters: scanAdapterSlot(ADAPTER_SLOTS[1], defaults.flashDitAdapterFolder),
     };

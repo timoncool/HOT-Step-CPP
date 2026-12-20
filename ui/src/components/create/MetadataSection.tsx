@@ -54,6 +54,8 @@ interface MetadataSectionProps {
   onVocalLanguageChange: (v: string) => void;
   vocalGender: string;
   onVocalGenderChange: (v: string) => void;
+  /** MM3 with the caption composer available: the only case the field has an effect (its Vocal Details line). */
+  vocalGenderAvailable: boolean;
 }
 
 // Every cell is a 24px label row over a 34px control row (a small select's
@@ -65,7 +67,7 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
   timeSignature: sharedMetre, onTimeSignatureChange: onSharedMetreChange,
   duration, onDurationChange,
   vocalLanguage: sharedLanguage, onVocalLanguageChange: onSharedLanguageChange,
-  vocalGender, onVocalGenderChange,
+  vocalGender, onVocalGenderChange, vocalGenderAvailable,
 }) => {
   const { t } = useTranslation();
   const { capabilities } = useCapabilities();
@@ -227,9 +229,8 @@ export const MetadataSection: React.FC<MetadataSectionProps> = ({
           </div>
         )}
 
-        {/* Vocal Gender — written into the caption's Vocal Details in MM3 mode,
-            and nowhere at all on YuE2 */}
-        {capabilities?.core.vocals !== false && !tagsMode && (capabilities?.core.languageMeans !== 'lyrics' || mm3Mode) && (
+        {/* Vocal Gender — only MM3 consumes it, via the composed caption's Vocal Details line */}
+        {vocalGenderAvailable && capabilities?.core.vocals !== false && !tagsMode && (
         <div>
           <ParamLabel
             label={t('metadataSection.vocalGender')}

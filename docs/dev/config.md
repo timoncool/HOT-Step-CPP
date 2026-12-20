@@ -5,6 +5,15 @@ The Node server reads its configuration from environment variables, almost all o
 what it changes. None of them are required: with no `.env` the app finds the engine, the
 models and its data folder on its own.
 
+## Logging level
+
+The optional `HOT_LOG_LEVEL` environment variable filters console output from the
+server entry point, generation route, engine supervisor and model downloader.
+Values are `debug`, `info`, `warn` and `error`; the default is `info`, which
+preserves the usual output. `HOT_DEBUG=1` selects `debug` when `HOT_LOG_LEVEL`
+is unset or invalid. Other server log sources and engine log files are not
+filtered. Set it in the environment or `.env` and restart the server.
+
 ## Settings backups
 
 Settings can export application settings and Lyric Studio records as versioned JSON. Import replaces those records in one database transaction after confirmation. It does not change `.env` or machine-specific environment settings. See [Settings and Lyric Studio backup](../user/settings-backup.md).

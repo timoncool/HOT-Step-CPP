@@ -480,7 +480,14 @@ export function mapMinimaxParams(params: any): MinimaxParamMapping {
   // planner to seed 0.
   const arSeedRaw = String(params.mm3ArSeed ?? '').trim();
   const arSeedNum = arSeedRaw === '' ? NaN : Number(arSeedRaw);
-  const arSeed: number = Number.isFinite(arSeedNum) && arSeedNum >= 0 ? Math.round(arSeedNum) : -1;
+  // Above 2^53 a JS number no longer holds the integer, and the engine reads
+  // ar_seed through a double into int64 (1e21 came back as seed 0), so such a
+  // value is dropped with a note rather than sent.
+  const arSeedOk = Number.isFinite(arSeedNum) && arSeedNum >= 0 && Number.isSafeInteger(Math.round(arSeedNum));
+  const arSeed: number = arSeedOk ? Math.round(arSeedNum) : -1;
+  if (arSeedRaw !== '' && !arSeedOk) {
+    notes.push(`AR seed "${arSeedRaw}" is not a whole number from 0 to ${Number.MAX_SAFE_INTEGER}; the planner follows the seed instead.`);
+  }
 
   // The one combination that cannot work, called out rather than left to look
   // like a dead toggle: a fresh random seed each render means a fresh plan each
@@ -1094,6 +1101,91 @@ export function minimaxStageText(d: Mm3JobDetail, elapsedSec: number): { stage: 
 
 // ── The run ──────────────────────────────────────────────────────────────────
 
+/** Why an adapter render must not run on this LM, or null when it is safe.
+ *
+ *  The MM3 adapter-apply path is defective on an f16 base (it renders
+ *  garbled audio). `selected` is the quant the engine resolved, so an empty
+ *  one means the loaded file matched no known variant: unknown, not f16, so
+ *  it is let through, as is bf16, which has no garble on record. Refuse the
+ *  render with an actionable message instead of silently changing the user's
+ *  global model selection or producing a bad song. Exported for the unit test. */
+export function mm3AdapterLmProblem(lmSelected: string | null | undefined, hasAdapter: boolean): string | null {
+  if (!hasAdapter) return null;
+  const lm = (lmSelected ?? '').trim();
+  if (lm.toLowerCase() !== 'f16') return null;
+  return `MiniMax-Music3 adapters need the q8_0 LM base; the engine is set to ${lm}, `
+    + 'and an adapter on f16 renders garbled. Set the LM quant to q8_0 and try again.';
+}
+
+/** The guard on a /mm3/props read from the job's own worker. A stale read is
+ *  `mm3Props()`'s process-wide last-known-good copy, which can belong to
+ *  another worker or an older selection, so it proves nothing either way: the
+ *  render is refused rather than risk a garbled song. A fresh read without
+ *  `variants` is an older engine and is let through. Exported for the unit test. */
+export function mm3AdapterPropsProblem(r: {
+  props: { variants?: { lm?: { selected?: string } } } | null;
+  stale: boolean;
+  error?: string;
+}): string | null {
+  if (r.stale) {
+    return `Could not read the MiniMax-Music3 LM quant from the engine (${r.error || 'no answer'}). `
+      + 'An LM adapter needs the q8_0 LM, so the render was not started. Try again.';
+  }
+  const selected = r.props?.variants?.lm?.selected;
+  return selected === undefined ? null : mm3AdapterLmProblem(selected, true);
+}
+
+/** The planner seed for one take's log line. Never throws: it runs after the
+ *  audio is saved and before the song row is written. Order: the engine's
+ *  per-take seed, the engine's resolved ar_seed_str plus the take index, the
+ *  request's ar_seed when it is a safe integer, else the render seed (ar_seed
+ *  not split). Anything else (a non-integer request, an older engine) logs
+ *  "unknown" rather than a guess. Exported for the unit test. */
+export function mm3PlannerSeed(takeSeedStr: unknown, arSeedStr: string | undefined, reqArSeed: number | undefined,
+                               seedStr: string | undefined, takeIdx: number): string {
+  if (typeof takeSeedStr === 'string' && /^\d+$/.test(takeSeedStr)) return takeSeedStr;
+  const plus = (s: string | undefined) => (s && /^\d+$/.test(s) ? (BigInt(s) + BigInt(takeIdx)).toString() : null);
+  return plus(arSeedStr)
+    ?? (reqArSeed === undefined ? plus(seedStr)
+      : Number.isSafeInteger(reqArSeed) && reqArSeed >= 0 ? plus(String(reqArSeed)) : null)
+    ?? 'unknown';
+}
+
+/** One structured line per rendered take: enough to see why a take ended or
+ *  capped and what it ran under, without re-reading the engine log (T10).
+ *  Exported for the unit test. */
+export function mm3TakeLogLine(o: {
+  take: number;
+  takes: number;
+  /** The seed saved with the song. */
+  seed: string;
+  /** The seed the AR planner ran with (differs when ar_seed is split off). */
+  plannerSeed: string;
+  frames: number;
+  durationS: number;
+  eos: boolean;
+  capped: boolean;
+  round: number;
+  rescued: boolean;
+  handoffCueS?: number;
+  handoffEosS?: number;
+  adapterPath?: string;
+  adapterMode?: string;
+  adapterScale?: number;
+  adapterPlan?: number;
+}): string {
+  const stop = o.eos ? 'ended=eos' : o.capped ? 'ended=capped' : 'ended=no-eos';
+  const rescued = o.rescued
+    ? ` rescued=yes cue=${Number(o.handoffCueS ?? 0).toFixed(1)}s handoff_eos=${Number(o.handoffEosS ?? 0).toFixed(1)}s`
+    : ' rescued=no';
+  const adapter = o.adapterPath
+    ? `adapter=${o.adapterPath} mode=${o.adapterMode ?? 'runtime'} scale=${Number(o.adapterScale ?? 1).toFixed(2)}`
+      + ` plan=${Number(o.adapterPlan ?? 1).toFixed(2)}`
+    : 'adapter=base';
+  return `[MM3] Take ${o.take}/${o.takes}: seed=${o.seed} planner_seed=${o.plannerSeed} frames=${o.frames} duration=${o.durationS}s`
+    + ` ${stop} round=${o.round}${rescued} ${adapter}`;
+}
+
 export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGenerationDeps): Promise<void> {
   const pipelineStart = performance.now();
   const timing: StageTiming[] = [];
@@ -1103,6 +1195,15 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
   if (job.status === 'cancelled') return;
 
   const { req, notes, autoDuration } = mapMinimaxParams(job.params);
+
+  // Adapter renders are refused on f16 before any GPU work. This runs in the
+  // job's worker scope, so mm3Props() asks that worker; only a fresh answer
+  // counts (see mm3AdapterPropsProblem). The job holds the lane, so the engine
+  // is not mid-render and the longer timeout is only for a slow answer.
+  if (req.lm_adapter) {
+    const problem = mm3AdapterPropsProblem(await mm3Props(15_000));
+    if (problem) throw new Error(problem);
+  }
 
   startGenerationLog(job.id, 'mm3-text2music');
   logGenerationParams(job.id, req as unknown as Record<string, unknown>);
@@ -1578,6 +1679,34 @@ export async function runMinimaxGeneration(job: GenerationJob, deps: MinimaxGene
       const duration = measured > 0
         ? Math.round(measured)
         : Math.round(finalDetail?.result?.duration_sec || (autoDuration ? 0 : sub.duration) || 0);
+      const td: any = takeDetail[takeIdx] ?? {};
+      const takeFrames = Number(td.frames ?? finalDetail?.result?.frames ?? 0);
+      const takeEos = td.eos === true || (td.eos === undefined && finalDetail?.result?.eos === true);
+      const wire = req as typeof req & {
+        lm_adapter_mode?: string; lm_adapter_scale?: number; lm_adapter_scale_attn?: number;
+        lm_adapter_scale_mlp?: number; lm_adapter_plan?: number;
+      };
+      // The planner seed: take_detail carries the engine's own (mm3-job.h);
+      // without it, ar_seed when it was split off, else the render seed.
+      const plannerSeed = mm3PlannerSeed(td.seed_str, sub.ar_seed_str, req.ar_seed, sub.seed_str, takeIdx);
+      log('INFO', mm3TakeLogLine({
+        take: takeIdx + 1,
+        takes: nTakes,
+        seed: takeSeed,
+        plannerSeed,
+        frames: takeFrames,
+        durationS: duration,
+        eos: takeEos,
+        capped: !takeEos && takeFrames > 0 && takeFrames >= sub.max_frames,
+        round: Number(td.round ?? 0),
+        rescued: td.rescued === true,
+        handoffCueS: td.handoff_cue_s,
+        handoffEosS: td.handoff_eos_s,
+        adapterPath: req.lm_adapter ? path.basename(req.lm_adapter) : undefined,
+        adapterMode: wire.lm_adapter_mode,
+        adapterScale: wire.lm_adapter_scale,
+        adapterPlan: wire.lm_adapter_plan,
+      }));
 
       log('INFO', `[MM3] Saved ${filename} (${(audioBuffer.length / 1024).toFixed(0)} KB, ${duration}s)`);
       timing.push({ name: 'Save', ms: Math.round(performance.now() - saveStart) });

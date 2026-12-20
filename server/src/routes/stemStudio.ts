@@ -13,6 +13,7 @@ import fs from 'fs';
 import { randomUUID } from 'crypto';
 import archiver from 'archiver';
 import { aceClient, type AceRequest } from '../services/aceClient.js';
+import { enginePausedError, isEngineSuspended } from '../services/aceEngineProcess.js';
 import { ensureEngineFormat } from '../services/audioConvert.js';
 import { config } from '../config.js';
 import { startGenerationLog, logGeneration, logGenerationParams, finishGenerationLog, failGenerationLog } from '../services/logger.js';
@@ -21,6 +22,11 @@ import { registerJobsBusyCheck, trackBusy } from '../dataroot/pointer.js';
 
 const router = Router();
 const ACE_URL = config.aceServer.url;
+
+export async function stemEngineFetch(url: string, init?: RequestInit): Promise<globalThis.Response> {
+  try { return await fetch(url, init); }
+  catch (err) { if (isEngineSuspended()) throw enginePausedError(); throw err; }
+}
 
 // ── Constants ────────────────────────────────────────────────────────────
 
@@ -140,7 +146,7 @@ async function runSupersep(job: StemJob): Promise<void> {
     // 2. Send to ace-server SuperSep
     job.status = 'separating';
     job.sepMessage = 'Starting separation...';
-    const sepRes = await fetch(`${ACE_URL}/supersep/separate?level=${level}`, {
+    const sepRes = await stemEngineFetch(`${ACE_URL}/supersep/separate?level=${level}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: srcAudioBuf,
@@ -159,7 +165,7 @@ async function runSupersep(job: StemJob): Promise<void> {
     for (let i = 0; i < MAX_POLLS; i++) {
       if ((job.status as string) === 'cancelled') return;
 
-      const progRes = await fetch(`${ACE_URL}/supersep/progress?id=${aceJobId}`);
+      const progRes = await stemEngineFetch(`${ACE_URL}/supersep/progress?id=${aceJobId}`);
       const progData = await progRes.json() as { status: string; progress: number; message: string; error?: string };
 
       job.sepProgress = progData.progress;
@@ -173,7 +179,7 @@ async function runSupersep(job: StemJob): Promise<void> {
     }
 
     // 4. Fetch stem list
-    const resultRes = await fetch(`${ACE_URL}/supersep/result?id=${aceJobId}`);
+    const resultRes = await stemEngineFetch(`${ACE_URL}/supersep/result?id=${aceJobId}`);
     if (!resultRes.ok) throw new Error('Failed to fetch SuperSep result');
     const resultData = await resultRes.json() as { stems: Array<{ name: string; category: string; index: number; stage?: number; hidden?: boolean }> };
     const stemList = resultData.stems;
@@ -195,7 +201,7 @@ async function runSupersep(job: StemJob): Promise<void> {
       job.savingCurrent = i + 1;
       job.currentTrackName = stem.name;
 
-      const stemRes = await fetch(`${ACE_URL}/supersep/serve?id=${aceJobId}&stem=${stem.index}`);
+      const stemRes = await stemEngineFetch(`${ACE_URL}/supersep/serve?id=${aceJobId}&stem=${stem.index}`);
       if (!stemRes.ok) {
         console.warn(`[StemStudio] Failed to fetch stem ${stem.index} (${stem.name}), skipping`);
         continue;

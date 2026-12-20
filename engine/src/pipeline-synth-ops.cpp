@@ -926,6 +926,23 @@ int ops_build_context(const AceSynth * ctx, const AceRequest * reqs, int batch_n
         for (int b = 0; b < batch_n; b++) {
             memcpy(s.context.data() + b * s.T * s.ctx_ch, context_single.data(), s.T * s.ctx_ch * sizeof(float));
         }
+        // Seam controls (opt-in): the sampler re-injects the noised source
+        // outside the region for the first injection_ratio of steps, then
+        // blends crossfade_frames each side of it. Unset keeps the hard splice.
+        const bool seam = s.rr.repaint_injection_ratio >= 0.0f || s.rr.repaint_crossfade_frames >= 0;
+        if ((s.is_repaint || s.is_lego_region) && seam) {
+            s.repaint_inj = s.rr.repaint_injection_ratio < 0.0f ? 0.0f
+                            : (s.rr.repaint_injection_ratio > 1.0f ? 1.0f : s.rr.repaint_injection_ratio);
+            s.repaint_cf  = s.rr.repaint_crossfade_frames > 0 ? s.rr.repaint_crossfade_frames : 0;
+            s.repaint_src.resize((size_t) s.T * s.Oc);
+            for (int t = 0; t < s.T; t++) {
+                const float * src = (t < s.T_cover) ? s.cover_latents.data() + (size_t) t * s.Oc
+                                                    : ctx->meta->silence_full.data() + (size_t) t * s.Oc;
+                memcpy(s.repaint_src.data() + (size_t) t * s.Oc, src, s.Oc * sizeof(float));
+            }
+            fprintf(stderr, "[Build-Context] Repaint seam: injection=%.2f, crossfade=%d frames\n", s.repaint_inj,
+                    s.repaint_cf);
+        }
     } else {
         // Per-batch context from audio_codes or silence (text2music).
         // use_source_context with neither cover nor codes is an invalid state:
@@ -1477,6 +1494,12 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
             }
         }
 
+        // The TRT sampler has no repaint injection/blend: keep the hard splice.
+        if (!s.repaint_src.empty()) {
+            fprintf(stderr, "[DiT-Generate] TRT: repaint seam controls not supported, using hard splice\n");
+            s.repaint_src.clear();
+            s.repaint_cf = 0;
+        }
         s.timer.reset();
         int dit_rc = dit_trt_generate(
             &s_trt, s.noise.data(), s.context.data(), s.enc_hidden.data(), s.enc_S, s.T, batch_n, s.num_steps,
@@ -1616,8 +1639,8 @@ int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*c
             s.per_enc_S.data(), s.enc_hidden_nc.empty() ? nullptr : s.enc_hidden_nc.data(),
             s.per_enc_S_nc_final.empty() ? nullptr : s.per_enc_S_nc_final.data(), /*use_sde=*/false, s.seeds.data(),
             ubc,
-            /*repaint_src=*/nullptr, /*repaint_t0=*/0, /*repaint_t1=*/0,
-            /*repaint_injection_ratio=*/0.5f, /*repaint_crossfade_frames=*/0,
+            s.repaint_src.empty() ? nullptr : s.repaint_src.data(), s.repaint_t0, s.repaint_t1, s.repaint_inj,
+            s.repaint_cf,
             /*neg_enc_data=*/s.neg_pooled.empty() ? nullptr : s.neg_pooled.data(),
             /*neg_enc_seq=*/s.neg_enc_seq.empty() ? nullptr : s.neg_enc_seq.data(),
             /*neg_enc_seq_S=*/s.neg_enc_S, s.rr.cfg_interval_start, s.rr.cfg_interval_end);
@@ -1755,7 +1778,7 @@ int ops_vae_decode(const AceSynth * ctx,
         for (int b = 0; b < batch_n; b++) {
             float * dst = s.output.data() + (size_t) b * s.Oc * s.T;
             for (int t = 0; t < copy_T; t++) {
-                if (t < s.repaint_t0 || t >= s.repaint_t1) {
+                if (t < s.repaint_t0 - s.repaint_cf || t >= s.repaint_t1 + s.repaint_cf) {
                     memcpy(dst + (size_t) t * 64, s.cover_latents.data() + (size_t) t * 64, 64 * sizeof(float));
                 }
             }
@@ -1823,8 +1846,10 @@ int ops_vae_decode(const AceSynth * ctx,
         // already the cleanest output we can produce).
         if (have_region && !s.padded_src.empty()) {
             int       T_src   = (int) (s.padded_src.size() / 2);
-            const int start_s = (int) ((size_t) s.repaint_t0 * 1920);
-            const int end_s   = (int) ((size_t) s.repaint_t1 * 1920);
+            // The crossfade band was blended in latent space: keep its decode.
+            const int t0_keep = s.repaint_t0 - s.repaint_cf > 0 ? s.repaint_t0 - s.repaint_cf : 0;
+            const int start_s = (int) ((size_t) t0_keep * 1920);
+            const int end_s   = (int) ((size_t) (s.repaint_t1 + s.repaint_cf) * 1920);
             const int T_clip  = T_audio < T_src ? T_audio : T_src;
             for (int ch = 0; ch < 2; ch++) {
                 float * pred = out[b].samples + (size_t) ch * T_audio;
@@ -1880,7 +1905,7 @@ int ops_vae_decode_postprocess(const AceSynth * ctx,
         for (int b = 0; b < batch_n; b++) {
             float * dst = s.output.data() + (size_t) b * s.Oc * s.T;
             for (int t = 0; t < copy_T; t++) {
-                if (t < s.repaint_t0 || t >= s.repaint_t1) {
+                if (t < s.repaint_t0 - s.repaint_cf || t >= s.repaint_t1 + s.repaint_cf) {
                     memcpy(dst + (size_t) t * 64, s.cover_latents.data() + (size_t) t * 64, 64 * sizeof(float));
                 }
             }
@@ -1970,8 +1995,10 @@ int ops_vae_decode_postprocess(const AceSynth * ctx,
         // Waveform hard splice for repaint/lego (audio path only)
         if (have_region && !s.padded_src.empty()) {
             int       T_src   = (int) (s.padded_src.size() / 2);
-            const int start_s = (int) ((size_t) s.repaint_t0 * 1920);
-            const int end_s   = (int) ((size_t) s.repaint_t1 * 1920);
+            // The crossfade band was blended in latent space: keep its decode.
+            const int t0_keep = s.repaint_t0 - s.repaint_cf > 0 ? s.repaint_t0 - s.repaint_cf : 0;
+            const int start_s = (int) ((size_t) t0_keep * 1920);
+            const int end_s   = (int) ((size_t) (s.repaint_t1 + s.repaint_cf) * 1920);
             const int T_clip  = T_audio < T_src ? T_audio : T_src;
             for (int ch = 0; ch < 2; ch++) {
                 float * pred = out[b].samples + (size_t) ch * T_audio;

@@ -498,6 +498,11 @@ export function initDb(): void {
       alter: `ALTER TABLE songs ADD COLUMN backend TEXT DEFAULT 'ace'`,
     },
     {
+      // Star rating 1-5 (#470). NULL = unrated; existing rows are left alone.
+      check: `SELECT COUNT(*) as c FROM pragma_table_info('songs') WHERE name='rating'`,
+      alter: `ALTER TABLE songs ADD COLUMN rating INTEGER`,
+    },
+    {
       // Optimistic revision for Song Builder projects: every project edit and
       // late render result goes through bumpRevision (services/workflows/revisions.ts).
       check: `SELECT COUNT(*) as c FROM pragma_table_info('builder_projects') WHERE name='revision'`,
@@ -551,9 +556,29 @@ export function initDb(): void {
     // a preset. Absolute paths, matching what the YuE2 catalogue reports.
     "ALTER TABLE album_presets ADD COLUMN yue2_ar_adapter_path TEXT",
     "ALTER TABLE album_presets ADD COLUMN yue2_nar_adapter_path TEXT",
+    // Flash LM adapter per album: the absolute weights file the flashLmAdapter
+    // request param carries. LM only; the Flash DiT adapter has no preset slot.
+    "ALTER TABLE album_presets ADD COLUMN flash_lm_adapter_path TEXT",
   ];
   for (const sql of lireekMigrations) {
     try { db.exec(sql); } catch { /* column already exists */ }
+  }
+  // Once: Flash rungs picked before presets had the column fill their album's empty slot.
+  if (!db.prepare("SELECT 1 FROM settings WHERE key = 'flash_presets_backfilled'").get()) {
+    db.transaction(() => {
+      let links: Record<string, string> = {};
+      try { links = JSON.parse((db.prepare("SELECT value FROM settings WHERE key = 'flash_lm_linked'").get() as { value?: string } | undefined)?.value ?? '{}'); } catch { /* none */ }
+      for (const [datasetId, ref] of Object.entries(links)) {
+        const ls = (db.prepare('SELECT ds.lyrics_set_id AS id FROM training_datasets ds JOIN lyrics_sets ls ON ls.id = ds.lyrics_set_id WHERE ds.id = ?')
+          .get(datasetId) as { id: number } | undefined)?.id;
+        if (!ls || typeof ref !== 'string' || !ref) continue;
+        const hit = db.prepare('UPDATE album_presets SET flash_lm_adapter_path = ? WHERE lyrics_set_id = ? AND flash_lm_adapter_path IS NULL').run(ref, ls);
+        if (!hit.changes && !db.prepare('SELECT 1 FROM album_presets WHERE lyrics_set_id = ?').get(ls)) {
+          db.prepare('INSERT INTO album_presets (lyrics_set_id, flash_lm_adapter_path) VALUES (?, ?)').run(ls, ref);
+        }
+      }
+      db.prepare("INSERT INTO settings (key, value) VALUES ('flash_presets_backfilled', '1')").run();
+    })();
   }
 
   // ── "These lyrics have been generated" marker ─────────────────────────────

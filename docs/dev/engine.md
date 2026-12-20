@@ -500,8 +500,8 @@ All targets are defined in `engine/CMakeLists.txt`.
 | `neural-codec` | `tools/neural-codec.cpp` | ACE-Step VAE encode and decode, with optional Q8/Q4 latent compression |
 | `mp3-codec` | `tools/mp3-codec.cpp` | Standalone MP3 encoder and decoder |
 | `quantize` | `tools/quantize.cpp` | GGUF requantizer for ACE-Step, MM3, YuE2, SheetSage2 and SA3 DiT files, with optional `--imatrix` |
-| `mastering` | `tools/mastering.cpp` | Reference-based mastering (the matchering algorithm) |
-| `vst-host` | `tools/vst-host.cpp` | VST3 host: `--list-modules`, `--scan [--plugin <module>]` (the server scans each module in its own process, so one crashing plugin fails alone), `--gui` (Windows: Win32 window; macOS: an NSWindow from `tools/vst-host-gui-mac.mm`), `--process`, `--process-chain`, `--monitor`. Each plugin gets a 10 s warm-up pre-roll of the track's opening, fed time-reversed so plugin buffers hold the song's own start when the real pass begins. `--monitor` (Windows, WASAPI) plays a track through the chain live, driven by a control file the server rewrites atomically with an increasing `seq`; see the note below |
+| `mastering` | `tools/mastering.cpp` | Reference-based mastering, an independent implementation of matchering 2.0 (`src/mastering.h`). On the same 44.1 kHz input it matches matchering 2.0.6 to float32 rounding (about -128 dBFS). Two deliberate differences: it works at the target's own rate instead of resampling to 44.1 kHz, and after the matchering limiter it applies a second peak limiter at `--ceiling` (default -0.3 dBFS; `--no-limiter` turns it off) |
+| `vst-host` | `tools/vst-host.cpp` | VST3 host: `--list-modules`, `--scan [--plugin <module>]` (the server scans each module in its own process, so one crashing plugin fails alone), `--gui` (Windows: Win32 window; macOS: an NSWindow from `tools/vst-host-gui-mac.mm`), `--process`, `--process-chain`, `--monitor`. Each plugin gets a 10 s warm-up pre-roll of the track's opening, fed time-reversed so plugin buffers hold the song's own start when the real pass begins. `--monitor` (Windows: WASAPI; macOS: CoreAudio) plays a track through the chain live, driven by a control file the server rewrites atomically with an increasing `seq`; see the note below |
 | `yue2-probe` | `tools/yue2-probe.cpp` | YuE2 bring-up and parity CLI (`--info`, `--load`, `--tokenize`, `--ar-parity` and more) |
 | `heartmula-generate` | `tools/heartmula-generate.cpp` | HeartMuLa text-to-music CLI using the same pipeline as `/heartmula/synth`, with seed, cancellation and audio checks |
 | `mulacover-check` | `tools/mulacover-check.cpp` | MuLaCover port checks: Qwen style vector against capture-layout fixtures, the converted pair through discovery and load, refusals of bad cover tensors, and conditioning, GACA and prefill/decode parity against the 2c captures ([MuLaCover](#mulacover-cover-model)) |
@@ -532,20 +532,76 @@ same 1e-4 tolerance as CPU. The timing and check modes (`--bench`, `--bench-lm`,
 question), or Metal with `--backend metal` for the Metal FA-train checks, and reject any other
 `--backend` rather than silently ignoring it.
 
-`vst-host --monitor` first asks WASAPI's shared mode to take the track's own rate. If the
+On Windows, `vst-host --monitor` first asks WASAPI's shared mode to take the track's own rate. If the
 device refuses, it renders at the device rate through a linear resampler
 (`tools/monitor-resampler.h`). The resampler keeps every processed source frame it has not
 yet passed, plus the fractional phase, across device callbacks, so the track advances by
 exactly `n * track_rate / device_rate` frames per `n` device frames whatever the callback
 sizes are. Seek, track change and stop drop the buffered frames; pause leaves them for the
 resume. A track at a new rate re-prepares every plugin at that rate.
+
+On macOS the monitor is a different shell around the same core. A default output
+AudioUnit takes the track's rate on its input and converts to the device rate itself, so
+the linear resampler is not used. CoreAudio's render thread is the processing thread: it
+runs every `process()` call. The Cocoa main thread runs the editors and a 50 ms timer for
+control, latency, save and status. The two share one lock, which the main thread holds only
+to apply a changed control file or a latency restart. The render callback only try-locks
+it: when the lock is held, that callback outputs silence and is counted, so it never waits
+on the main thread. No file I/O happens under the lock. A new track is decoded before the
+lock is taken; if that fails, the old track keeps playing and the next control write tries
+again. A track at another rate stops the unit first, so no callback plays it at the
+old rate; the unit restarts at the new rate after the apply. The status reads the position
+and levels from atomics the callback updates. A save asks the render callback for the
+VST3 parameter flush, which also runs while paused, and waits up to 1 s for it; then
+`getState` and the file writes run on the main thread. `process()` never runs on the main
+thread: with no answer, or the output stopped, the save fails, keeps the previous presets
+and is reported. The exit save does the same before the unit stops.
+The editors open in one NSWindow each (`tools/vst-host-gui-mac.mm`), and closing the last
+one stops the monitor, as on Windows. The log line `[monitor] CoreAudio: N callback(s)
+silenced while the control side held the lock, M device overload(s)` is the glitch record.
+For tests only, `VST_HOST_TEST_EDIT=stage,paramIndex,value,seconds` makes one edit the way
+an editor does, that many seconds after start, so a save after it can be checked without
+clicking a window.
 `engine/tests/test-monitor-resampler.cpp` checks continuity and frame accounting with
-irregular block sizes (compile line in the file). The plugin chain loop itself lives in
-`tools/monitor-chain.h` (`monitor_run_chain`): each block is cut into chunks of at most
-`MAX_CHUNK` frames and every chunk runs the plugins in order, ping-ponging between two
-scratch buffers, so a non-commutative chain keeps its order and the output may alias the
-input. `engine/tests/test-monitor-chain.cpp` checks order, in-place output and multi-chunk
-blocks without any plugin; it is opt-in (`-DBUILD_TESTING=ON`). On the Node side
+irregular block sizes (compile line in the file). The monitor's DSP lives in
+`tools/monitor-chain.h` (`MonitorChainDsp`), free of VST3 and platform types: each block is
+cut into chunks of at most `MAX_CHUNK` frames, and every plugin runs on every chunk, in
+order, bypassed or not. Each stage's output is its bypass blend, the plugin's output or
+its input delayed by that plugin's reported latency (`getLatencySamples()`, read after
+`setActive(true)`), with a 10 ms linear ramp between them, and the blend feeds the next
+stage. "Raw" for A/B is the chain input delayed by the latency sum, so bypass and A/B
+never move the music in time. The start-up log prints the chain latency
+(`[monitor] Chain latency: N frames (x ms) = a + b`). A plugin's
+`restartComponent(kLatencyChanged)` sets a flag that the main loop answers at the next
+block boundary: every plugin is deactivated and reactivated, latencies are read again and
+the delays rebuilt. The same flush, plus clearing the delay, level and resampler history,
+runs on every jump (seek, entry into a new loop range, track switch), never at the loop
+wrap, where tails carry over as in a DAW. A plugin that fails to reactivate stops the
+monitor, as a rejected rate change does, so `process()` never reaches an inactive plugin.
+
+The control file takes these audition keys besides `action`, `track` and `seek`. The file
+is merged, so each write carries the whole state and a missing key means its default:
+
+| Key | Meaning |
+|---|---|
+| `loopIn`, `loopOut` | Loop range in seconds. Either one missing or `null`, or both equal, means the whole track. Ordered, clamped to the track and widened to at least 0.1 s. A position outside a new range jumps to In with a flush. A track switch resets the range, but keys still in the file are applied again, so the server sets them to `null` on a switch |
+| `ab` | `"raw"` or `"chain"` (default) |
+| `bypass` | Bools indexed by position in the monitor's chain file. Session only |
+| `wetGainDb` | Fixed gain on the chain path, clamped to ±24 dB; level match, no AGC |
+| `save`, `saveSeq` | `true` plus a new `saveSeq` writes every plugin's state file once, without stopping. Queued editor edits are first handed to each plugin with a zero-sample `process()` (the VST3 parameter flush), so a save while paused keeps them; if the plugin rejects the flush, the edits stay queued and that file counts as failed. Each file goes to a sibling temp file named per process and per save (two writers of one preset never share it) and replaces the old preset only after a clean close |
+
+A seek is clamped into the effective loop range. The status file adds `loopIn` and
+`loopOut` (the effective range, seconds), `ab`, `dryDb` and `wetDb` (mean-square level of
+raw and of the chain before `wetGainDb`, over one loop pass capped at 10 s; `null` until a
+window completes, and again from a bypass change until a full window measured after its ramp
+and the latency of the stages after it; a jump during that wait does not shorten it), `latency` (seconds), `savedSeq` (advances only when every state file
+was written) and `saveError` (the paths that failed, or `null`). A plugin whose chain
+entry has an empty `state` is not saved. Exit still saves every state file.
+`engine/tests/test-monitor-chain.cpp` checks, with fake plugins: all-bypassed and A/B raw
+equal the input delayed by the latency sum bit for bit; all 16 bypass masks over four
+stages keep stage order; bypass, A/B and gain changes ramp with no step and land exactly;
+the loop range arithmetic and the wrapping reader; plus order, in-place output and
+odd block sizes. It is opt-in (`-DBUILD_TESTING=ON`). On the Node side
 (`server/src/routes/vst.ts`), monitor start, restart and stop run one at a time, so
 overlapping requests cannot spawn two hosts on the same control and status files. Host
 lifecycle lines go to `logs/<session>/vst_host.log`.
@@ -1424,6 +1480,17 @@ build context, run DiT, decode). Task routing (text2music, cover, repaint, lego,
 extract, complete) is described in the
 [generation modes reference](../../engine/docs/ARCHITECTURE.md#generation-modes).
 
+Repaint and lego splice the source back outside the region, both in latent space
+before decode and in the waveform after it. The upstream sync dropped the seam
+controls the pre-sync engine derived from `repaint_strength`; they are back as the
+opt-in request keys `repaint_injection_ratio` and `repaint_crossfade_frames`.
+`ops_build_context` then fills `SynthState::repaint_src` (source latents padded with
+silence) for `sampler_repaint_inject` and `sampler_repaint_blend`
+(`sampler-repaint.h`), and both splices start outside the crossfade band. Without
+the keys `repaint_src` stays empty and the hard splice at the region edge is
+unchanged. Song Builder (`songBuilder/sectionOps.ts`) and the Repaint Layer workflow
+(`workflows/repaintLayerWorkflow.ts`) send them; the TRT sampler ignores them.
+
 On Metal, the matrix-matrix kernel (used when a matmul has more than 8 columns, so
 on every prefill) stages its f32 input as half. The 1.7B LM's SwiGLU output goes past
 half's 65504, which would make `down_proj` return inf and fill the KV cache with NaN.
@@ -1684,7 +1751,10 @@ decoder's own unit list; the encoder keeps `res_dilations`) and a 40-frame decod
 because the extra units widen the receptive field to 29 frames. Build one with
 `tools/yue2-vae-train` (train, then `export.py`, then `convert-yue2.py --src-vae-dec2x`);
 `yue2-probe --vae-roundtrip <in.f32> <out.f32> --vae <variant>` measures what any VAE
-loses on real audio.
+loses on real audio. `yue2-probe --decode-latent <latents/<stem>.f32> <out.wav> --models
+<dir> [--vae <variant>] [--gain-file <file>]` decodes one cached training latent to a
+16-bit WAV so a prepared dataset can be listened to; it undoes the gain in the `.gain`
+file beside the latent.
 
 `rs-x3` (`yue2-vae-rs-x3-f32.gguf`, on Hugging Face) is Ruach Studio's YuE2-VAE-RS x3
 decoder (goldhub/YuE2-VAE-RS-x3) with Standard's encoder. Its decoder adds three
@@ -2294,7 +2364,7 @@ for the tensor format, generation warning and CPU regression check.
 | `mm3-lm-loss`, `mm3-lm-probe` | MM3 LM trainer diagnostics and wiring gate |
 | `mm3-preprocess` | MM3 dataset to flow-DiT target latents |
 | `mm3-condition` | MM3 AR rollout to a flow-DiT conditioning cache |
-| `mm3-train-dit` | Train an MM3 flow-DiT LoRA, or DoRA with `--dora`; CLI-only |
+| `mm3-train-dit` | Train an MM3 flow-DiT LoRA, or DoRA with `--dora`; `--attn flash` trades step time for VRAM; CLI-only |
 | `rec7-selftest` | Parity gate for the rec7 state encoder |
 | `sa3-train` | Train a Stable Audio 3 Medium DoRA-rows adapter on CUDA or CPU (see [Stable Audio 3 training](#stable-audio-3-training)) |
 | `sa3-train-check` | Replay the official SA3 trainer capture; exits 77 when the fixtures or the base DiT are absent |

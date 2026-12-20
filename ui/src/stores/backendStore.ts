@@ -244,7 +244,7 @@ export interface BackendModelCatalogue {
   /** What is actually in force right now, per bucket. */
   defaults?: Record<string, unknown>;
   /** Optional per-option metadata. A disabledReason prevents selection. */
-  meta?: Record<string, Record<string, { label?: string; bytes?: number; disabledReason?: string }>>;
+  meta?: Record<string, Record<string, { label?: string; quant?: string; bytes?: number; disabledReason?: string }>>;
 }
 
 interface BackendState {

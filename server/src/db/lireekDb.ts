@@ -408,33 +408,37 @@ export function upsertPreset(lyricsSetId: number, data: {
    *  a stack with only one is legal and is stored as such. */
   yue2ArAdapterPath?: string | null;
   yue2NarAdapterPath?: string | null;
+  /** Flash LM adapter, absolute path. Undefined keeps the stored value, so
+   *  callers that predate the column (or never send it) cannot wipe it. */
+  flashLmAdapterPath?: string | null;
 }): Record<string, any> {
   const db = getDb();
   const existing = getPreset(lyricsSetId);
   const groupScalesJson = data.adapterGroupScales ? JSON.stringify(data.adapterGroupScales) : null;
+  const flash = data.flashLmAdapterPath === undefined ? existing?.flash_lm_adapter_path ?? null : data.flashLmAdapterPath;
 
   if (existing) {
     db.prepare(
       `UPDATE album_presets SET adapter_path = ?, adapter_scale = ?, adapter_group_scales = ?,
        reference_track_path = ?, audio_cover_strength = ?, lm_adapter_path = ?, lm_adapter_scale = ?,
-       mm3_adapter_path = ?, yue2_ar_adapter_path = ?, yue2_nar_adapter_path = ?
+       mm3_adapter_path = ?, yue2_ar_adapter_path = ?, yue2_nar_adapter_path = ?, flash_lm_adapter_path = ?
        WHERE lyrics_set_id = ?`
     ).run(
       data.adapterPath ?? null, data.adapterScale ?? null, groupScalesJson,
       data.referenceTrackPath ?? null, data.audioCoverStrength ?? null,
       data.lmAdapterPath ?? null, data.lmAdapterScale ?? null,
       data.mm3AdapterPath ?? null,
-      data.yue2ArAdapterPath ?? null, data.yue2NarAdapterPath ?? null, lyricsSetId,
+      data.yue2ArAdapterPath ?? null, data.yue2NarAdapterPath ?? null, flash, lyricsSetId,
     );
   } else {
     db.prepare(
-      `INSERT INTO album_presets (lyrics_set_id, adapter_path, adapter_scale, adapter_group_scales, reference_track_path, audio_cover_strength, lm_adapter_path, lm_adapter_scale, mm3_adapter_path, yue2_ar_adapter_path, yue2_nar_adapter_path)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO album_presets (lyrics_set_id, adapter_path, adapter_scale, adapter_group_scales, reference_track_path, audio_cover_strength, lm_adapter_path, lm_adapter_scale, mm3_adapter_path, yue2_ar_adapter_path, yue2_nar_adapter_path, flash_lm_adapter_path)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       lyricsSetId, data.adapterPath ?? null, data.adapterScale ?? null, groupScalesJson,
       data.referenceTrackPath ?? null, data.audioCoverStrength ?? null,
       data.lmAdapterPath ?? null, data.lmAdapterScale ?? null, data.mm3AdapterPath ?? null,
-      data.yue2ArAdapterPath ?? null, data.yue2NarAdapterPath ?? null,
+      data.yue2ArAdapterPath ?? null, data.yue2NarAdapterPath ?? null, flash,
     );
   }
   return getPreset(lyricsSetId)!;

@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Trash2, Pencil, Music2, Wand2, Play, Loader2, ChevronDown, ChevronRight, Send, FileText, Headphones, Sparkles, Zap, Download, Shuffle, Copy } from 'lucide-react';
 import { lireekApi, skipThinking } from '@/services/lireekApi';
@@ -10,7 +10,7 @@ import { SectionedLyricsEditor } from './SectionedLyricsEditor';
 import { StreamingPanel } from '@/components/lyric-studio/queue/StreamingPanel';
 import { StyledSelect } from '@/components/shared/controls/StyledSelect';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
-import { getCachedProviders } from '@/components/lyric-studio/write/ProviderSelector';
+import { getCachedProviders, providersOptions } from '@/components/lyric-studio/write/ProviderSelector';
 import { useStreamingStore, startStreamGenerate } from '@/stores/streamingStore';
 import { useBackendStore } from '@/stores/backendStore';
 import { MM3_BACKEND_ID } from '@/utils/lyrics/captionForBackend';
@@ -382,6 +382,16 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
   const [genCount, setGenCount] = useState(1);
   const [userSubject, setUserSubject] = useState('');
 
+  const providers = useQuery({
+    ...providersOptions(),
+    enabled: !!token && !instrumentalOnly && !refinementModel.provider,
+  });
+  const resolvedRefinement = resolveGenerationProvider(
+    refinementModel,
+    providers.data?.filter(provider => provider.available) ?? [],
+  );
+  const loadingRefinementProvider = !refinementModel.provider && providers.isLoading;
+
   // ── MM3 caption source ──
   // The choice has no column to live in, so it is per-generation localStorage.
   // This map is only a render mirror of that: absent means "not touched this
@@ -494,7 +504,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
 
   const handleRefine = async (gen: Generation) => {
     if (!token) { showToast('Not authenticated'); return; }
-    const { provider, model } = refinementModel;
+    const { provider, model } = resolvedRefinement;
     if (!provider) {
       showToast('Select a refinement model first');
       return;
@@ -874,7 +884,7 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                         )}
                         <button
                           onClick={() => handleRefine(gen)}
-                          disabled={refiningId === gen.id || gen.lyrics?.trim() === '[Instrumental]'}
+                          disabled={refiningId === gen.id || loadingRefinementProvider || gen.lyrics?.trim() === '[Instrumental]'}
                           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 text-sm font-medium transition-colors disabled:opacity-50"
                           title={gen.lyrics?.trim() === '[Instrumental]' ? t('lyric.instrumentalNoRefine', 'Instrumental tracks have no lyrics to refine') : t('lyric.refineHint', 'Refine these lyrics using the refinement LLM')}
                         >
@@ -914,8 +924,9 @@ export const WrittenSongsTab: React.FC<WrittenSongsTabProps> = ({
                       <div>
                         {gen.lyrics?.trim() === '[Instrumental]' ? <p className="text-sm text-zinc-500">{t('lyric.instrumentalNoRefine', 'Instrumental tracks have no lyrics to refine')}</p> : <>
                         <h3 className="text-sm font-semibold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider mb-2">{t('lyric.lyrics')}</h3>
-                        <SectionedLyricsEditor genId={gen.id} lyrics={gen.lyrics || ''} provider={refinementModel.provider} model={refinementModel.model}
-                          onSave={(v) => { savedLyrics.current[gen.id] = v; handleSaveField(gen.id, 'lyrics', v); }} showToast={showToast} />
+                        <SectionedLyricsEditor genId={gen.id} lyrics={gen.lyrics || ''} provider={resolvedRefinement.provider} model={resolvedRefinement.model}
+                          loadingProvider={loadingRefinementProvider}
+                          onSave={async (v) => { await metadataMut.mutateAsync({ genId: gen.id, field: 'lyrics', value: v }); savedLyrics.current[gen.id] = v; }} showToast={showToast} />
                         </>}
                       </div>
                     </div>

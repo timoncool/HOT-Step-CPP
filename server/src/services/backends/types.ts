@@ -225,7 +225,7 @@ export interface BackendModels {
   defaults?: Record<string, unknown>;
   /** Optional per-bucket metadata, keyed bucket -> option value.
    * A disabledReason prevents selection and explains the missing dependency. */
-  meta?: Record<string, Record<string, { label?: string; bytes?: number; disabledReason?: string }>>;
+  meta?: Record<string, Record<string, { label?: string; quant?: string; bytes?: number; disabledReason?: string }>>;
 }
 
 /** Which model each bucket should use, e.g. { lm: 'q8_0', synth: 'Q4_K_M' }.

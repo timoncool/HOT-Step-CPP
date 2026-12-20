@@ -55,11 +55,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-#ifndef _WIN32
-#    include <spawn.h>
-#    include <sys/wait.h>
-extern char ** environ;
-#endif
 
 struct FlashPrepareArgs {
     std::string dataset, out, mert, head, ffmpeg = "ffmpeg";
@@ -153,57 +148,12 @@ static bool flash_prepare_write_npy(const std::string & path, const char * descr
     return pm_write_atomic(path, bytes);
 }
 
-// Run a program with an argument vector, no shell in between, so nothing in a dataset's file names is
-// ever parsed as a command. Returns its exit code, -1 when it cannot start.
-static int flash_prepare_spawn(const std::vector<std::string> & args) {
-#ifdef _WIN32
-    // One command line in the quoting the MSVC runtime's argv parser undoes (ffmpeg's included).
-    std::wstring line;
-    for (const std::string & a8 : args) {
-        const std::wstring a = hs_widen(a8);
-        line += line.empty() ? L"\"" : L" \"";
-        size_t bs = 0;
-        for (wchar_t c : a) {
-            if (c == L'\\') {
-                bs++;
-                continue;
-            }
-            line.append(c == L'"' ? bs * 2 + 1 : bs, L'\\');
-            line += c;
-            bs = 0;
-        }
-        line.append(bs * 2, L'\\');
-        line += L'"';
-    }
-    STARTUPINFOW        si = { sizeof(si) };
-    PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int) code;
-#else
-    std::vector<char *> argv;
-    for (const std::string & a : args) argv.push_back(const_cast<char *>(a.c_str()));
-    argv.push_back(nullptr);
-    pid_t pid = 0;
-    int   st  = 0;
-    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ) != 0 || waitpid(pid, &st, 0) != pid) {
-        return -1;
-    }
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-#endif
-}
-
 // Anything ffmpeg reads -> planar 48 kHz stereo, through a float WAV in `tmp_wav`. "file:" keeps a name
 // that looks like a protocol ("concat:...") or an option a plain file.
 static float * flash_prepare_ffmpeg(const std::string & ffmpeg, const std::string & src, const std::string & tmp_wav,
                                     int * T48, std::string * err) {
-    const int rc = flash_prepare_spawn({ ffmpeg, "-y", "-v", "error", "-i", "file:" + src, "-ac", "2", "-ar", "48000",
+    // hs_spawn: no shell, so nothing in a file name is parsed as a command.
+    const int rc = hs_spawn({ ffmpeg, "-y", "-v", "error", "-i", "file:" + src, "-ac", "2", "-ar", "48000",
                                          "-c:a", "pcm_f32le", "-f", "wav", "file:" + tmp_wav });
     std::string bytes;
     if (FILE * f = rc == 0 ? hs_fopen(tmp_wav, "rb") : nullptr) {

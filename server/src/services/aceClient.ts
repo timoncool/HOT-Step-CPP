@@ -8,7 +8,7 @@
 // requests. All fetch calls need generous timeouts to survive these stalls.
 
 import { config } from '../config.js';
-import { engineCrashSeq, isEngineSuspended } from './aceEngineProcess.js';
+import { engineCrashSeq, isEngineSuspended, enginePausedError } from './aceEngineProcess.js';
 
 /** SA3 adapter wire entry: name:scale, plus :attn:mlp group dials when either is off 1
  *  (sa3-dit-ggml.h). Leaving them off at 1/1 keeps the engine cache key unchanged. */
@@ -149,6 +149,8 @@ export interface AceRequest {
   timbre_reference_strength?: number;  // 1 by default; 0 = no reference, above 1 pulls past it
   repainting_start?: number;
   repainting_end?: number;
+  repaint_injection_ratio?: number;   // 0-1; unset = no per-step source injection
+  repaint_crossfade_frames?: number;  // latent frames; unset = hard splice at the region edge
   seed_strength?: number;
   evict_lm?: boolean;
   vae_chunk?: number;
@@ -370,7 +372,7 @@ async function aceFetch(url: string, init?: RequestInit): Promise<Response> {
       const refused = code === 'ECONNREFUSED' || code === 'UND_ERR_CONNECT_TIMEOUT';
       const reset = code === 'ECONNRESET' || code === 'UND_ERR_SOCKET';
       // Engine stopped on purpose (training pause): nothing will answer, so no retry and no warn.
-      if (refused && isEngineSuspended()) throw err;
+      if (isEngineSuspended()) throw enginePausedError();
       if (!(refused || (reset && method === 'GET')) || attempt >= 3) throw err;
       console.warn(`[aceClient] ${method} ${url}: ${code} (attempt ${attempt}/3, retrying)`);
       await new Promise(r => setTimeout(r, 500 * attempt));
@@ -661,7 +663,7 @@ export const aceClient = {
   /** GET /job?id=N&result=1 — fetch completed job result.
    *  Uses TIMEOUT_RESULT because the response contains the full MP3/WAV audio. */
   async getJobResult(jobId: string): Promise<Response> {
-    return fetch(`${base()}/job?id=${jobId}&result=1`, {
+    return aceFetch(`${base()}/job?id=${jobId}&result=1`, {
       signal: AbortSignal.timeout(TIMEOUT_RESULT),
     });
   },

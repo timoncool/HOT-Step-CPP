@@ -23,7 +23,7 @@ Media identity: a song is its `id`. Its audio is the relative URL in `audio_url`
 | `GET /api/songs/recent[?source=&limit=50]` (token) | `{ songs }` in the normalised [`RecentSong`](../../server/src/contracts/songs.ts) shape: newest first, at most `limit`. `source=all` or none means every source. Adds `source`, `artist_name`, `artist_image`, `album` and `generation_id` from Lyric Studio where known. |
 | `GET /api/songs/:id` | `{ song }`; 404 when not found. This route does not check the token. |
 | `POST /api/songs` (token) | `{ song }`. Creates a row from the given fields (`id` optional). |
-| `PATCH /api/songs/:id` (token) | `{ song }`. Writes only [`SONG_EDITABLE_FIELDS`](../../server/src/contracts/songs.ts), plus `tags` (an array) and `metadata_overrides` (an object; `null` or `''` clears it). Any other field is ignored. 404 for a song that is not the user's. There is no revision check: the last write wins. |
+| `PATCH /api/songs/:id` (token) | `{ song }`. Writes only [`SONG_EDITABLE_FIELDS`](../../server/src/contracts/songs.ts), plus `tags` (an array) and `metadata_overrides` (an object; `null` or `''` clears it) and `rating` (integer 1-5, `null` clears it; anything else is a 400). Any other field is ignored. 404 for a song that is not the user's. There is no revision check: the last write wins. |
 | `DELETE /api/songs/:id` (token) | `{ success: true }`; also deletes the song's files. 404 when not found. |
 | `DELETE /api/songs` (token) | `{ success: true, deletedCount }`: deletes every one of the user's songs and their audio files. |
 | `POST /api/songs/bulk-delete` (token) | Takes `{ ids }` and returns `{ success: true, deletedCount }`. An empty `ids` answers 400. |

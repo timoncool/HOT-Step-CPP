@@ -7,7 +7,7 @@ import type { AbEngine, LoopRegion } from './useAbEngine';
 interface Props {
   peaks: { min: number[]; max: number[] } | null;
   duration: number;
-  engine: AbEngine;
+  engine: Pick<AbEngine, 'loop' | 'setLoop' | 'useCurrentTime'>;
   active: boolean;
   height?: number;
   /** Called on a tap (not a drag), with the tapped time in seconds. */
@@ -15,7 +15,7 @@ interface Props {
 }
 
 /** Playhead line, isolated so only this re-renders every frame. */
-export const Playhead: React.FC<{ engine: AbEngine; duration: number; className?: string }> = ({ engine, duration, className }) => {
+export const Playhead: React.FC<{ engine: Pick<AbEngine, 'useCurrentTime'>; duration: number; className?: string }> = ({ engine, duration, className }) => {
   const t = engine.useCurrentTime();
   if (!duration) return null;
   const pct = Math.min(Math.max(t / duration, 0), 1) * 100;

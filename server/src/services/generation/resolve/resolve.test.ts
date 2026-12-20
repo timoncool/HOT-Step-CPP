@@ -543,6 +543,14 @@ test('written MM3 preset respects the LM adapter toggle', () => {
   assert.equal(on.request.mm3LmAdapter, 'run/adapter.safetensors');
 });
 
+test('written Flash takes the preset LM adapter, and clears a global one when the toggle is off', () => {
+  const data = { gen, preset: { flash_lm_adapter_path: 'D:/a/flash.safetensors' } };
+  const off = resolveWrittenSongIntent({ ...base, params: { flashLmAdapter: 'global' }, settings: { useLmAdapter: false } }, 'flash', data);
+  assert.equal(off.request.flashLmAdapter, '');
+  const on = resolveWrittenSongIntent({ ...base, settings: { useLmAdapter: true } }, 'flash', data);
+  assert.equal(on.request.flashLmAdapter, 'D:/a/flash.safetensors');
+});
+
 test('written YuE2 clears captured adapters when the LM adapter toggle is off', () => {
   const intent = { ...base, settings: { useLmAdapter: false }, yue2Pick: { lm: 'model', lmAdapterAr: 'ar', lmAdapterArScale: 0.5, lmAdapterNar: 'nar' } };
   const result = resolveWrittenSongIntent(intent, 'yue2', { gen, preset: null });

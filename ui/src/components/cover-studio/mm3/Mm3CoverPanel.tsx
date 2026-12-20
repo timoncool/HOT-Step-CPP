@@ -41,6 +41,7 @@ export function Mm3CoverPanel({ settings, onSettings, sourceAudioUrl, sourceName
   const [phase, setPhase] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState('');
+  const [matchingPlank, setMatchingPlank] = useState('');
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -98,7 +99,7 @@ export function Mm3CoverPanel({ settings, onSettings, sourceAudioUrl, sourceName
   const runPrep = async (signal: AbortSignal) => {
     const saved = settingsRef.current;
     const savedCaption = saved.preparedSourceUrl === sourceAudioUrl ? saved.launderCaption : undefined;
-    setBusy(true); setError(''); setPhase('metadata'); setFacts(null); setEditing(false);
+    setBusy(true); setError(''); setMatchingPlank(''); setPhase('metadata'); setFacts(null); setEditing(false);
     set({ plank: '', preparedSourceUrl: '', launderCaption: '' });
     try {
       const source = await prepareRef.current(signal);
@@ -116,15 +117,17 @@ export function Mm3CoverPanel({ settings, onSettings, sourceAudioUrl, sourceName
       setPhase('caption');
       const sourceCaption = savedCaption ?? source.mm3Caption;
       set({ launderCaption: sourceCaption });
-      if (models.data?.missing.length) throw new Error(t('cover.mm3.launderMissing', 'Laundering needs {{files}}. Download them in Model Manager.', { files: models.data.missing.join(', ') }));
-      await encodeSource(sourceCaption, signal);
+      const match = await apiClient.get<{ plank: string | null }>(`/mm3/cover/matching-plank?sourceAudioUrl=${encodeURIComponent(sourceAudioUrl)}`, { signal });
+      signal.throwIfAborted();
+      setMatchingPlank(match.plank || '');
+      setPhase('done');
     } catch (err) {
       if (!signal.aborted) setError(errorMessage(err));
     } finally { if (!signal.aborted) setBusy(false); }
   };
   useEffect(() => {
     if (loadedSource.current !== sourceAudioUrl) {
-      controller.current?.abort(); loadedSource.current = ''; setBusy(false); setFacts(null); setError(''); setPhase('metadata');
+      controller.current?.abort(); loadedSource.current = ''; setBusy(false); setFacts(null); setError(''); setMatchingPlank(''); setPhase('metadata');
       set({ plank: '', preparedSourceUrl: '' });
     }
     if (!sourceAudioUrl || !sourceReady || !models.data || loadedSource.current === sourceAudioUrl) return;
@@ -150,7 +153,8 @@ export function Mm3CoverPanel({ settings, onSettings, sourceAudioUrl, sourceName
         sourceCaption = result?.mm3Caption || '';
         set({ launderCaption: sourceCaption }); setEditing(false);
       }
-      await encodeSource(sourceCaption, next.signal, !captionOnly);
+      if (captionOnly) setPhase('done');
+      else await encodeSource(sourceCaption, next.signal, true);
     } catch (err) { if (!next.signal.aborted) setError(errorMessage(err)); }
     finally { if (!next.signal.aborted) setBusy(false); }
   };
@@ -237,8 +241,10 @@ export function Mm3CoverPanel({ settings, onSettings, sourceAudioUrl, sourceName
       </div>
     </details>
     <div className="space-y-2">
+      {matchingPlank && <button type="button" disabled={busy} onClick={() => set({ plank: matchingPlank, preparedSourceUrl: sourceAudioUrl })}
+        className="rounded-lg bg-cyan-500/10 px-3 py-2 text-xs text-cyan-600 dark:text-cyan-300 disabled:opacity-50">{t('cover.mm3.useExisting', 'Use saved encoding for this source')}</button>}
       <button type="button" onClick={() => void manualRun(false)} disabled={!facts || busy || generating || !!models.data?.missing.length}
-        className="rounded-lg bg-cyan-500/10 px-3 py-2 text-xs text-cyan-600 dark:text-cyan-300 disabled:opacity-50">{t('cover.mm3.reencode', 'Re-encode')}</button>
+        className="rounded-lg bg-cyan-500/10 px-3 py-2 text-xs text-cyan-600 dark:text-cyan-300 disabled:opacity-50">{settings.plank || matchingPlank ? t('cover.mm3.reencode', 'Re-encode') : t('cover.mm3.encode', 'Encode source')}</button>
       <StyledSelect accent="cyan" value={settings.plank} disabled={busy} onChange={plank => set({ plank, preparedSourceUrl: sourceAudioUrl })}
         options={[{ value: '', label: t('cover.mm3.noPlank', 'No reference selected') }, ...(planks.data?.planks ?? []).map(p => ({ value: p.file, label: plankLabel(p) }))]} />
     </div>

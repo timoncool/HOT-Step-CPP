@@ -1056,6 +1056,20 @@ vocal envelope stayed at the companion-only baseline. Its checkpoints varied les
 from one to the next than the flow-only ones did. On the bench alone it does not earn
 a place in the full broad run at this weight; the listening test decides.
 
+`ace-train yue2-joint-train --audio-loss <w> --vae <yue2-vae-standard-*.gguf>` brings the
+same term to the joint trainer, CLI only (`train/yue2-aitk-audio.h`). On steps with
+t <= `--audio-tmax` (0.4) it decodes `x0_hat = x_t - t*v` over a centred window of
+`--audio-frames` (150) plus `--audio-margin` (25) each side through the decoder twin,
+and adds `-t * w * d aux/d x0_hat` to the NAR velocity gradient. `train.jsonl` gains
+`nar_audio` on those steps; at 0 the run is unchanged (same losses and checkpoint
+sha256). The reference audio comes from the dataset's copy of `source-manifest.json`,
+joined by item name, at its `loudness_gain_db`; a dataset prepared before the gain
+was recorded is refused. Sources other than WAV/MP3 decode through `ffmpeg` on PATH.
+Start-up decodes one clip's clean latents and stops unless they align with the
+source; `--audio-check` runs that gate plus one aux backward and exits. A skipped
+step (crop shorter than the window, missing source, decode or slice failure) warns
+once, and the run's end prints how many eligible steps skipped.
+
 ## MiniMax-Music3 (MM3) LM adapters
 
 MM3 planner-LM adapter training is a separate pipeline from everything below

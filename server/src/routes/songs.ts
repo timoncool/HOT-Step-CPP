@@ -355,6 +355,14 @@ router.patch('/:id', (req, res) => {
       .run(val, req.params.id);
   }
 
+  if (updates.rating !== undefined) {
+    const r = updates.rating;
+    if (r !== null && !(Number.isInteger(r) && r >= 1 && r <= 5)) {
+      res.status(400).json({ error: 'rating must be an integer 1-5, or null to clear' }); return;
+    }
+    getDb().prepare('UPDATE songs SET rating = ? WHERE id = ?').run(r, req.params.id);
+  }
+
   const updated = getDb().prepare('SELECT * FROM songs WHERE id = ?').get(req.params.id) as any;
   res.json({
     song: { ...updated, tags: parseJsonArray(updated.tags), is_public: !!updated.is_public },

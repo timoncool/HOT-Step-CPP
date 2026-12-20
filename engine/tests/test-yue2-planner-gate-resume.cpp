@@ -3,9 +3,14 @@
 // parse_resume_meta, file-local to yue2-aitk-runtime.cpp, so that file is
 // included here). No model, no GPU. Build like test-yue2-planner-freeze.cpp:
 //   cl /std:c++17 /EHsc /O2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DGGML_MAX_NAME=128 /DYUE2_AITK_CUDA_RUNTIME=0
-//      /I..\src /I..\src\train /I..\ggml\include /I..\vendor\yyjson
+//      /I.. /I..\build /I..\src /I..\src\train /I..\ggml\include /I..\vendor\yyjson
 //      test-yue2-planner-gate-resume.cpp ..\vendor\yyjson\yyjson.c
 //      /link ..\build\ggml\src\Release\ggml.lib ..\build\ggml\src\Release\ggml-base.lib
+// The runtime takes minimp3's declarations only (ace-train.cpp compiles the
+// decoder for the real build), so this standalone test supplies it.
+#define MINIMP3_IMPLEMENTATION
+#include "../vendor/minimp3/minimp3.h"
+#undef MINIMP3_IMPLEMENTATION
 #include "../src/train/yue2-aitk-runtime.cpp"
 
 #include <cstdio>

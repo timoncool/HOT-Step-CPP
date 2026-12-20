@@ -73,6 +73,14 @@ test('PATCH writes only the editable fields and decodes the same way', async () 
   assert.equal((await call('PATCH', '/missing', { title: 'x' })).status, 404);
 });
 
+test('rating is null by default, takes 1-5, clears with null, rejects the rest', async () => {
+  assert.equal(((await call('GET', '/song-1')).body.song as Song).rating, null);
+  assert.equal((await call('PATCH', '/song-1', { rating: 4 })).body.song.rating, 4);
+  for (const bad of [0, 6, 2.5, '3', true]) assert.equal((await call('PATCH', '/song-1', { rating: bad })).status, 400, String(bad));
+  assert.equal(((await call('GET', '/song-1')).body.song as Song).rating, 4);
+  assert.equal((await call('PATCH', '/song-1', { rating: null })).body.song.rating, null);
+});
+
 test('bulk delete reports its count; deleting an unknown song is 404', async () => {
   assert.deepEqual((await call('POST', '/bulk-delete', { ids: [] })).status, 400);
   const res = await call('POST', '/bulk-delete', { ids: ['song-2', 'never'] });

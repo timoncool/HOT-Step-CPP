@@ -27,6 +27,8 @@ interface PresetForm {
   /** YuE2's two halves, absolute paths ('' = that half runs unmerged). */
   yue2_ar_adapter_path: string;
   yue2_nar_adapter_path: string;
+  /** Flash LM adapter, absolute weights file ('' = base model). */
+  flash_lm_adapter_path: string;
 }
 
 const DEFAULT_FORM: PresetForm = {
@@ -40,6 +42,7 @@ const DEFAULT_FORM: PresetForm = {
   mm3_adapter_path: '',
   yue2_ar_adapter_path: '',
   yue2_nar_adapter_path: '',
+  flash_lm_adapter_path: '',
 };
 
 /** "run-stamp · ckpt-300" — the part of an MM3 adapter reference a human recognises. */
@@ -93,6 +96,8 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
   // are not interchangeable, so each mode edits its own column.
   const mm3Mode = useBackendStore(s => s.activeBackendId) === MM3_BACKEND_ID;
   const yue2Mode = useBackendStore(s => s.activeBackendId) === YUE2_BACKEND_ID;
+  const flashMode = useBackendStore(s => s.activeBackendId) === 'flash';
+  const flashLmAdapters = useBackendStore(s => s.models.flash?.lmAdapters ?? null);
   // The installed YuE2 adapters, straight off the catalogue the global picker
   // reads — there is no per-album lookup route for YuE2 the way there is for
   // MM3, and the catalogue already records each file's half and trigger.
@@ -101,7 +106,8 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
   const selectModels = useBackendStore(s => s.selectModels);
   useEffect(() => {
     if (yue2Mode && !yue2Catalogue) void fetchBackendModels(YUE2_BACKEND_ID);
-  }, [yue2Mode, yue2Catalogue, fetchBackendModels]);
+    if (flashMode && !flashLmAdapters) void fetchBackendModels('flash');
+  }, [yue2Mode, yue2Catalogue, flashMode, flashLmAdapters, fetchBackendModels]);
   const mm3Query = useQuery({ ...snapshotOptions<{ datasetSlug: string | null; candidates: Mm3PresetAdapter[]; others: Mm3PresetAdapter[] }>('lireek', `/training/lyrics-sets/${lyricsSetId}/mm3-adapters`), enabled: isOpen && mm3Mode });
   const mm3Adapters = mm3Query.data ?? null;
 
@@ -174,6 +180,7 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
         mm3_adapter_path: res.preset.mm3_adapter_path || '',
         yue2_ar_adapter_path: res.preset.yue2_ar_adapter_path || '',
         yue2_nar_adapter_path: res.preset.yue2_nar_adapter_path || '',
+        flash_lm_adapter_path: res.preset.flash_lm_adapter_path || '',
       });
     } else {
       setForm(DEFAULT_FORM);
@@ -190,6 +197,7 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
       mm3_adapter_path: form.mm3_adapter_path || undefined,
       yue2_ar_adapter_path: form.yue2_ar_adapter_path || undefined,
       yue2_nar_adapter_path: form.yue2_nar_adapter_path || undefined,
+      flash_lm_adapter_path: form.flash_lm_adapter_path || null,
     }),
     onSuccess: () => { showToast('Preset saved'); onClose(); },
   });
@@ -330,6 +338,27 @@ export const PresetSettingsModal: React.FC<PresetSettingsModalProps> = ({
                     + 'global adapter menu.')}
                 </p>
               </>
+            ) : flashMode ? (
+              <div className="space-y-3">
+                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+                  <Brain className="w-4 h-4 text-emerald-400" />
+                  {t('lyric.flashAdapter', 'Flash LM adapter')}
+                </div>
+                <StyledSelect value={form.flash_lm_adapter_path}
+                  onChange={v => setForm(p => ({ ...p, flash_lm_adapter_path: v }))}
+                  accent="pink" className="w-full" searchable={(flashLmAdapters?.length ?? 0) >= 8}
+                  options={[
+                    { value: '', label: t('lyric.flashAdapterNone', 'None — base model') },
+                    ...(form.flash_lm_adapter_path && flashLmAdapters && !flashLmAdapters.includes(form.flash_lm_adapter_path)
+                      ? [{ value: form.flash_lm_adapter_path, label: `${form.flash_lm_adapter_path} (${t('lyric.flashAdapterMissing', 'not installed')})` }]
+                      : []),
+                    ...(flashLmAdapters ?? []).map(a => ({ value: a, label: a.split(/[\\/]/).slice(-2).join('/'), hint: a })),
+                  ]} />
+                <p className="text-[10px] text-zinc-600">
+                  {t('lyric.flashAdapterHint',
+                    'Use this rung on a Flash LM training ladder for this album’s dataset fills this in. Strength lives in the global adapter menu.')}
+                </p>
+              </div>
             ) : mm3Mode ? (
               <>
                 {/* MM3 Adapter Section — the one adapter that exists for this backend */}

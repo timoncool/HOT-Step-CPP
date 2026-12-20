@@ -15,6 +15,9 @@ import { dbToLinear, levelMatchGainsDb } from './levelMatch';
 import { pauseGlobalPlayback, registerExternalPlayer } from '@/stores/playbackStore';
 import { errorMessage } from '@/utils/format/errorMessage';
 import { useGlobalEvent } from '@/hooks/useGlobalEvent';
+import {
+  MAX_DECODED, RAMP_SEC, START_LEAD_SEC, stopVoiceIn, stopVoicesIn, voiceLoopPlan, wrapPosition,
+} from './abEngine/voiceGraph';
 
 export interface AbTake {
   id: string;
@@ -53,36 +56,8 @@ export interface AbEngine {
   gainsDb: Record<string, number>;
 }
 
-export const MAX_DECODED = 4;
-const RAMP_SEC = 0.01;
-const START_LEAD_SEC = 0.03;
-
+export { MAX_DECODED } from './abEngine/voiceGraph';
 interface Voice { src: AudioBufferSourceNode; analyser?: AnalyserNode; }
-
-/**
- * Loop plan for one take. Every take must loop on the same cycle
- * (loop.end - loop.start), so loopEnd is never clamped to the take length.
- * A take shorter than loop.end is padded with silence up to padTo, so it
- * goes quiet until the shared loop restarts instead of running its own cycle.
- */
-export function voiceLoopPlan(loop: LoopRegion, bufDuration: number): { loopStart: number; loopEnd: number; padTo: number } {
-  return { loopStart: loop.start, loopEnd: loop.end, padTo: Math.max(bufDuration, loop.end) };
-}
-
-/** Position of a native looping source after `elapsed` seconds from `offset`. */
-export function loopedSourcePosition(offset: number, elapsed: number, loopStart: number, loopEnd: number): number {
-  const pos = offset + elapsed;
-  if (loopEnd <= loopStart || pos < loopEnd) return pos;
-  return loopStart + ((pos - loopStart) % (loopEnd - loopStart));
-}
-
-/** Map an elapsed play time to a position, wrapping inside the loop region. */
-export function wrapPosition(pos: number, loop: LoopRegion | null): number {
-  if (!loop || loop.end <= loop.start) return pos;
-  if (pos < loop.end) return pos;
-  const len = loop.end - loop.start;
-  return loop.start + ((pos - loop.start) % len);
-}
 
 export function useAbEngine(takes: AbTake[], pair: AbPair, levelMatch = false): AbEngine {
   const ctxRef = useRef<AudioContext | null>(null);
@@ -247,16 +222,8 @@ export function useAbEngine(takes: AbTake[], pair: AbPair, levelMatch = false): 
   }, []);
 
   // ── Voices ──────────────────────────────────────────────────────────────
-  function stopVoice(id: string) {
-    const v = voices.current.get(id);
-    if (!v) return;
-    try { v.src.onended = null; v.src.stop(); } catch { /* already stopped */ }
-    v.src.disconnect();
-    voices.current.delete(id);
-  }
-  function stopVoices() {
-    for (const id of [...voices.current.keys()]) stopVoice(id);
-  }
+  const stopVoice = (id: string) => stopVoiceIn(voices.current, id);
+  const stopVoices = () => stopVoicesIn(voices.current);
 
   /** Start one take's source at context time `when` and buffer position `offset`. */
   const startVoice = useCallback((id: string, when: number, offset: number) => {

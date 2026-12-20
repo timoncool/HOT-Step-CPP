@@ -149,7 +149,7 @@ export interface ResolveProvenance {
   wildcards?: { seed: number; seedFrom: 'dit-seed' | 'random'; caption: boolean; lyrics: boolean };
   duration?: { source: 'request' | 'llm' | 'estimate' | 'fallback' | 'auto'; value: number };
   trigger?: { source: 'compose' | 'preset-filename' | 'cleared' | 'none'; words?: string[] };
-  preset?: { lyricsSetId: number; adapterPath?: string; lmAdapterPath?: string; mm3AdapterPath?: string; referenceTrack?: string };
+  preset?: { lyricsSetId: number; adapterPath?: string; lmAdapterPath?: string; mm3AdapterPath?: string; flashLmAdapterPath?: string; referenceTrack?: string };
 }
 
 export interface ResolvePreviewResponse {

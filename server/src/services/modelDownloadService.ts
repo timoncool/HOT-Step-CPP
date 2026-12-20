@@ -1,3 +1,4 @@
+import { leveledConsole } from '../utils/log.js';
 // modelDownloadService.ts — Concurrent, resumable model downloads from HuggingFace
 //
 // Downloads GGUF files to the configured models directory with:
@@ -47,10 +48,10 @@ export function detectEngineVariant(engineDir = path.dirname(config.aceServer.ex
   try {
     const variant = fs.readFileSync(variantFile, 'utf-8').trim().toLowerCase();
     if (ENGINE_VARIANTS.has(variant)) return variant;
-    console.warn(`[ModelManager] .variant is not a known engine variant ("${variant}"); treating it as non-CUDA`);
+    leveledConsole.warn(`[ModelManager] .variant is not a known engine variant ("${variant}"); treating it as non-CUDA`);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 'cuda'; // pre-v1.1 builds ship no marker
-    console.warn('[ModelManager] could not read .variant; treating it as non-CUDA:', err);
+    leveledConsole.warn('[ModelManager] could not read .variant; treating it as non-CUDA:', err);
   }
   return 'unknown';
 }
@@ -109,10 +110,10 @@ export function detectCudaMajorVersion(engineDir = path.dirname(config.aceServer
   try {
     const raw = fs.readFileSync(versionFile, 'utf-8').trim();
     if (/^\d+$/.test(raw)) return Number(raw);
-    console.warn(`[ModelManager] .cuda-version is not a number ("${raw}"); assuming CUDA 13`);
+    leveledConsole.warn(`[ModelManager] .cuda-version is not a number ("${raw}"); assuming CUDA 13`);
   } catch (err) {
     // No marker is normal for a CUDA 13 build; anything else is a real read failure.
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') console.warn('[ModelManager] could not read .cuda-version:', err);
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') leveledConsole.warn('[ModelManager] could not read .cuda-version:', err);
   }
   return 13; // Default: assume CUDA 13 (latest)
 }
@@ -316,7 +317,7 @@ class ModelDownloadService extends EventEmitter {
         // again in the UI's getPackFiles on CUDA (issue #120).
         const packFileIds: string[] = Array.isArray(p.fileIds) ? p.fileIds : [];
         if (!Array.isArray(p.fileIds)) {
-          console.warn(`[Models] Pack "${p.id}" has no fileIds array — listing it empty.`);
+          leveledConsole.warn(`[Models] Pack "${p.id}" has no fileIds array — listing it empty.`);
         }
         if (!isCuda) {
           return { ...p, fileIds: packFileIds.filter((id: string) => !CUDA_ONLY_FILE_PREFIXES.some(pfx => id.startsWith(pfx))) };
@@ -731,13 +732,13 @@ class ModelDownloadService extends EventEmitter {
         this._fetchCompanions(file, targetDir).catch(() => {});
         return;
       }
-      console.log(`[ModelManager] ${file.filename} on disk does not match the registry sha256 — re-downloading`);
+      leveledConsole.log(`[ModelManager] ${file.filename} on disk does not match the registry sha256 — re-downloading`);
       if (file.variant === 'residual') {
         // Adapters may depend on these exact bytes. A failed rename must stop
         // the download before anything can replace the user's only copy.
         const backupPath = `${finalPath}.backup-${Date.now()}-${randomUUID()}`;
         fs.renameSync(finalPath, backupPath);
-        console.log(`[ModelManager] Kept previous PiSSA residual at ${backupPath}`);
+        leveledConsole.log(`[ModelManager] Kept previous PiSSA residual at ${backupPath}`);
       } else {
         try { fs.unlinkSync(finalPath); } catch {}
       }
@@ -747,7 +748,7 @@ class ModelDownloadService extends EventEmitter {
     for (let attempt = 0; attempt < ModelDownloadService.RETRY_DELAYS.length; attempt++) {
       const delay = ModelDownloadService.RETRY_DELAYS[attempt];
       if (delay > 0) {
-        console.log(`[ModelManager] Retry ${attempt + 1}/${ModelDownloadService.RETRY_DELAYS.length} for ${file.filename} in ${delay / 1000}s...`);
+        leveledConsole.log(`[ModelManager] Retry ${attempt + 1}/${ModelDownloadService.RETRY_DELAYS.length} for ${file.filename} in ${delay / 1000}s...`);
         await new Promise(r => setTimeout(r, delay));
       }
 
@@ -807,7 +808,7 @@ class ModelDownloadService extends EventEmitter {
         this._publishStaged(staged);
         job.speed = 0;
         this._finish(job, 'completed');
-        console.log(`[ModelManager] Download complete: ${file.filename}`);
+        leveledConsole.log(`[ModelManager] Download complete: ${file.filename}`);
 
         // Best-effort: fetch any companion files (e.g. a LICENSE that must
         // travel with the weights) into the same directory. Never blocks or
@@ -825,9 +826,9 @@ class ModelDownloadService extends EventEmitter {
           job.error = why;
           job.speed = 0;
           this._finish(job, 'failed');
-          console.error(`[ModelManager] Download failed after ${attempt + 1} attempts: ${file.filename} — ${why}`);
+          leveledConsole.error(`[ModelManager] Download failed after ${attempt + 1} attempts: ${file.filename} — ${why}`);
         } else {
-          console.warn(`[ModelManager] Download attempt ${attempt + 1} failed for ${file.filename}: ${why}`);
+          leveledConsole.warn(`[ModelManager] Download attempt ${attempt + 1} failed for ${file.filename}: ${why}`);
           job.speedMark = undefined;
         }
       }
@@ -901,7 +902,7 @@ class ModelDownloadService extends EventEmitter {
     job.error = this._describeFailure(err, file);
     job.speed = 0;
     this._finish(job, 'failed');
-    console.error(`[ModelManager] ${file.filename} failed — ${job.error}`);
+    leveledConsole.error(`[ModelManager] ${file.filename} failed — ${job.error}`);
   }
 
   /** sha256 of a file, streamed so a multi-GB model never lands in memory. */
@@ -1016,9 +1017,9 @@ class ModelDownloadService extends EventEmitter {
       const url = `https://huggingface.co/${file.repo}/resolve/main/${repoPath}`;
       try {
         await this._downloadSimple(url, dest);
-        console.log(`[ModelManager] Companion file fetched: ${companion.filename}`);
+        leveledConsole.log(`[ModelManager] Companion file fetched: ${companion.filename}`);
       } catch (err: any) {
-        console.warn(`[ModelManager] Companion fetch failed for ${companion.filename}: ${describeDownloadError(err)}`);
+        leveledConsole.warn(`[ModelManager] Companion fetch failed for ${companion.filename}: ${describeDownloadError(err)}`);
       }
     }
   }

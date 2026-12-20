@@ -1126,8 +1126,12 @@ add_dependencies(vst-host version)
 
 # macOS: vst-host also needs Apple frameworks
 if(APPLE)
-    target_link_libraries(vst-host PRIVATE ${COCOA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
-    # --gui editor window (NSWindow hosting the plugin's NSView)
+    # --monitor output: a CoreAudio default output unit
+    find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
+    find_library(COREAUDIO_FRAMEWORK CoreAudio)
+    target_link_libraries(vst-host PRIVATE ${COCOA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK}
+                          ${AUDIOTOOLBOX_FRAMEWORK} ${COREAUDIO_FRAMEWORK})
+    # --gui and --monitor editor windows (NSWindows hosting the plugins' NSViews)
     target_sources(vst-host PRIVATE tools/vst-host-gui-mac.mm)
     set_source_files_properties(tools/vst-host-gui-mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()

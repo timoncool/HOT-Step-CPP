@@ -331,7 +331,7 @@ const ChainRow: React.FC<{
 
 export const VstChainDropdown: React.FC = () => {
   const {
-    chain, chainLoaded, loadChain, monitoring,
+    chain, chainLoaded, loadChain, monitoring, monitorStatus, pollMonitorStatus,
     startMonitor, stopMonitor, restartMonitor,
     monitorPosition, monitorDuration, seekMonitor,
     pendingGuiChanges,
@@ -349,6 +349,7 @@ export const VstChainDropdown: React.FC = () => {
   useEffect(() => {
     if (!chainLoaded) loadChain();
   }, [chainLoaded, loadChain]);
+  useEffect(() => { void pollMonitorStatus(); }, [pollMonitorStatus]);
 
   const safeChain = chain || [];
   const enabledCount = safeChain.filter(p => p.enabled).length;
@@ -436,7 +437,7 @@ export const VstChainDropdown: React.FC = () => {
       )}
 
       {/* Monitor button */}
-      {enabledCount > 0 && (
+      {monitorStatus?.supported && (enabledCount > 0 || monitoring) && (
         <button
           onClick={handleMonitorToggle}
           disabled={!monitoring && !hasTrack}

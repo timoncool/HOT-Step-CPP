@@ -66,3 +66,16 @@ test('compact generation intents preserve the shared runtime DoRA opt-in', () =>
     }
   }
 });
+
+test('repaint seam controls reach the engine request and stay absent when unset', () => {
+  const req = translateParams({ taskType: 'repaint', repaintingStart: 10, repaintingEnd: 20,
+    repaintInjectionRatio: 0.5, repaintCrossfadeFrames: 10 });
+  assert.equal(req.repaint_injection_ratio, 0.5);
+  assert.equal(req.repaint_crossfade_frames, 10);
+  const zero = translateParams({ repaintInjectionRatio: 0, repaintCrossfadeFrames: 0 });
+  assert.equal(zero.repaint_injection_ratio, 0);
+  assert.equal(zero.repaint_crossfade_frames, 0);
+  const unset = translateParams({ taskType: 'repaint', repaintingStart: 10, repaintingEnd: 20 });
+  assert.equal('repaint_injection_ratio' in unset, false);
+  assert.equal('repaint_crossfade_frames' in unset, false);
+});

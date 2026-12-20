@@ -43,6 +43,10 @@
 #    ifdef _MSC_VER
 #        pragma comment(lib, "shell32.lib")
 #    endif
+#else
+#    include <spawn.h>     // hs_spawn
+#    include <sys/wait.h>
+extern char ** environ;
 #endif
 
 // stat buffer type — 64-bit sizes on both platforms.
@@ -170,5 +174,52 @@ static inline int hs_system(const std::string & cmd) {
     return _wsystem(hs_widen(cmd).c_str());
 #else
     return system(cmd.c_str());
+#endif
+}
+
+// Run a program with an argument vector, no shell in between, so nothing in a
+// file name is ever parsed as a command. Returns its exit code, -1 when it
+// cannot start. (Moved from flash-prepare-run.h for the other ffmpeg callers.)
+static inline int hs_spawn(const std::vector<std::string> & args) {
+#ifdef _WIN32
+    // One command line in the quoting the MSVC runtime's argv parser undoes (ffmpeg's included).
+    std::wstring line;
+    for (const std::string & a8 : args) {
+        const std::wstring a = hs_widen(a8);
+        line += line.empty() ? L"\"" : L" \"";
+        size_t bs = 0;
+        for (wchar_t c : a) {
+            if (c == L'\\') {
+                bs++;
+                continue;
+            }
+            line.append(c == L'"' ? bs * 2 + 1 : bs, L'\\');
+            line += c;
+            bs = 0;
+        }
+        line.append(bs * 2, L'\\');
+        line += L'"';
+    }
+    STARTUPINFOW        si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int) code;
+#else
+    std::vector<char *> argv;
+    for (const std::string & a : args) argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    int   st  = 0;
+    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ) != 0 || waitpid(pid, &st, 0) != pid) {
+        return -1;
+    }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 #endif
 }

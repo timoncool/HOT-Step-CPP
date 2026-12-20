@@ -303,6 +303,10 @@ The loader's fingerprint mismatch means it needs that run's exact residual;
 re-downloading a different residual cannot repair the pairing. Keep a copy
 with your adapters. Older adapters cannot detect this mismatch.
 
+LM adapters need the q8_0 language model. On the f16 LM an adapter renders garbled
+audio, so a render with an adapter on f16 stops before it starts and asks you to set
+the LM quant to q8_0 in the model picker.
+
 1. Put adapters in `adapters/mm3-lm-adapters/`, up to two folder levels deep. The Training
    Studio already writes there. The list is read when the panel opens, so reopen it after
    adding files.
@@ -439,6 +443,12 @@ is "Merged into the resident model now" or waiting for the next load.
 The trigger is written into the style prompt for you. With both slots filled only the NAR
 adapter's trigger goes in; if the AR adapter was trained under a different trigger, add
 that one to the caption yourself.
+
+The generation log notes when an older adapter has no recorded style template. In that
+case the app uses the legacy trigger-and-caption format; re-export the adapter with the
+current trainer to record its template. It also warns when an adapter trained with
+caption dropout 1.0 receives a full Style Description, which it did not see during
+training. Clear the description to render from the trigger alone.
 
 ### Importing ComfyUI adapters
 

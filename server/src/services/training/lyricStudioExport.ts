@@ -281,6 +281,7 @@ function presetDataFromRow(row: Record<string, any> | null): {
   lmAdapterPath: string | null; lmAdapterScale: number | null;
   mm3AdapterPath: string | null;
   yue2ArAdapterPath: string | null; yue2NarAdapterPath: string | null;
+  flashLmAdapterPath: string | null;
 } {
   let groupScales: any = row?.adapter_group_scales ?? null;
   if (typeof groupScales === 'string') {
@@ -297,6 +298,7 @@ function presetDataFromRow(row: Record<string, any> | null): {
     mm3AdapterPath: row?.mm3_adapter_path ?? null,
     yue2ArAdapterPath: row?.yue2_ar_adapter_path ?? null,
     yue2NarAdapterPath: row?.yue2_nar_adapter_path ?? null,
+    flashLmAdapterPath: row?.flash_lm_adapter_path ?? null,
   };
 }
 
@@ -547,6 +549,39 @@ export function pointMm3PresetsAt(ds: { slug: string; lyricsSetId?: number }, re
     }
   } catch (err: any) {
     console.warn(`[Training] MM3 preset update failed: ${err?.message ?? err}`);
+  }
+  return updated;
+}
+
+/**
+ * "Use this rung" on a Flash LM ladder: point the dataset's album presets at
+ * `ref` (absolute weights file). A preset follows when it is the lyrics set the
+ * dataset exported to, or when its Flash column holds a file under one of
+ * `runDirs` (this dataset's runs), so re-picks and hand-linked albums move too.
+ * With `ref` null, those run-held presets are cleared instead (run deleted).
+ * Returns the number of presets changed.
+ */
+export function pointFlashPresetsAt(ds: { lyricsSetId?: number }, runDirs: string[], ref: string | null): number {
+  const inRun = (p: string) => runDirs.some(dir => {
+    const rel = path.relative(path.resolve(dir), path.resolve(p));
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  let updated = 0;
+  for (const preset of getAllPresets()) {
+    const stored = typeof preset.flash_lm_adapter_path === 'string' ? preset.flash_lm_adapter_path : '';
+    if (ref && stored && normPath(stored) === normPath(ref)) continue;
+    const follows = (stored && inRun(stored)) || (!!ref && !!ds.lyricsSetId && preset.lyrics_set_id === ds.lyricsSetId);
+    if (!follows) continue;
+    const data = presetDataFromRow(preset);
+    data.flashLmAdapterPath = ref;
+    upsertPreset(preset.lyrics_set_id, data);
+    updated++;
+    console.log(`[Training] Album preset (lyrics set ${preset.lyrics_set_id}) flash_lm_adapter_path → ${ref ?? 'none'}`);
+  }
+  // The exported-to album may have no preset row yet; give it one.
+  if (ref && ds.lyricsSetId && !getPreset(ds.lyricsSetId)) {
+    upsertPreset(ds.lyricsSetId, { flashLmAdapterPath: ref });
+    updated++;
   }
   return updated;
 }

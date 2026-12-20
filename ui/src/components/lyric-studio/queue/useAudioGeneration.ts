@@ -183,6 +183,9 @@ export function useAudioGeneration({ profiles, showToast: _showToast }: UseAudio
     if (backendId === MM3_BACKEND_ID) {
       gps.setBackendParam('mm3LmAdapter', lmAdapterEnabled() ? preset?.mm3_adapter_path || '' : '');
     }
+    if (backendId === 'flash') {
+      gps.setBackendParam('flashLmAdapter', lmAdapterEnabled() ? preset?.flash_lm_adapter_path || '' : '');
+    }
 
     // Mastering reference from album preset (does NOT force-enable — respects global toggle).
     // ACE only: the timbre reference is an ACE-Step conditioning input and the

@@ -1,5 +1,5 @@
 // ArtistSettingsPanel.tsx — Right panel: artist selector + cover settings + generate
-import React from 'react';
+import React, { useState } from 'react';
 import { Guitar, Disc3, Zap, Music, Loader2, Type, X, Mic, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { EditableSlider } from '@/components/cover-studio/EditableSlider';
@@ -44,6 +44,7 @@ interface ArtistSettingsPanelProps {
   genProgress: number;
   genStage: string;
   onGenerate: () => void;
+  onQueuePresets: (presets: readonly AlbumPreset[]) => void;
   /** Under the Generate button (the Drafts fold). */
   footer?: React.ReactNode;
   onCancel: () => void;
@@ -60,12 +61,20 @@ export const ArtistSettingsPanel: React.FC<ArtistSettingsPanelProps> = (props) =
     noFsq, onNoFsqChange, instrumental, onInstrumentalChange,
     tempoScale, onTempoScale, pitchShift, onPitchShift, analysis, bpmCorrection, keyOverride,
     artistCaption, onArtistCaptionChange,
-    canGenerate, isGenerating, genProgress, genStage, onGenerate, onCancel,
+    canGenerate, isGenerating, genProgress, genStage, onGenerate, onQueuePresets, onCancel,
     isGeneratingCaption, onRegenerateCaption,
   } = props;
 
   const { t } = useTranslation();
-  const presetsWithAdapters = artistPresets.filter(p => p.preset?.adapter_path);
+  const presetsWithAdapters = artistPresets.filter(
+    (entry): entry is typeof entry & { preset: AlbumPreset } => !!entry.preset?.adapter_path,
+  );
+  const [batch, setBatch] = useState<{ artistId: number | null; ids: number[] } | null>(null);
+  const batchOpen = batch !== null && batch.artistId === selectedArtistId && presetsWithAdapters.length > 1;
+  const selectedPresets = batchOpen ? presetsWithAdapters.filter(p => batch.ids.includes(p.lsId)) : [];
+  const allSelected = selectedPresets.length === presetsWithAdapters.length;
+  const setBatchIds = (ids: number[]) => setBatch({ artistId: selectedArtistId, ids });
+  const canSubmit = canGenerate && (!batchOpen || selectedPresets.length > 0);
   const effectiveKey = keyOverride || analysis?.key || null;
 
   return (
@@ -78,7 +87,7 @@ export const ArtistSettingsPanel: React.FC<ArtistSettingsPanelProps> = (props) =
           <span className="text-[10px] font-normal text-zinc-500">(optional)</span>
           {selectedArtistId && (
             <button
-              onClick={onClearArtist}
+              onClick={() => { setBatch(null); onClearArtist(); }}
               className="ml-auto flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition-colors"
             >
               <X className="w-3 h-3" />
@@ -92,34 +101,66 @@ export const ArtistSettingsPanel: React.FC<ArtistSettingsPanelProps> = (props) =
             <p className="text-[10px] text-zinc-600 dark:text-zinc-400 mt-1">Describe the target style below, or add artists in Lyric Studio for adapter-powered covers.</p>
           </div>
         ) : (
-          <CoverArtistGrid artists={artists} loading={isLoadingArtists} selectedArtistId={selectedArtistId} onSelectArtist={onSelectArtist} />
+          <CoverArtistGrid artists={artists} loading={isLoadingArtists} selectedArtistId={selectedArtistId}
+            onSelectArtist={artist => { setBatch(null); onSelectArtist(artist); }} />
         )}
 
         {/* Album selector */}
         {presetsWithAdapters.length > 1 && (
-          <div className="flex items-center gap-2">
-            <ParamLabel
-              label="Album"
-              className="text-[10px] font-medium text-zinc-500 uppercase whitespace-nowrap"
-              info="Which album preset to apply. Appears only when the selected artist has more than one album with an adapter; each preset can carry its own adapter and reference track for the render."
-            />
-            <StyledSelect
-              accent="cyan"
-              value={artistPresets.findIndex(p => p.preset === selectedPreset)}
-              onChange={(idx) => {
-                const chosen = artistPresets[idx];
-                if (chosen?.preset) {
-                  onSelectPreset(chosen.preset);
-                }
-              }}
-              options={presetsWithAdapters.map(p => ({ value: artistPresets.indexOf(p), label: p.album }))}
-              className="flex-1"
-            />
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              {!batchOpen && <>
+                <ParamLabel
+                  label="Album"
+                  className="text-[10px] font-medium text-zinc-500 uppercase whitespace-nowrap"
+                  info="Which album preset to apply. Appears only when the selected artist has more than one album with an adapter; each preset can carry its own adapter and reference track for the render."
+                />
+                <StyledSelect
+                  accent="cyan"
+                  value={selectedPreset?.lyrics_set_id ?? -1}
+                  onChange={(id) => {
+                    const chosen = presetsWithAdapters.find(p => p.lsId === id);
+                    if (chosen) onSelectPreset(chosen.preset);
+                  }}
+                  options={presetsWithAdapters.map(p => ({ value: p.lsId, label: p.album }))}
+                  className="flex-1"
+                />
+              </>}
+              <button type="button" aria-expanded={batchOpen}
+                className="ml-auto rounded-md border border-zinc-400/30 px-2 py-1 text-xs hover:bg-zinc-400/10"
+                onClick={() => {
+                  if (batchOpen) setBatch(null);
+                  else {
+                    const first = presetsWithAdapters.find(p => p.lsId === selectedPreset?.lyrics_set_id) ?? presetsWithAdapters[0];
+                    setBatchIds([first.lsId]);
+                  }
+                }}>
+                {batchOpen ? t('common.cancel', 'Cancel') : t('cover.queueMultiplePresets', 'Queue multiple presets')}
+              </button>
+            </div>
+            {batchOpen && (
+              <div className="rounded-lg border border-cyan-500/20 p-2 space-y-2">
+                <Toggle accent="cyan" size="sm" checked={allSelected}
+                  onChange={checked => setBatchIds(checked ? presetsWithAdapters.map(p => p.lsId) : [])}
+                  label={t('library.selectAll', 'Select all')}
+                  aria-label={t('library.selectAll', 'Select all')}
+                  info={t('cover.selectAllPresetsInfo', 'Select every listed album preset, or clear the selection. Add to Queue submits the selected presets in list order.')}
+                />
+                <div className="max-h-48 space-y-2 overflow-y-auto border-t border-cyan-500/20 pt-2">
+                  {presetsWithAdapters.map(({ lsId, album }) => (
+                    <Toggle key={lsId} accent="cyan" size="sm" label={album} aria-label={album}
+                      checked={batch.ids.includes(lsId)}
+                      onChange={checked => setBatchIds(checked ? [...batch.ids, lsId] : batch.ids.filter(id => id !== lsId))}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* Selected preset info */}
-        {selectedPreset && (
+        {!batchOpen && selectedPreset && (
           <div className="rounded-lg bg-cyan-500/5 border border-cyan-500/20 px-3 py-2 space-y-1">
             {selectedPreset.adapter_path && (
               <div className="flex items-center gap-2">
@@ -276,13 +317,18 @@ export const ArtistSettingsPanel: React.FC<ArtistSettingsPanelProps> = (props) =
             </button>
           </div>
         )}
-        <button onClick={onGenerate} disabled={!canGenerate}
+        <button type="button" onClick={() => {
+          if (batchOpen) onQueuePresets(selectedPresets.map(p => p.preset));
+          else onGenerate();
+        }} disabled={!canSubmit}
           className={`w-full flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl text-sm font-bold transition-all duration-300 shadow-lg
-            ${canGenerate
+            ${canSubmit
               ? 'bg-gradient-to-r from-cyan-500 to-teal-500 hover:from-cyan-400 hover:to-teal-400 text-white shadow-cyan-500/20 hover:shadow-cyan-400/30 hover:scale-[1.02]'
               : 'bg-zinc-200 dark:bg-white/5 text-zinc-600 dark:text-zinc-400 cursor-not-allowed shadow-none'}`}>
           <Disc3 className="w-4 h-4" />
-          {isGenerating ? t('cover.addToQueue', 'Add to Queue') : t('cover.generateCover')}
+          {batchOpen
+            ? t('cover.addPresetCountToQueue', 'Add to queue ({{count}})', { count: selectedPresets.length })
+            : isGenerating ? t('cover.addToQueue', 'Add to Queue') : t('cover.generateCover')}
         </button>
         {props.footer}
       </div>

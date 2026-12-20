@@ -1,6 +1,6 @@
 import { projectQuery } from '@/queries/global-models/projection';
 import { vstPresetsApi } from '@/queries/global-models/presets';
-import type { MonitorStatus } from '@/queries/global-models/options';
+import type { MonitorAuditionRequest, MonitorStatusResponse } from '../../../server/src/contracts/vst';
 import { queryClient } from '@/queries/client';
 import type { ServerKey } from '@/queries/keys';
 import { monitorOptions, openGuisOptions, vstChainOptions, vstScanOptions } from '@/queries/global-models/options';
@@ -67,6 +67,7 @@ interface VstChainState {
   monitorPaused: boolean;
   monitorPosition: number;
   monitorDuration: number;
+  monitorStatus: MonitorStatusResponse | null;
   // track currently loaded in monitor — needed for restart
   monitorTrackPath: string;
 
@@ -92,6 +93,8 @@ interface VstChainState {
   resumeMonitor: () => Promise<void>;
   switchMonitorTrack: (trackPath: string) => Promise<void>;
   seekMonitor: (position: number) => Promise<void>;
+  auditionMonitor: (patch: MonitorAuditionRequest) => Promise<void>;
+  saveMonitor: () => Promise<number | null>;
   pollMonitorStatus: () => Promise<void>;
   loadPresets: () => Promise<void>;
   /** Save the current chain under `name`: updates the one preset with that
@@ -157,6 +160,7 @@ export const useVstChainStore = create<VstChainState>((set, get) => {
   monitorPaused: false,
   monitorPosition: 0,
   monitorDuration: 0,
+  monitorStatus: null,
   monitorTrackPath: '',
   ...attachPresets(set),
 
@@ -332,6 +336,21 @@ export const useVstChainStore = create<VstChainState>((set, get) => {
     } catch { /* transport failure already toasted by the global handler */ }
   },
 
+  auditionMonitor: async patch => {
+    try {
+      await writeAndInvalidate(queryClient, () => vstApi.monitorAudition(patch),
+        keysPlan(monitorOptions().queryKey));
+    } catch { /* transport failure already toasted by the global handler */ }
+  },
+
+  saveMonitor: async () => {
+    try {
+      const result = await writeAndInvalidate(queryClient, vstApi.monitorSave,
+        keysPlan(monitorOptions().queryKey));
+      return result.saveSeq;
+    } catch { return null; /* transport failure already toasted by the global handler */ }
+  },
+
   pollMonitorStatus: async () => {
     try { await queryClient.query(monitorOptions()); }
     catch { /* Keep the last successful scoped projection. */ }
@@ -378,7 +397,8 @@ const detachVstProjections = [
     vstScanOptions().queryKey, data => useVstChainStore.setState({ plugins: data.plugins })),
   projectQuery<{ plugins: VstChainEntry[] }>(queryClient,
     vstChainOptions().queryKey, data => useVstChainStore.setState({ chain: data.plugins ?? [], chainLoaded: true })),
-  projectQuery<MonitorStatus>(queryClient, monitorOptions().queryKey, data => useVstChainStore.setState({
+  projectQuery<MonitorStatusResponse>(queryClient, monitorOptions().queryKey, data => useVstChainStore.setState({
+    monitorStatus: data,
     monitoring: data.running ?? false, monitorPaused: data.paused ?? false,
     monitorPosition: data.position ?? 0, monitorDuration: data.duration ?? 0,
   })),

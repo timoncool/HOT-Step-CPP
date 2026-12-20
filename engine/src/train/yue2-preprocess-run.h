@@ -551,17 +551,12 @@ static float * yp_read_native_48k(const std::string & path, int * T_out) {
 static float * yp_read_ffmpeg(const std::string & ffmpeg, const std::string & src, const std::string & tmp_wav,
                               int sr, int * T_out, std::string * err) {
     *T_out = 0;
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd), "\"%s\" -y -v error -i \"%s\" -ac 2 -ar %d -c:a pcm_f32le -f wav \"%s\"",
-             ffmpeg.c_str(), src.c_str(), sr, tmp_wav.c_str());
-#ifdef _WIN32
-    const std::string wrapped = "\"" + std::string(cmd) + "\"";  // cmd.exe strips the outer pair
-    const int         rc      = hs_system(wrapped);
-#else
-    const int rc = hs_system(cmd);
-#endif
+    // No shell (hs_spawn), so a file name is never parsed as a command; "file:"
+    // keeps a name that looks like a protocol or an option a plain file.
+    const int rc = hs_spawn({ ffmpeg, "-y", "-v", "error", "-i", "file:" + src, "-ac", "2", "-ar", std::to_string(sr),
+                              "-c:a", "pcm_f32le", "-f", "wav", "file:" + tmp_wav });
     if (rc != 0 || !pm_file_exists(tmp_wav)) {
-        *err = "ffmpeg exit " + std::to_string(rc);
+        *err = rc == -1 ? "cannot start " + ffmpeg : "ffmpeg exit " + std::to_string(rc);
         return nullptr;
     }
     FILE * wf = hs_fopen(tmp_wav, "rb");

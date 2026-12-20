@@ -4,11 +4,33 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flashAdapters, flashBackend, flashExtensions, flashLmScore, flashOptions, flashTriggerCaptions } from './index.js';
+import { flashAdapters, flashBackend, flashExtensions, flashLmScore, flashModelDefault, flashModelMeta, flashOptions, flashTriggerCaptions } from './index.js';
 import { flashCodesPath, validFlashCodes } from './codes.js';
 import { flashYue2Settings } from './yue2Render.js';
 
 const header = fs.readFileSync(fileURLToPath(new URL('../../../../../engine/src/flash/flash-pipeline.h', import.meta.url)), 'utf8');
+
+test('Flash model metadata describes only engine-listed registered weights', () => {
+  const diverse = 'flash-lm-king-diverse-bf16.gguf';
+  const standard = 'flash-lm-bf16.gguf';
+  const meta = flashModelMeta({ lm: [diverse, standard, 'custom.gguf'], dit: [], decoder: [] });
+  assert.deepEqual(Object.keys(meta.lm), [diverse, standard]);
+  assert.equal(meta.lm[diverse].label, 'King Diverse Flash LM');
+  assert.equal(meta.lm[diverse].quant, 'BF16');
+  assert.equal(meta.lm[standard].quant, 'F16');
+  assert.deepEqual(meta.dit, {});
+});
+
+test('Flash model defaults keep installed picks and recover when files disappear', () => {
+  const dit = 'flash-dit-bf16.gguf';
+  const saved = 'flash-dit-Q8_0.gguf';
+  assert.equal(flashModelDefault('dit', saved, [dit, saved]), saved);
+  assert.equal(flashModelDefault('dit', 'dit.gguf', [saved, dit]), dit);
+  assert.equal(flashModelDefault('dit', 'dit.gguf', [saved]), saved);
+  assert.equal(flashModelDefault('decoder', 'decoder.gguf', ['custom.gguf', 'flash-decoder-f16.gguf']), 'flash-decoder-f16.gguf');
+  assert.equal(flashModelDefault('lm', '', ['flash-lm-Q8_0.gguf', 'flash-lm-bf16.gguf']), 'flash-lm-Q8_0.gguf');
+  assert.equal(flashModelDefault('decoder', 'decoder.gguf', []), '');
+});
 
 // The knobs the top bar shows must start where the engine does, or a render with untouched
 // controls would not be the engine's default render.

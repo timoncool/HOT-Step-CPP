@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 
-const fields = ['adapter_path', 'lm_adapter_path', 'mm3_adapter_path', 'yue2_ar_adapter_path', 'yue2_nar_adapter_path'] as const;
+const fields = ['adapter_path', 'lm_adapter_path', 'mm3_adapter_path', 'yue2_ar_adapter_path', 'yue2_nar_adapter_path', 'flash_lm_adapter_path'] as const;
 type AdapterField = typeof fields[number];
 type Preset = Record<AdapterField, string | null> & {
   lyrics_set_id: number; artist_name: string; album: string | null;
@@ -37,7 +37,7 @@ function exists(field: AdapterField, ref: string, root: string): boolean {
     const rel = path.relative(dir, file);
     return !rel.startsWith('..') && !path.isAbsolute(rel) && !!stat(file)?.isFile();
   }
-  if (field === 'yue2_ar_adapter_path' || field === 'yue2_nar_adapter_path') {
+  if (field === 'yue2_ar_adapter_path' || field === 'yue2_nar_adapter_path' || field === 'flash_lm_adapter_path') {
     return path.isAbsolute(ref) && !!stat(ref)?.isFile();
   }
   // ACE accepts registry names as well as explicit file/PEFT/LoKR paths.

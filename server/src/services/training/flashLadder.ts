@@ -1,6 +1,7 @@
 // training/flashLadder.ts — a Flash LM run's checkpoint ladder: the takes saved per rung, a
 // render on demand, scores, and "Use this rung", which makes that step the dataset's adapter
-// (the generation picker's `flashLmAdapter`; the UI sets it from the returned ref).
+// (the generation picker's `flashLmAdapter`; the UI sets it from the returned ref) and moves
+// the dataset's album presets onto it for Lyric Studio.
 //
 // The UI draws it with the same ladder review as MM3's and YuE2's. Rungs are the run's
 // saved adapters. Nothing here picks or badges a rung by loss: held-out loss ranked rungs
@@ -34,6 +35,7 @@ import {
   flashRunBytes, getFlashAlbumScore, listFlashRungScores, planFlashCleanup, runFlashCleanup, scoreFlashAlbum, scoreFlashRung,
 } from './flashReview.js';
 import { removeSync } from '../fsRemove.js';
+import { pointFlashPresetsAt } from './lyricStudioExport.js';
 
 const fail = (status: 400 | 404 | 409 | 503, error: string) => new TrainingOperationFailure(status, { error });
 const PREVIEW_BUSY = 'A checkpoint preview is rendering; try again when it ends.';
@@ -211,6 +213,7 @@ export function deleteFlashRun(datasetId: string, runName: string): Promise<{ ru
     const unlinked = !!linked && run.steps.some(s => sameRef(linked, flashAdapterFile(run.dir, s)));
     await removeRunFolder(run.run, () => assertRemovable(datasetId, run.run));
     if (unlinked) setLink(datasetId, null);
+    pointFlashPresetsAt({}, [run.dir], null);
     return { run: run.run, unlinked };
   });
 }
@@ -248,6 +251,8 @@ registerTrainingOperations('flash', (router, deps) => {
       if (activeJobForDataset(ds.id)) throw fail(409, 'A job is running for this dataset; pick a checkpoint when it ends.');
       const ref = chosenRef(run, pick.step);
       setLink(ds.id, ref);
+      try { pointFlashPresetsAt(ds, listFlashRuns(ds.id).map(r => r.dir), ref); }
+      catch (err) { console.warn(`[Training] Flash preset update failed: ${err instanceof Error ? err.message : err}`); }
       return { ref, plan: planFlashCleanup(run, pick.step, otherRunsItem(otherRuns(ds.id, run.run))) };
     }));
   }));

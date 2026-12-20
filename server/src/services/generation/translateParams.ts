@@ -159,6 +159,9 @@ export function translateParams(params: any): AceRequest {
   if (params.timbreReferenceStrength !== undefined) req.timbre_reference_strength = params.timbreReferenceStrength;
   if (params.repaintingStart !== undefined) req.repainting_start = params.repaintingStart;
   if (params.repaintingEnd !== undefined) req.repainting_end = params.repaintingEnd;
+  // Repaint seam (Song Builder, Repaint Layer). Unset = engine hard splice.
+  if (params.repaintInjectionRatio !== undefined) req.repaint_injection_ratio = params.repaintInjectionRatio;
+  if (params.repaintCrossfadeFrames !== undefined) req.repaint_crossfade_frames = params.repaintCrossfadeFrames;
   if (params.seedStrength !== undefined) req.seed_strength = params.seedStrength;
   if (params.evictLm) req.evict_lm = true;
   if (params.vaeChunk) req.vae_chunk = params.vaeChunk;

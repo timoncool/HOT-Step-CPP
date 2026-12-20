@@ -9,9 +9,7 @@ A live streaming performance mode. Instead of queuing one song and waiting for i
 
 The "STORM" entry in the sidebar (`/storm`). The engine must be ready first.
 
-STORM runs on ACE-Step 1.5 and YuE2, and the sidebar lists it only while one of them is active. MiniMax-Music3 does not support STORM. The page and server also have Stable Audio 3 slot and drift code, described below, but the Stable Audio 3 backend reports no streaming support, so with it active the sidebar hides STORM and opening `/storm` moves the app to Custom-Gen.
-
-<!-- TODO(verify): the Stable Audio 3 capability manifest reports streaming: false (server/src/services/backends/sa3/index.ts), so with SA3 active the sidebar hides STORM, the app moves an open /storm to Custom-Gen, and the page shows "Not supported by the active backend". The STORM page and server have SA3 slot and drift code, so the flag looks wrong; confirm before documenting SA3 access. -->
+STORM runs on ACE-Step 1.5, YuE2 and Stable Audio 3, and the sidebar lists it only while one of them is active. MiniMax-Music3 does not support STORM. With Stable Audio 3 active, each slot is one Stable Audio 3 render from the caption alone.
 
 Starting a stream while any job is active in the generation queue is refused ("N generation job(s) active — wait for the queue to drain before streaming"). Once a stream is running, other generations can still be queued: each slot takes the shared GPU lane in turn, so queued work runs between slots.
 

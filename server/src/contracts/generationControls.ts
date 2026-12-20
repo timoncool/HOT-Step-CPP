@@ -252,6 +252,8 @@ export const generationControlsSchema = z.object({
   coverNoiseMethod: z.unknown().optional(), // string, unset
   repaintingStart: z.unknown().optional(), // number, unset
   repaintingEnd: z.unknown().optional(), // number, unset
+  repaintInjectionRatio: z.unknown().optional(), // number 0-1, unset (no injection)
+  repaintCrossfadeFrames: z.unknown().optional(), // number, unset (hard splice)
   seedStrength: z.unknown().optional(), // number, unset
   evictLm: z.unknown().optional(), // boolean, default false
   vaeChunk: z.unknown().optional(), // number | boolean, unset

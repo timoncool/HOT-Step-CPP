@@ -7,7 +7,7 @@ import { revealDownload, exportSongsZip } from './services/shellTransport';
 // Playback is managed by playbackStore — App.tsx just renders WaveSurfer
 // DOM hosts and wires their callbacks to the store.
 
-import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { viewFromUrl, urlForView } from './app/viewRoutes';
 import { KitGallery } from './components/shared/kit/KitGallery';
 import { RestartingOverlay, ServerOfflineOverlay } from './app/ServerOverlays';
@@ -31,7 +31,9 @@ import { bridgeEvents } from './queries/sseBridge';
 import { SONG_VIEWS } from './queries/shell-queue/songs';
 import { Sidebar } from './components/sidebar/Sidebar';
 import { CreatePanel } from './components/create/CreatePanel';
-import { CreateBuildTab, CreateTabs } from './components/create/CreateBuildTab';
+import { CreateTabs } from './components/create/CreateTabs';
+// Build tab body carries abcjs and the YuE2 build modules: fetched when the tab first opens.
+const CreateBuildTab = lazy(() => import('./components/create/CreateBuildTab').then(m => ({ default: m.CreateBuildTab })));
 import { SongList } from './components/library/SongList';
 import { StreamWaveform } from './components/player/StreamWaveform';
 import { enqueueSimpleGen, clearFinishedFromAudioQueue } from './stores/audioGenQueueStore';
@@ -424,7 +426,7 @@ const AppContent: React.FC = () => {
   }, [discoMode, settings.discoKickExtract, t]);
 
   // Play a song from the library (used by SongList, RightSidebar)
-  const playSong = useCallback((song: Song) => {
+  const playSong = useCallback((song: Song, list?: Song[]) => {
     if (currentTrack?.id === song.id) {
       pbTogglePlay();
       return;
@@ -438,7 +440,10 @@ const AppContent: React.FC = () => {
       return;
     }
     setSelectedSong(song);
-    playFromList(songToTrack(song), songs.map(songToTrack), 'library');
+    // The list the user clicked in (filtered, sorted), so the queue plays what is on screen.
+    // Live renders have no file yet and stay out of it.
+    const queue = (list ?? songs).filter(s => !s.streamJobId);
+    playFromList(songToTrack(song), queue.map(songToTrack), 'library');
   }, [currentTrack?.id, songs]);
 
   // Notification click: open the finished song in the details panel.
@@ -637,6 +642,15 @@ const AppContent: React.FC = () => {
       showToast(`Rename failed: ${err.message}`, 'error');
     }
   }, [token, handleSongUpdate]);
+
+  const handleRate = useCallback(async (song: Song, rating: number | null) => {
+    try {
+      const { song: updated } = await songApi.update(song.id, { rating });
+      handleSongUpdate({ ...song, ...updated, rating: updated.rating });
+    } catch (err: any) {
+      showToast(`Rating failed: ${err.message}`, 'error');
+    }
+  }, [handleSongUpdate]);
 
   // ── Player Logic ──
   // All playback state and logic lives in playbackStore.
@@ -858,6 +872,7 @@ const AppContent: React.FC = () => {
               songs={songs.filter(s => getSongSource(s) === 'insta-gen')}
               currentSongId={currentSong?.id}
               onPlay={playSong}
+              onRate={handleRate}
               onDelete={handleDelete}
               onBulkDelete={handleBulkDelete}
               onSelect={setSelectedSong}
@@ -900,6 +915,7 @@ const AppContent: React.FC = () => {
               songs={songs}
               currentSongId={currentSong?.id}
               onPlay={playSong}
+              onRate={handleRate}
               onDelete={handleDelete}
               onBulkDelete={handleBulkDelete}
               onCompare={(ids) => { setPendingCompareSongs(ids); navigateTo('compare-studio'); }}
@@ -950,7 +966,7 @@ const AppContent: React.FC = () => {
     return (
       <div className="flex flex-1 min-w-0 min-h-0 flex-col">
       <CreateTabs tab={createTab} onTab={setCreateTab} />
-      {createTab === 'build' && <CreateBuildTab token={token} getParams={() => {
+      {createTab === 'build' && <Suspense fallback={null}><CreateBuildTab token={token} getParams={() => {
         const content = createParamsRef.current?.();
         return content ? enrichCreateParams(content) as Record<string, unknown> : null;
       }} onSave={(params) => {
@@ -960,7 +976,7 @@ const AppContent: React.FC = () => {
         void enqueueSimpleGen(body, token, handleSongCreated, { kind: 'create', params: body }, false);
       }}
         savedSessions={savedBuildSessions}
-        onOneShot={() => setCreateTab('oneshot')} />}
+        onOneShot={() => setCreateTab('oneshot')} /></Suspense>}
       <div className={`flex flex-1 min-w-0 min-h-0
         min-[1024px]:flex-row max-[1023px]:flex-col
         min-[1024px]:overflow-clip max-[1023px]:overflow-visible
@@ -1024,6 +1040,7 @@ const AppContent: React.FC = () => {
             ]}
             currentSongId={currentSong?.id}
             onPlay={playSong}
+            onRate={handleRate}
             onDelete={handleDelete}
             onBulkDelete={handleBulkDelete}
             onSelect={setSelectedSong}

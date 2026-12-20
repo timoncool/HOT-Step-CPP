@@ -136,6 +136,8 @@ export interface AlbumPreset {
    *  is two experts and a stack needs both — the AR plans, the NAR renders. */
   yue2_ar_adapter_path?: string;
   yue2_nar_adapter_path?: string;
+  /** Flash LM adapter, absolute weights file; "Use this rung" on a Flash ladder sets it. */
+  flash_lm_adapter_path?: string;
   created_at: string;
 }
 
@@ -346,6 +348,8 @@ export const lireekApi = {
     mm3_adapter_path?: string;
     yue2_ar_adapter_path?: string;
     yue2_nar_adapter_path?: string;
+    /** Omitted keeps the stored value; null clears it. */
+    flash_lm_adapter_path?: string | null;
   }): Promise<{ preset: AlbumPreset }> =>
     api(`/api/lireek/lyrics-sets/${lyricsSetId}/preset`, { method: 'PUT', body: params }),
 

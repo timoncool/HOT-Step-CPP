@@ -5,7 +5,10 @@
 //   1. Match Levels  — Mid/Side RMS analysis & loudness matching
 //   2. Match Frequencies — FFT spectral analysis → FIR correction filter → convolve
 //   3. Correct Levels — Iterative RMS feedback loop
-//   4. Finalize — Hyrax brickwall limiter → peak normalize
+//   4. Finalize — Hyrax brickwall limiter → undo the reference normalisation
+//
+// Checked against matchering 2.0.6 on the same 44.1 kHz input: FIR taps,
+// RMS coefficients and output agree to float32 rounding.
 //
 // Dependencies: pocketfft (header-only FFT, MIT license)
 //
@@ -41,7 +44,6 @@ struct MasteringConfig {
     float min_value             = 1e-6f;
     int   lin_log_oversampling  = 4;
     float lowess_frac           = 0.0375f;
-    int   lowess_it             = 0;
     float lowess_delta          = 0.001f;
     // Hyrax limiter
     float limiter_attack_ms     = 1.0f;
@@ -128,101 +130,125 @@ static std::vector<float> mg_batch_rms(const float * x, int piece_size, int n_pi
 }
 
 // ─── LOWESS Smoother ────────────────────────────────────────────────
-// Simplified LOWESS (locally weighted scatterplot smoothing)
-// Matches statsmodels.nonparametric.lowess behavior for spectral smoothing
+// Local linear LOWESS on x = linspace(0, 1, n), with the semantics of
+// statsmodels.nonparametric.lowess at it=0 (no robustness passes):
+//   - the neighbourhood is the k = int(frac*n) nearest points in total,
+//     slid along x so it stays centred where the data allows;
+//   - tricube weights over the neighbourhood radius;
+//   - with delta > 0, a regression runs at the farthest point within delta
+//     of the previous fit and the points between are linearly interpolated.
 
-static std::vector<float> mg_lowess(const float * y, int n, float frac, int niter, float delta) {
-    std::vector<float> result(n);
-    int h = std::max(1, (int) std::ceil(frac * n));
+static std::vector<double> mg_lowess(const std::vector<double> & y, double frac, double delta) {
+    const int n = (int) y.size();
+    std::vector<double> fit(n, 0.0);
+    std::vector<double> x(n), w(n);
+    const double step = 1.0 / (n - 1);
+    for (int i = 0; i < n; i++) x[i] = i * step;
+    x[n - 1] = 1.0;
 
-    // Precompute x positions (uniform 0..1)
-    std::vector<float> x(n);
-    for (int i = 0; i < n; i++) x[i] = (float) i / std::max(1, n - 1);
+    const int k = std::clamp((int) (frac * n + 1e-10), 2, n);
+    int left = 0, right = k;   // neighbourhood is [left, right)
 
-    std::vector<float> residuals(n, 0.0f);
-
-    for (int iter = 0; iter <= niter; iter++) {
-        int last_fit = -1;
-        float last_val = 0.0f;
-
-        for (int i = 0; i < n; i++) {
-            // Skip points within delta of last fit
-            if (iter == 0 && delta > 0 && last_fit >= 0
-                && x[i] - x[last_fit] < delta && i < n - 1) {
-                continue;
-            }
-
-            // Find bandwidth: distance to h-th nearest neighbor
-            // Simple: use h neighbors on each side
-            int lo = std::max(0, i - h);
-            int hi = std::min(n - 1, i + h);
-
-            float max_dist = 0.0f;
-            for (int j = lo; j <= hi; j++) {
-                max_dist = std::max(max_dist, std::abs(x[j] - x[i]));
-            }
-            if (max_dist < 1e-12f) max_dist = 1.0f;
-
-            // Compute tricube weights
-            double sum_w = 0, sum_wx = 0, sum_wy = 0;
-            double sum_wxx = 0, sum_wxy = 0;
-            for (int j = lo; j <= hi; j++) {
-                float u = std::abs(x[j] - x[i]) / max_dist;
-                float w = (u < 1.0f) ? (1.0f - u * u * u) : 0.0f;
-                w = w * w * w;  // tricube
-                if (iter > 0) {
-                    // Bisquare robustness weight
-                    float r = std::abs(residuals[j]);
-                    float med_r = 1.0f;  // simplified
-                    float ru = r / (6.0f * med_r);
-                    float rw = (ru < 1.0f) ? (1.0f - ru * ru) * (1.0f - ru * ru) : 0.0f;
-                    w *= rw;
-                }
-                sum_w   += w;
-                sum_wx  += w * x[j];
-                sum_wy  += w * y[j];
-                sum_wxx += w * x[j] * x[j];
-                sum_wxy += w * x[j] * y[j];
-            }
-
-            // Weighted linear regression
-            double denom = sum_w * sum_wxx - sum_wx * sum_wx;
-            if (std::abs(denom) < 1e-12) {
-                result[i] = (sum_w > 0) ? (float) (sum_wy / sum_w) : y[i];
-            } else {
-                double beta1 = (sum_w * sum_wxy - sum_wx * sum_wy) / denom;
-                double beta0 = (sum_wy - beta1 * sum_wx) / sum_w;
-                result[i] = (float) (beta0 + beta1 * x[i]);
-            }
-
-            if (last_fit >= 0 && i > last_fit + 1) {
-                // Interpolate skipped points
-                float slope = (result[i] - last_val) / (x[i] - x[last_fit]);
-                for (int k = last_fit + 1; k < i; k++) {
-                    result[k] = last_val + slope * (x[k] - x[last_fit]);
-                }
-            }
-
-            last_fit = i;
-            last_val = result[i];
+    auto fit_at = [&](int i) {
+        const double xi = x[i];
+        while (right < n && xi > (x[left] + x[right]) * 0.5) { left++; right++; }
+        const double radius = std::max(xi - x[left], x[right - 1] - xi);
+        double sum_w = 0.0;
+        int    nonzero = 0;
+        for (int j = left; j < right; j++) {
+            double u = std::abs(x[j] - xi) / radius;
+            double t = 1.0 - u * u * u;
+            w[j] = t * t * t;
+            sum_w += w[j];
+            nonzero += w[j] > 1e-12;
         }
+        if (nonzero < 2) { fit[i] = y[i]; return; }
+        double mean_x = 0.0;
+        for (int j = left; j < right; j++) { w[j] /= sum_w; mean_x += w[j] * x[j]; }
+        double var_x = 0.0;
+        for (int j = left; j < right; j++) var_x += w[j] * (x[j] - mean_x) * (x[j] - mean_x);
+        var_x = std::max(var_x, 1e-12);
+        double acc = 0.0;
+        for (int j = left; j < right; j++) {
+            acc += w[j] * (1.0 + (xi - mean_x) * (x[j] - mean_x) / var_x) * y[j];
+        }
+        fit[i] = acc;
+    };
 
-        // Fill remaining skipped points at the end
-        if (last_fit >= 0 && last_fit < n - 1) {
-            for (int k = last_fit + 1; k < n; k++) {
-                result[k] = last_val;
+    int i = 0, last = -1;
+    for (;;) {
+        fit_at(i);
+        if (last >= 0 && last < i - 1) {
+            const double denom = x[i] - x[last];
+            for (int j = last + 1; j < i; j++) {
+                double a = (x[j] - x[last]) / denom;
+                fit[j] = a * fit[i] + (1.0 - a) * fit[last];
             }
         }
-
-        // Compute residuals for robustness iteration
-        if (iter < niter) {
-            for (int i = 0; i < n; i++) {
-                residuals[i] = y[i] - result[i];
-            }
+        last = i;
+        if (last >= n - 1) break;
+        const double cut = x[last] + delta;
+        int kk = n - 1;   // no point beyond the cut: next fit is n-2, then n-1
+        for (int j = last + 1; j < n; j++) {
+            if (x[j] > cut) { kk = j; break; }
         }
+        i = std::max(kk - 1, last + 1);
     }
-    return result;
+    return fit;
 }
+
+// ─── Cubic spline (not-a-knot) ──────────────────────────────────────
+// Interpolating cubic with not-a-knot ends, i.e. scipy interp1d(kind="cubic").
+// Evaluation outside [x0, xn] extends the end pieces (fill_value="extrapolate").
+
+struct MgSpline {
+    std::vector<double> x, y, m;   // m = second derivatives at the knots
+
+    MgSpline(std::vector<double> xs, std::vector<double> ys) : x(std::move(xs)), y(std::move(ys)) {
+        const int n = (int) x.size();
+        assert(n >= 4);
+        m.assign(n, 0.0);
+        std::vector<double> h(n - 1);
+        for (int i = 0; i < n - 1; i++) h[i] = x[i + 1] - x[i];
+        // Unknowns m[1..n-2]; m[0] and m[n-1] are eliminated with the
+        // not-a-knot conditions (third derivative continuous at x1 and x[n-2]).
+        const int N = n - 2;
+        std::vector<double> a(N), b(N), c(N), d(N);
+        for (int r = 0; r < N; r++) {
+            int i = r + 1;
+            a[r] = h[i - 1];
+            b[r] = 2.0 * (h[i - 1] + h[i]);
+            c[r] = h[i];
+            d[r] = 6.0 * ((y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1]);
+        }
+        const double r0 = h[0] / h[1];
+        b[0] += h[0] * (1.0 + r0);
+        c[0] -= h[0] * r0;
+        const double r1 = h[n - 2] / h[n - 3];
+        b[N - 1] += h[n - 2] * (1.0 + r1);
+        a[N - 1] -= h[n - 2] * r1;
+        // Thomas algorithm
+        for (int r = 1; r < N; r++) {
+            double f = a[r] / b[r - 1];
+            b[r] -= f * c[r - 1];
+            d[r] -= f * d[r - 1];
+        }
+        m[N] = d[N - 1] / b[N - 1];
+        for (int r = N - 2; r >= 0; r--) m[r + 1] = (d[r] - c[r] * m[r + 2]) / b[r];
+        m[0]     = (1.0 + r0) * m[1] - r0 * m[2];
+        m[n - 1] = (1.0 + r1) * m[n - 2] - r1 * m[n - 3];
+    }
+
+    double operator()(double v) const {
+        const int n = (int) x.size();
+        int i = (int) (std::upper_bound(x.begin(), x.end(), v) - x.begin()) - 1;
+        i = std::clamp(i, 0, n - 2);
+        const double h = x[i + 1] - x[i];
+        const double p = x[i + 1] - v, q = v - x[i];
+        return m[i] * p * p * p / (6.0 * h) + m[i + 1] * q * q * q / (6.0 * h)
+             + (y[i] / h - m[i] * h / 6.0) * p + (y[i + 1] / h - m[i + 1] * h / 6.0) * q;
+    }
+};
 
 // ─── Sinc Resampler ─────────────────────────────────────────────────
 // Quality sinc interpolation for sample rate conversion (e.g. reference → 48000 Hz)
@@ -335,9 +361,10 @@ static std::vector<float> mg_fftconvolve(const float * signal, int n_sig,
 // ─── Spectral Analysis & FIR Design ────────────────────────────────
 
 // Compute average magnitude spectrum of pieces
-// Uses boxcar (rectangular) window with no overlap, matching Python matchering's
-// scipy.signal.stft(window='boxcar', noverlap=0).
-static std::vector<float> mg_avg_spectrum(const float * pieces, int piece_size,
+// Boxcar window, no overlap, frames that fit whole, magnitudes scaled by
+// 1/fft_size like scipy.signal.stft's default "spectrum" scaling (the scale
+// matters only where min_value clamps the target spectrum).
+static std::vector<double> mg_avg_spectrum(const float * pieces, int piece_size,
                                            int n_pieces, int fft_size) {
     size_t n_cpx = fft_size / 2 + 1;
     std::vector<double> avg_mag(n_cpx, 0.0);
@@ -371,12 +398,9 @@ static std::vector<float> mg_avg_spectrum(const float * pieces, int piece_size,
     }
 
     if (n_frames > 0) {
-        for (size_t i = 0; i < n_cpx; i++) avg_mag[i] /= n_frames;
+        for (size_t i = 0; i < n_cpx; i++) avg_mag[i] /= (double) n_frames * fft_size;
     }
-
-    std::vector<float> result(n_cpx);
-    for (size_t i = 0; i < n_cpx; i++) result[i] = (float) avg_mag[i];
-    return result;
+    return avg_mag;
 }
 
 // Design FIR correction filter from target and reference spectra
@@ -395,46 +419,38 @@ static std::vector<float> mg_get_fir(const float * target_pieces, int target_pie
                                     n_ref_pieces, fft_size);
 
     // Correction curve: ref / target (avoid division by zero)
-    std::vector<float> correction(n_cpx);
+    std::vector<double> correction(n_cpx);
     for (size_t i = 0; i < n_cpx; i++) {
-        float t = std::max(tgt_spec[i], cfg.min_value);
-        float r = ref_spec[i];
-        correction[i] = r / t;
+        correction[i] = ref_spec[i] / std::max(tgt_spec[i], (double) cfg.min_value);
     }
 
-    // Map to log-frequency scale for LOWESS smoothing
-    int n_log = (int) n_cpx * cfg.lin_log_oversampling;
-    std::vector<float> log_correction(n_log);
+    // Frequencies as a fraction of Nyquist. The linear grid is the FFT bins;
+    // the log grid runs from 4/fft_size of Nyquist (bin 2) up to Nyquist with
+    // lin_log_oversampling points per bin, plus one.
+    const int n_log = (int) (n_cpx - 1) * cfg.lin_log_oversampling + 1;
+    std::vector<double> grid_lin(n_cpx), grid_log(n_log);
+    for (size_t i = 0; i < n_cpx; i++) grid_lin[i] = (double) i / (n_cpx - 1);
+    grid_lin[n_cpx - 1] = 1.0;
+    const double log_lo = std::log10(4.0 / fft_size);
     for (int i = 0; i < n_log; i++) {
-        // Log-spaced index into linear spectrum
-        float t     = (float) i / (n_log - 1);
-        float log_i = std::pow((float) (n_cpx - 1), t);
-        int   lo    = (int) log_i;
-        int   hi    = std::min(lo + 1, (int) n_cpx - 1);
-        float frac  = log_i - lo;
-        log_correction[i] = correction[lo] * (1.0f - frac) + correction[hi] * frac;
+        grid_log[i] = std::pow(10.0, log_lo + i * (-log_lo / (n_log - 1)));
     }
+    grid_log[n_log - 1] = 1.0;
 
-    // LOWESS smoothing
-    auto smoothed = mg_lowess(log_correction.data(), n_log,
-                              cfg.lowess_frac, cfg.lowess_it, cfg.lowess_delta);
+    // Linear bins -> log grid (cubic), LOWESS, log grid -> linear bins (cubic)
+    MgSpline to_log(grid_lin, correction);
+    std::vector<double> log_correction(n_log);
+    for (int i = 0; i < n_log; i++) log_correction[i] = to_log(grid_log[i]);
 
-    // Map back to linear scale
-    std::vector<float> correction_smooth(n_cpx);
-    for (size_t i = 0; i < n_cpx; i++) {
-        float t     = std::log((float) (i + 1)) / std::log((float) n_cpx);
-        float log_i = t * (n_log - 1);
-        int   lo    = (int) log_i;
-        int   hi    = std::min(lo + 1, n_log - 1);
-        float frac  = log_i - lo;
-        correction_smooth[i] = smoothed[lo] * (1.0f - frac) + smoothed[hi] * frac;
-    }
+    auto smoothed = mg_lowess(log_correction, cfg.lowess_frac, cfg.lowess_delta);
 
-    // Match Python matchering: zero DC bin, preserve raw bin[1]
-    correction_smooth[0] = 0.0f;
-    if (n_cpx > 1) {
-        correction_smooth[1] = correction[1];
-    }
+    MgSpline to_lin(grid_log, smoothed);
+    std::vector<double> correction_smooth(n_cpx);
+    for (size_t i = 0; i < n_cpx; i++) correction_smooth[i] = to_lin(grid_lin[i]);
+
+    // Zero the DC bin, keep the raw correction at bin 1
+    correction_smooth[0] = 0.0;
+    correction_smooth[1] = correction[1];
 
     // Build symmetric frequency response and IFFT to get FIR
     size_t n_fft = (n_cpx - 1) * 2;
@@ -456,15 +472,11 @@ static std::vector<float> mg_get_fir(const float * target_pieces, int target_pie
     int fir_len = fft_size;
     std::vector<float> fir(fir_len);
     int half = fir_len / 2;
+    // Symmetric Hann window
     for (int i = 0; i < fir_len; i++) {
         int src = (i - half + (int) n_fft) % (int) n_fft;
-        fir[i] = (float) fir_d[src];
-    }
-
-    // Apply Hann window to FIR
-    for (int i = 0; i < fir_len; i++) {
-        float w = 0.5f * (1.0f - std::cos(2.0f * (float) M_PI * i / (fir_len - 1)));
-        fir[i] *= w;
+        double w = 0.5 - 0.5 * std::cos(2.0 * M_PI * i / (fir_len - 1));
+        fir[i] = (float) (fir_d[src] * w);
     }
 
     return fir;
@@ -483,12 +495,31 @@ struct LevelAnalysis {
     int                n_loudest;
 };
 
+// Loudest pieces are those at or above the quadratic mean of the piece RMS
+// values; the match level is the quadratic mean of those pieces' RMS values.
+static float mg_loudest(const std::vector<float> & rmses, std::vector<int> * idx = nullptr) {
+    float avg = mg_rms(rmses.data(), (int) rmses.size());
+    std::vector<float> loud;
+    for (int i = 0; i < (int) rmses.size(); i++) {
+        if (rmses[i] >= avg) {
+            loud.push_back(rmses[i]);
+            if (idx) idx->push_back(i);
+        }
+    }
+    if (loud.empty()) {   // rounding with near-equal pieces; never seen, avoids 0/0
+        loud = rmses;
+        if (idx) for (int i = 0; i < (int) rmses.size(); i++) idx->push_back(i);
+    }
+    return mg_rms(loud.data(), (int) loud.size());
+}
+
 static LevelAnalysis mg_analyze_levels(const float * L, const float * R, int n,
                                         const MasteringConfig & cfg) {
     LevelAnalysis la;
-    la.piece_size = std::min((int) (cfg.max_piece_seconds * cfg.sample_rate), n);
-    la.divisions  = n / la.piece_size;
-    if (la.divisions < 1) la.divisions = 1;
+    // Split into equal pieces no longer than max_piece_seconds; the tail
+    // shorter than one piece is left out of the analysis.
+    la.divisions  = (int) (n / ((double) cfg.max_piece_seconds * cfg.sample_rate)) + 1;
+    la.piece_size = n / la.divisions;
 
     // Mid/Side
     la.mid.resize(n);
@@ -498,21 +529,8 @@ static LevelAnalysis mg_analyze_levels(const float * L, const float * R, int n,
     // Compute per-piece RMS on mid channel
     auto rmses = mg_batch_rms(la.mid.data(), la.piece_size, la.divisions);
 
-    // Average RMS
-    float avg_rms = 0.0f;
-    for (float r : rmses) avg_rms += r;
-    avg_rms /= rmses.size();
-
-    // Find loudest pieces (above average)
     std::vector<int> loud_indices;
-    for (int i = 0; i < (int) rmses.size(); i++) {
-        if (rmses[i] >= avg_rms) loud_indices.push_back(i);
-    }
-    if (loud_indices.empty()) {
-        // Fallback: use all pieces
-        for (int i = 0; i < (int) rmses.size(); i++) loud_indices.push_back(i);
-    }
-
+    la.match_rms = mg_loudest(rmses, &loud_indices);
     la.n_loudest = (int) loud_indices.size();
 
     // Concatenate loudest pieces
@@ -523,12 +541,6 @@ static LevelAnalysis mg_analyze_levels(const float * L, const float * R, int n,
         std::copy_n(la.mid.data() + src, la.piece_size, la.mid_loudest.data() + i * la.piece_size);
         std::copy_n(la.side.data() + src, la.piece_size, la.side_loudest.data() + i * la.piece_size);
     }
-
-    // Match RMS from loudest pieces
-    float loud_rms = 0.0f;
-    for (int idx : loud_indices) loud_rms += rmses[idx];
-    la.match_rms = loud_rms / loud_indices.size();
-
     return la;
 }
 
@@ -636,23 +648,27 @@ static std::vector<float> mg_lfilter(const BiquadCoeffs & c, const float * x, in
     return y;
 }
 
-// Zero-phase forward-backward filter — matches scipy.signal.filtfilt
+// Zero-phase one-pole smoother y[i] = (1-c) x[i] + c y[i-1], run forward then
+// backward, with scipy.signal.filtfilt's defaults: odd extension of 6 samples
+// at each end and each pass started in steady state on its first sample.
 static std::vector<float> mg_filtfilt_1pole(float coef, int n_samples, const float * x, int n) {
-    // Simple exponential smoothing forward-backward
-    float c = (float) std::exp(coef / n_samples);
-    float b = 1.0f - c;
+    const double c = std::exp((double) coef / n_samples);
+    const double b = 1.0 - c;
+    const int pad = 6;   // 3 * max(len(a), len(b))
 
-    std::vector<float> y(n);
-    // Forward pass
-    y[0] = b * x[0];
-    for (int i = 1; i < n; i++) {
-        y[i] = b * x[i] + c * y[i - 1];
+    std::vector<double> e(n + 2 * pad);
+    for (int i = 0; i < pad; i++) {
+        e[i]           = 2.0 * x[0] - x[pad - i];
+        e[n + pad + i] = 2.0 * x[n - 1] - x[n - 2 - i];
     }
-    // Backward pass
-    for (int i = n - 2; i >= 0; i--) {
-        y[i] = b * y[i] + c * y[i + 1];
-    }
-    return y;
+    for (int i = 0; i < n; i++) e[pad + i] = x[i];
+
+    double y = e[0];
+    for (double & v : e) { y = b * v + c * y; v = y; }
+    y = e.back();
+    for (auto it = e.rbegin(); it != e.rend(); ++it) { y = b * *it + c * y; *it = y; }
+
+    return std::vector<float>(e.begin() + pad, e.begin() + pad + n);
 }
 
 // ─── Hyrax Brickwall Limiter ────────────────────────────────────────
@@ -665,10 +681,10 @@ static void mg_limit(float * L, float * R, int n, const MasteringConfig & cfg) {
         rectified[i] = std::max(peak, cfg.threshold) / cfg.threshold;
     }
 
-    // Check if limiting is needed
+    // Check if limiting is needed (numpy isclose(x, 1.0) tolerance)
     bool all_below = true;
     for (int i = 0; i < n; i++) {
-        if (rectified[i] > 1.0f + 1e-6f) { all_below = false; break; }
+        if (rectified[i] > 1.0f + 1.001e-5f) { all_below = false; break; }
     }
     if (all_below) return;  // No limiting needed
 
@@ -771,22 +787,23 @@ static MasteringResult mastering_process(
     // ── Step 2: Match Levels ──
     fprintf(stderr, "[Mastering] Stage 1/4: Matching levels...\n");
 
-    // Normalize reference
+    // Normalize reference: a reference peaking below threshold is raised to it,
+    // and the finished master is lowered by the same factor after limiting, so
+    // the output peaks where the reference does. A reference at or above
+    // threshold is left alone.
     float ref_peak = std::max(mg_peak(ref_L_w.data(), rn), mg_peak(ref_R_w.data(), rn));
     float final_amp_coeff = 1.0f;
-    if (ref_peak > cfg.threshold) {
-        final_amp_coeff = ref_peak / cfg.threshold;
-        float norm = cfg.threshold / ref_peak;
-        mg_amplify(ref_L_w.data(), rn, norm);
-        mg_amplify(ref_R_w.data(), rn, norm);
+    if (ref_peak < cfg.threshold) {
+        final_amp_coeff = std::max(cfg.min_value, ref_peak / cfg.threshold);
+        mg_amplify(ref_L_w.data(), rn, 1.0f / final_amp_coeff);
+        mg_amplify(ref_R_w.data(), rn, 1.0f / final_amp_coeff);
     }
 
     auto tgt_la = mg_analyze_levels(tgt_L_w.data(), tgt_R_w.data(), tn, cfg);
     auto ref_la = mg_analyze_levels(ref_L_w.data(), ref_R_w.data(), rn, cfg);
 
     // RMS matching: amplify target to match reference
-    float rms_coeff = (tgt_la.match_rms > cfg.min_value)
-        ? ref_la.match_rms / tgt_la.match_rms : 1.0f;
+    float rms_coeff = ref_la.match_rms / std::max(cfg.min_value, tgt_la.match_rms);
     mg_amplify(tgt_la.mid.data(), tn, rms_coeff);
     mg_amplify(tgt_la.side.data(), tn, rms_coeff);
     mg_amplify(tgt_la.mid_loudest.data(), tgt_la.n_loudest * tgt_la.piece_size, rms_coeff);
@@ -822,8 +839,8 @@ static MasteringResult mastering_process(
         t_mid.join();
     }
 
-    // Trim convolution result to original length (centered)
-    int fir_half = (int) mid_fir.size() / 2;
+    // Trim the full convolution to the input length, centred ("same" mode)
+    int fir_half = ((int) mid_fir.size() - 1) / 2;
     std::vector<float> conv_mid(tn), conv_side(tn);
     for (int i = 0; i < tn; i++) {
         int src = i + fir_half;
@@ -840,26 +857,9 @@ static MasteringResult mastering_process(
         std::vector<float> clipped_mid = conv_mid;
         mg_clip(clipped_mid.data(), tn);
 
-        int divisions  = tn / tgt_la.piece_size;
-        if (divisions < 1) divisions = 1;
-        auto clipped_rmses = mg_batch_rms(clipped_mid.data(), tgt_la.piece_size, divisions);
-        float clipped_avg = 0;
-        for (float r : clipped_rmses) clipped_avg += r;
-        clipped_avg /= clipped_rmses.size();
-
-        // Find loudest clipped pieces
-        float clipped_match = 0;
-        int   clipped_count = 0;
-        for (float r : clipped_rmses) {
-            if (r >= clipped_avg) {
-                clipped_match += r;
-                clipped_count++;
-            }
-        }
-        if (clipped_count > 0) clipped_match /= clipped_count;
-
-        float correction = (clipped_match > cfg.min_value)
-            ? ref_la.match_rms / clipped_match : 1.0f;
+        auto  clipped_rmses = mg_batch_rms(clipped_mid.data(), tgt_la.piece_size, tgt_la.divisions);
+        float clipped_match = mg_loudest(clipped_rmses);
+        float correction    = ref_la.match_rms / std::max(cfg.min_value, clipped_match);
         mg_amplify(conv_mid.data(), tn, correction);
         mg_amplify(conv_side.data(), tn, correction);
     }

@@ -146,6 +146,19 @@ export function setBackendParamFor(backendId: string, key: string, v: unknown): 
   writeKey(scopedKey('hs-backendParams', backendId), { ...readScoped<Record<string, unknown>>('hs-backendParams', {}, backendId), [key]: v });
 }
 
+/** A supplied score and replay noise seed belong to the same Create draft. */
+export function setYue2ScoreInputs(abc?: string, noiseSeed?: Seed): void {
+  const backendId = 'yue2';
+  const active = activeBackendId() === backendId;
+  const current = active ? useGlobalParamsStore.getState().backendParams
+    : readKey<Record<string, unknown>>(scopedKey('hs-backendParams', backendId), readKey('hs-backendParams', {}));
+  if (!abc && noiseSeed === undefined
+      && current?.yue2Abc === undefined && current?.yue2NoiseSeed === undefined) return;
+  const next = { ...current, yue2Abc: abc, yue2NoiseSeed: noiseSeed };
+  writeKey(scopedKey('hs-backendParams', backendId), next);
+  if (active) useGlobalParamsStore.setState({ backendParams: next });
+}
+
 /** YuE2 mode's settings for Flash's Renderer: YuE2 (the server keeps what the
  *  renderer reads; the composer's knobs do nothing there). */
 export function yue2RendererSnapshot(): Record<string, unknown> {

@@ -30,6 +30,25 @@ test('seek keeps a pending pause and gets its own seekSeq', () => {
   assert.equal(s2.seq, 7);
 });
 
+test('save is stamped once and keeps the pending seek and audition settings', () => {
+  const state = mergeControl({}, { seek: 5, ab: 'raw', loopIn: 4, loopOut: 8 }, 10);
+  const save = mergeControl(state, { save: true }, 11);
+  assert.deepEqual(save, { ...state, save: true, saveSeq: 11, seq: 11 });
+  assert.equal(mergeControl(save, { ab: 'chain' }, 12).saveSeq, 11);
+  assert.equal(mergeControl(save, { save: true }, 13).saveSeq, 13);
+  assert.equal(mergeControl(save, { track: 'new.wav' }, 14, true).saveSeq, undefined);
+});
+
+test('track switch clears the loop and a pending seek while retaining session controls', () => {
+  const state = mergeControl({}, { track: 'a.wav', seek: 6, loopIn: 5, loopOut: 9, bypass: [true] }, 10, true);
+  const next = mergeControl(state, { track: 'b.wav', action: 'play' }, 11);
+  assert.equal(next.track, 'b.wav');
+  assert.equal(next.loopIn, null);
+  assert.equal(next.loopOut, null);
+  assert.equal(next.seek, null);
+  assert.deepEqual(next.bypass, [true]);
+});
+
 test('writer produces increasing seq and a parseable file with no temp left', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vstctl-'));
   const file = path.join(dir, 'monitor_control.json');

@@ -33,6 +33,7 @@ import { MidiFullVelocity, MidiProgramSelect } from './MidiTrackControls';
 import { usePersistedState } from '@/hooks/usePersistedState';
 import { ParamLabel } from '@/components/shared/controls/ParamLabel';
 import { Toggle } from '@/components/shared/controls/Toggle';
+import { StyledSelect } from '@/components/shared/controls/StyledSelect';
 import { useUpload } from '@/queries/writes';
 import { formatClock, formatDecimal } from '@/utils/format/format';
 import { errorMessage } from '@/utils/format/errorMessage';
@@ -665,15 +666,12 @@ export const MidiStudio: React.FC = () => {
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 pt-3 text-xs text-zinc-500 dark:border-white/5">
               <label className="flex items-center gap-1.5">
                 {t('midiStudio.perPage')}
-                <select value={jobPageSize} aria-label={t('midiStudio.perPage')}
-                  onChange={e => {
-                    const n = Number(e.target.value);
+                <StyledSelect size="sm" accent="purple" className="w-16" value={jobPageSize} aria-label={t('midiStudio.perPage')}
+                  options={JOB_PAGE_SIZES.map(n => ({ value: n, label: String(n) }))}
+                  onChange={n => {
                     setJobPageSize(n); setJobPage(1);
                     try { localStorage.setItem('hs-midi-jobs-pageSize', String(n)); } catch { /* ignore */ }
-                  }}
-                  className="rounded border border-zinc-200 bg-zinc-100 px-1 py-0.5 dark:border-white/10 dark:bg-black/20 dark:text-white">
-                  {JOB_PAGE_SIZES.map(n => <option key={n} value={n}>{n}</option>)}
-                </select>
+                  }} />
               </label>
               <span className="flex items-center gap-2">
                 <button type="button" disabled={jobPageShown <= 1} onClick={() => setJobPage(jobPageShown - 1)}

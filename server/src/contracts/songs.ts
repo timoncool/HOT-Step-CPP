@@ -11,7 +11,7 @@ export const SONG_FIELDS = [
   'id', 'user_id', 'title', 'lyrics', 'style', 'caption', 'audio_url', 'cover_url', 'duration', 'bpm', 'key_scale',
   'time_signature', 'tags', 'is_public', 'like_count', 'view_count', 'dit_model', 'generation_params', 'mastered_audio_url',
   'backend', 'created_at', 'latent_url', 'quality_scores', 'cover_art_subject', 'kick_stem_url', 'snare_stem_url',
-  'hihat_stem_url', 'disco_data_url', 'metadata_overrides', 'noadapter_audio_url',
+  'hihat_stem_url', 'disco_data_url', 'metadata_overrides', 'noadapter_audio_url', 'rating',
 ] as const;
 
 export interface Song {
@@ -51,6 +51,8 @@ export interface Song {
   /** Embed-tag overrides as a JSON string; '' when none. */
   metadata_overrides: string;
   noadapter_audio_url: string;
+  /** Star rating 1-5; null = unrated. */
+  rating: number | null;
 }
 
 /** GET /api/songs[?source=], newest first (created_at DESC), unpaginated. */
@@ -80,13 +82,14 @@ export type RecentSong = Pick<Song, 'id' | 'title' | 'audio_url' | 'mastered_aud
 export interface RecentSongsResponse { songs: RecentSong[] }
 
 /** Fields PATCH /api/songs/:id writes. Others in the body are ignored. `tags`
- *  (array) and `metadata_overrides` (object; null or '' clears) are also
- *  accepted. */
+ *  (array), `metadata_overrides` (object; null or '' clears) and `rating`
+ *  (integer 1-5; null clears) are also accepted. */
 export const SONG_EDITABLE_FIELDS = ['title', 'lyrics', 'style', 'caption', 'cover_url', 'is_public',
   'bpm', 'key_scale', 'time_signature', 'dit_model', 'cover_art_subject'] as const;
 export type SongPatch = Partial<Pick<Song, typeof SONG_EDITABLE_FIELDS[number]>> & {
   tags?: string[];
   metadata_overrides?: Record<string, unknown> | null | '';
+  rating?: number | null;
 };
 
 /** POST /api/songs/import (multipart `audio`, up to 50 files, optional

@@ -30,6 +30,8 @@ export interface Song {
   generationParams?: Record<string, any>;
   // User-edited embed-tag overrides (JSON string: { artist, album, year, comment }) (#60)
   metadata_overrides?: string;
+  /** Star rating 1-5; null/absent = unrated. */
+  rating?: number | null;
   created_at?: string;
   createdAt?: Date | string;
   // UI state

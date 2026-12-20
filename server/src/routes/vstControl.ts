@@ -8,6 +8,7 @@
 //    merges into the current state, so a pause cannot drop a pending track and
 //    a seek cannot drop a pending pause. A seek carries its own `seekSeq`, so
 //    the host applies each seek once even though the field stays in the file.
+//    Save works the same way, with its own saveSeq.
 
 import fs from 'fs';
 
@@ -15,10 +16,15 @@ export type MonitorControl = Record<string, unknown>;
 
 /** Merge `patch` into `state` (or replace it when `reset` is set) and stamp the
  *  given sequence number. Pure, so it is unit-testable. */
-export function mergeControl(state: MonitorControl, patch: MonitorControl, seq: number, reset = false): MonitorControl {
-  const next: MonitorControl = reset ? { ...patch } : { ...state, ...patch };
-  next.seq = seq;
+export function mergeControl(state: MonitorControl, patch: MonitorControl, seq: number, reset = false): MonitorControl & { seq: number } {
+  const next: MonitorControl & { seq: number } = { ...(reset ? {} : state), ...patch, seq };
+  if (typeof patch.track === 'string' && !reset) {
+    next.loopIn = null;
+    next.loopOut = null;
+    if (typeof patch.seek !== 'number') next.seek = null;
+  }
   if (typeof patch.seek === 'number') next.seekSeq = seq;
+  if (patch.save === true) next.saveSeq = seq;
   return next;
 }
 
@@ -64,10 +70,11 @@ export function createControlWriter(fileFn: () => string) {
   let state: MonitorControl = {};
   let seq = Date.now();
   return {
-    write(patch: MonitorControl, reset = false): MonitorControl {
-      state = mergeControl(state, patch, ++seq, reset);
-      writeJsonAtomic(fileFn(), state);
-      return state;
+    write(patch: MonitorControl, reset = false) {
+      const next = mergeControl(state, patch, ++seq, reset);
+      writeJsonAtomic(fileFn(), next);
+      state = next;
+      return next;
     },
     get state(): MonitorControl { return state; },
   };

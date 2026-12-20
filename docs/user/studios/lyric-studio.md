@@ -60,13 +60,14 @@ An external agent (Claude Code, Codex) can also drive Lyric Studio through the
    profile. Set a count to generate several at once, and an optional subject
    to steer the topic.
 6. Expand a generated song to edit its title, subject, BPM, key, duration,
-   lyrics, and its caption fields; each saves when you click away. Or click
+   and caption fields. These fields save when you click away. Or click
    **Refine** to have the refinement LLM write a revised copy, saved as a new
    song marked **Refined** (title and lyrics change; the metadata generated
    with them does not).
-   The lyric editor shows one card per `[Tag]` section. Edit a section's lines or
-   its tag in place, or click **Regenerate** on a card to have the refinement LLM
-   rewrite only that section; the other sections stay exactly as they were.
+   On a lyric section's card, click **Edit** to change its lines or **Add Tag**
+   to label an untagged section. **Edit Tag** changes an existing label. Click
+   **Save** to apply the edit. **Regenerate** uses your selected refinement model
+   to rewrite just that section.
 7. Click **Generate Audio** to queue a render from this song's lyrics and
    caption, or **Send to Custom-Gen** to open [Custom-Gen](create.md) with
    the lyrics, caption, title, artist, key/BPM and the album's adapter preset
@@ -215,6 +216,8 @@ both a username and a password or `UNSLOTH_KEYLESS=1` ("Keyless local Studio"
 in Settings). Ollama, LM Studio and llama.cpp are always listed, whether or not
 they are running. Three roles, Profiling, Generation and Refinement, each get an independent
 provider and model choice, all persisted locally in the browser.
+If you haven't saved a refinement selection, **Refine** and section
+**Regenerate** use the first available provider and its default model.
 
 Settings > AI Services > "LLM call timeout (ms)" sets `LLM_TIMEOUT_MS`, which
 defaults to 300000 ms, or 5 minutes. For streamed calls this limits the pause

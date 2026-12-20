@@ -1,11 +1,40 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, yue2RequestForJob, waitYue2PlanJob, Yue2PlanStuckError, yue2MovesMelody, yue2PlanMode, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
+import { releaseYue2RenderLane, coverScoreHealth, jobCover, mapYue2Params, planYue2Jobs, yue2RequestForJob, waitYue2PlanJob, Yue2PlanStuckError, yue2MovesMelody, yue2PlanMode, yue2PreviewAbc, yue2TrackReplayParams, type Yue2PreparedJob } from './generate.js';
 import { classifyYue2Score } from './scoreHealth.js';
 import { buildYue2LyricSchedule } from './lyricSchedule.js';
 import { yue2Seed, yue2SeedPlus } from './client.js';
 import type { GenerationJob } from '../../generation/jobTypes.js';
 import type { Yue2PersistedSelection } from './index.js';
+
+test('adapter notes explain missing style template and full caption dropout', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yue2-prompt-'));
+  const write = (name: string, metadata: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ __metadata__: metadata }));
+    const len = Buffer.alloc(8);
+    len.writeBigUInt64LE(BigInt(header.length));
+    const file = path.join(dir, `${name}.safetensors`);
+    fs.writeFileSync(file, Buffer.concat([len, header]));
+    return file;
+  };
+  const selection = (file: string): Yue2PersistedSelection => ({
+    ...pick, adapters: { ar: { path: '', scales }, nar: { path: file, scales } },
+  });
+  try {
+    const legacy = mapYue2Params({ caption: 'soft synths' }, selection(write('legacy', { trigger: 'tt' })));
+    assert.ok(legacy.notes.some(n => /records no style_template/.test(n)));
+    assert.equal(legacy.req.style, 'tt, soft synths');
+    const dropout = mapYue2Params({ caption: 'soft synths' }, selection(write('dropout', { trigger: 'tt', style_template: 'upstream', caption_dropout: 1 })));
+    assert.ok(dropout.notes.some(n => /caption dropout 1\.0/.test(n)));
+    const empty = mapYue2Params({ caption: '' }, selection(write('empty', { trigger: 'tt', style_template: 'upstream', caption_dropout: 1 })));
+    assert.ok(!empty.notes.some(n => /full Style Description is off-distribution/.test(n)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 
 // #S3: a cover job's source identity and approved ABC are captured into the
@@ -730,4 +759,16 @@ test('instrumental melody moves to Ins only without an adapter unless forced', (
   assert.equal(yue2MovesMelody({ yue2InstrumentalMode: 'resting' }, true), true);   // Cover Studio's instrumentalise
   assert.match(mapYue2Params({ caption: 'folk', yue2Abc: abc }, pick).req.abc!, /V: Vocal\nZ\|/);
   assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: abc, yue2InstrumentalMelody: 'keep' }, pick).req.abc, abc);
+});
+
+// #430: the score preview shows an instrumental as Continue renders it, and the
+// re-submitted score is not moved a second time.
+test('score preview moves an instrumental melody to Ins as the render would', () => {
+  const notes: string[] = [];
+  const shown = yue2PreviewAbc(abc, '', {}, false, notes);
+  assert.match(shown, /V: Vocal\nZ\|/);
+  assert.match(notes[0], /^Instrumental: moved/);
+  assert.equal(mapYue2Params({ caption: 'folk', yue2Abc: shown }, pick).req.abc, shown);
+  assert.equal(yue2PreviewAbc(abc, '[Verse]\nla la', {}, false, []), abc);   // sung: untouched
+  assert.equal(yue2PreviewAbc(abc, '', {}, true, []), abc);                 // adapter keeps Vocal (#401)
 });

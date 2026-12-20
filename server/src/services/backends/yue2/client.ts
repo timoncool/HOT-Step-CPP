@@ -38,6 +38,7 @@
 // matching minimax/client.ts's own workaround.
 
 import { config } from '../../../config.js';
+import { isEngineSuspended, enginePausedError } from '../../aceEngineProcess.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { hasLyricLines, type Yue2AlignWord } from './align.js';
@@ -475,7 +476,7 @@ async function yue2Post<T>(endpoint: string, body: unknown, timeoutMs: number): 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
     signal: AbortSignal.timeout(timeoutMs),
-  });
+  }).catch(err => { if (isEngineSuspended()) throw enginePausedError(); throw err; });
   if (!res.ok) throw new Error(await yue2ErrorMessage(res, `POST ${endpoint}`));
   return await res.json() as T;
 }

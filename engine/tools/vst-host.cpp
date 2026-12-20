@@ -19,6 +19,14 @@
 #include <algorithm>
 #include <mutex>
 #include <atomic>
+#ifndef _WIN32
+#include <unistd.h>  // getpid
+#include <sys/stat.h>
+#endif
+#ifdef __APPLE__
+#include <AudioToolbox/AudioToolbox.h>  // --monitor output unit
+#include <CoreAudio/CoreAudio.h>
+#endif
 
 // Windows headers MUST come before VST3 SDK to avoid IConnectionPoint collision
 // (ocidl.h defines COM IConnectionPoint, VST3 has Steinberg::Vst::IConnectionPoint)
@@ -183,7 +191,13 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
-    tresult PLUGIN_API restartComponent(int32) override { return kResultOk; }
+    // kLatencyChanged may arrive on any thread; the monitor loop picks it up at
+    // the next block boundary (monitor_check_latency).
+    tresult PLUGIN_API restartComponent(int32 flags) override {
+        if (flags & kLatencyChanged) latency_changed = true;
+        return kResultOk;
+    }
+    std::atomic<bool> latency_changed { false };
 
     tresult PLUGIN_API queryInterface(const TUID _iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(_iid, IComponentHandler::iid) ||
@@ -204,6 +218,21 @@ public:
             if (q) q->addPoint(0, c.value, idx);
         }
         pending.clear();
+    }
+
+    // Puts back edits a rejected parameter flush did not deliver. An edit made
+    // since then for the same parameter is newer and wins.
+    void requeue(IParameterChanges & src) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (int32 i = 0; i < src.getParameterCount(); i++) {
+            auto * q = src.getParameterData(i);
+            int32 offset = 0; ParamValue v = 0;
+            if (!q || q->getPointCount() < 1 || q->getPoint(q->getPointCount() - 1, offset, v) != kResultOk) continue;
+            const ParamID id = q->getParameterId();
+            bool newer = false;
+            for (auto & c : pending) newer = newer || c.id == id;
+            if (!newer) pending.push_back({ id, v });
+        }
     }
 
 private:
@@ -318,12 +347,29 @@ static bool save_state(PluginInstance & inst, const std::string & state_path) {
         return false;
     }
 
-    std::ofstream f(state_path, std::ios::binary);
+    // Write a sibling temp file and replace the preset only after a clean close,
+    // so a full disk or short write never truncates the previous state.
+    // Unique per process and per save: the editor and the monitor can write the
+    // same preset at once, and a shared temp name would mix their bytes.
+    static std::atomic<unsigned> save_count { 0 };
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    const std::string tmp = state_path + "." + std::to_string(pid) + "-" + std::to_string(++save_count) + ".tmp";
+    std::ofstream f(tmp, std::ios::binary);
     if (!f.is_open()) { stream->release(); return false; }
-
     f.write((const char *)stream->getData(), (std::streamsize)stream->getSize());
     stream->release();
-    return true;
+    f.close();
+#ifdef _WIN32
+    bool ok = !f.fail() && MoveFileExA(tmp.c_str(), state_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    bool ok = !f.fail() && std::rename(tmp.c_str(), state_path.c_str()) == 0;
+#endif
+    if (!ok) std::remove(tmp.c_str());
+    return ok;
 }
 
 static bool setup_processing(PluginInstance & inst, int sample_rate, int block_size,
@@ -833,9 +879,9 @@ static int cmd_process_chain(const char * chain_json_path, const char * input_pa
     return 0;
 }
 
-// ── Monitor Mode (Windows WASAPI) ────────────────────────────────────────────
+// ── Monitor Mode (Windows WASAPI, macOS CoreAudio) ───────────────────────────
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 
 struct MonitorState {
     // Audio data (planar [L:T][R:T])
@@ -843,49 +889,189 @@ struct MonitorState {
     int     T     = 0;
     int     sr    = 0;
     int     pos   = 0;
-    bool    loop  = true;
+    int     loop_lo = 0, loop_hi = 0;          // effective loop range [lo, hi), frames
+    double  loop_in_s = 0, loop_out_s = 0;     // as last requested (0, 0 = whole track)
 
     // Chain
     std::vector<PluginInstance> plugins;
     std::vector<std::string>   state_paths;
+    std::vector<size_t>        file_index;     // stage -> position in the chain file (bypass index)
+    MonitorChainDsp            dsp;            // bypass, A/B, level match, latency delays
 
     // Control
     std::string control_file;
     std::string status_file;
     std::string current_track;
-    FILETIME    control_mtime = {};
+    int64_t     control_mtime = 0;     // platform file time of the last parsed control file
     int64_t     control_seq = 0;       // last applied control seq (0 = none seen)
     int64_t     control_seek_seq = 0;  // last applied seekSeq
+    int64_t     control_save_seq = 0;  // last seen saveSeq
+    int64_t     saved_seq = 0;         // last saveSeq whose state files were all written
+    std::string save_error;            // paths that failed on the last save, empty when none
     bool        running = true;
     bool        paused  = false;
 
-    // Processing buffers (reused per block)
-    std::vector<float> buf_a_L, buf_a_R, buf_b_L, buf_b_R;
+    // Source frames for the current block (reused)
+    std::vector<float> buf_L, buf_R;
 
     // Linear resampler state (used only when the WASAPI device format could not
     // be switched to the track's native rate; see monitor_resample_block()).
     bool   rs_active = false;
     MonitorResampler rs;
+
+    // macOS only: CoreAudio renders on its own thread, so the render callback
+    // and the main thread (control, latency) share this lock. The callback only
+    // try-locks it. Windows runs all of it on one thread and never takes it.
+    std::mutex lock;
+    // macOS only: a new track decoded before the lock is taken; monitor_load_track uses it.
+    std::string preload_path;
+    float *     preload_audio = nullptr;
+    int         preload_T = 0, preload_sr = 0;
+    // macOS only: a new saveSeq is recorded here and saved by the shell outside the lock.
+    bool        defer_save = false;
+    // macOS, once running: monitor_load_track never reads a file (it runs under the lock).
+    bool        preloaded_only = false;
+    int64_t     save_request = 0;
 };
+
+// Reads every plugin's reported latency (valid only while active) and rebuilds
+// the bypass and raw delay lines, clearing their history.
+static void monitor_requery_latency(MonitorState & ms, bool log) {
+    std::vector<int> lat(ms.plugins.size(), 0);
+    std::string parts;
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        auto & p = ms.plugins[i];
+        if (p.processor && p.active)
+            lat[i] = (int)std::min<uint32>(p.processor->getLatencySamples(), (uint32)(10 * std::max(ms.sr, 1)));
+        parts += (i ? " + " : "") + std::to_string(lat[i]);
+    }
+    const int before = ms.dsp.latency();
+    ms.dsp.configure(lat, ms.sr);
+    if (log || ms.dsp.latency() != before)
+        fprintf(stderr, "[monitor] Chain latency: %d frames (%.1f ms) = %s\n", ms.dsp.latency(),
+                ms.sr > 0 ? 1000.0 * ms.dsp.latency() / ms.sr : 0.0, parts.empty() ? "0" : parts.c_str());
+}
 
 // Flush plugin DSP state (reverb/delay tails, lookahead buffers) without a
 // full re-prepare: the VST3 spec requires plugins to reset their processing
 // state on setActive(false) -> setActive(true). Rate/block setup is unchanged,
 // so this is cheap and does not interfere with the rate re-prepare path.
+// Runs on every jump (seek, loop entry, track switch) and on a latency change;
+// it also requeries latency and clears the delay, level and resampler history.
 static void monitor_flush_plugins(MonitorState & ms) {
-    for (auto & p : ms.plugins) {
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        auto & p = ms.plugins[i];
         if (!p.component || !p.active) continue;
         if (p.processor) p.processor->setProcessing(false);
         p.component->setActive(false);
-        p.component->setActive(true);
+        if (p.component->setActive(true) != kResultOk) {
+            // process() must never reach an inactive plugin: stop, as a rejected rate change does
+            p.active = false;
+            ms.running = false;
+            fprintf(stderr, "[monitor] Plugin %zu failed to reactivate, stopping monitor\n", i);
+            fprintf(stderr, "[lifecycle] reactivate failed, stopping\n");
+            continue;
+        }
         if (p.processor) p.processor->setProcessing(true);
     }
+    monitor_requery_latency(ms, false);
+    // A plugin that flags kLatencyChanged from setActive is answered by the requery above.
+    for (auto & p : ms.plugins) if (p.paramHandler) p.paramHandler->latency_changed = false;
     ms.rs.reset();
+}
+
+// Block boundary: restart and requery if a plugin flagged kLatencyChanged.
+static void monitor_check_latency(MonitorState & ms) {
+    bool changed = false;
+    for (auto & p : ms.plugins)
+        if (p.paramHandler && p.paramHandler->latency_changed.exchange(false)) changed = true;
+    if (!changed) return;
+    fprintf(stderr, "[lifecycle] latency changed, restarting plugins\n");
+    monitor_flush_plugins(ms);
+}
+
+// Sets the loop range (seconds; equal = whole track). A position outside the
+// new range jumps to In with a flush; the loop wrap itself never flushes.
+static void monitor_set_loop(MonitorState & ms, double in_s, double out_s) {
+    ms.loop_in_s = in_s; ms.loop_out_s = out_s;
+    monitor_loop_range(in_s, out_s, ms.T, ms.sr, ms.loop_lo, ms.loop_hi);
+    // Level window: one loop pass, at most 10 s.
+    ms.dsp.meter_window = std::max(1, std::min(ms.loop_hi - ms.loop_lo, 10 * ms.sr));
+    ms.dsp.reset_meter();
+    fprintf(stderr, "[lifecycle] loop %.3f-%.3fs (frames %d-%d)\n", (double)ms.loop_lo / ms.sr,
+            (double)ms.loop_hi / ms.sr, ms.loop_lo, ms.loop_hi);
+    if (ms.pos < ms.loop_lo || ms.pos >= ms.loop_hi) {
+        ms.pos = ms.loop_lo;
+        monitor_flush_plugins(ms);
+    }
+}
+
+// Hands queued GUI edits to the processor with a zero-sample process call (the
+// VST3 parameter flush), so getState sees them even while playback is paused
+// and no block has drained them. Buses carry valid pointers for strict plugins.
+// With nothing queued there is nothing to lose, so no call. If the plugin
+// rejects the flush, the edits go back in the queue and this returns false.
+static bool monitor_flush_params(MonitorState & ms, PluginInstance & p) {
+    if (!p.processor || !p.active || !p.paramHandler) return true;
+    ParameterChanges changes;
+    p.paramHandler->drainInto(changes);
+    if (changes.getParameterCount() == 0) return true;
+    static float zero[2][1] = {};
+    float * ch[2] = { zero[0], zero[1] };
+    AudioBusBuffers bus; bus.numChannels = 2; bus.silenceFlags = 3; bus.channelBuffers32 = ch;
+    AudioBusBuffers in_buses[2] = { bus, bus }, out_buses[1] = { bus };
+    ProcessContext ctx = {};
+    ctx.sampleRate = ms.sr > 0 ? (double)ms.sr : 48000.0;
+    ctx.tempo = 120.0; ctx.timeSigNumerator = 4; ctx.timeSigDenominator = 4;
+    ctx.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid;
+    ctx.projectTimeSamples = ms.pos;
+    ProcessData pd;
+    pd.processMode = kRealtime; pd.symbolicSampleSize = kSample32;
+    pd.numSamples = 0;
+    pd.numInputs = p.numActiveInputBuses; pd.numOutputs = p.numActiveOutputBuses;
+    pd.inputs = in_buses; pd.outputs = out_buses;
+    pd.inputParameterChanges = &changes; pd.outputParameterChanges = nullptr;
+    pd.inputEvents = nullptr; pd.outputEvents = nullptr; pd.processContext = &ctx;
+    if (p.processor->process(pd) == kResultOk) return true;
+    p.paramHandler->requeue(changes);
+    return false;
+}
+
+// Writes every state file now. Returns the paths that failed, comma-separated.
+// flushed(i) hands plugin i's queued edits to its processor (or reports that
+// the processing thread already did) and returns false if that failed.
+template <typename Flushed>
+static std::string monitor_save_states(MonitorState & ms, Flushed && flushed) {
+    std::string failed;
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        if (ms.state_paths[i].empty()) continue;  // the server gave no destination
+        if (!flushed(i)) {
+            // getState would miss the queued edits: report it rather than save stale settings
+            fprintf(stderr, "[monitor] State save FAILED (parameter flush rejected): %s\n", ms.state_paths[i].c_str());
+            failed += (failed.empty() ? "" : ", ") + ms.state_paths[i];
+            continue;
+        }
+        if (save_state(ms.plugins[i], ms.state_paths[i])) {
+            fprintf(stderr, "[monitor] State saved: %s\n", ms.state_paths[i].c_str());
+        } else {
+            fprintf(stderr, "[monitor] State save FAILED: %s\n", ms.state_paths[i].c_str());
+            failed += (failed.empty() ? "" : ", ") + ms.state_paths[i];
+        }
+    }
+    return failed;
 }
 
 static bool monitor_load_track(MonitorState & ms, const std::string & path) {
     int T = 0, sr = 0;
-    float * audio = audio_io_read_wav(path.c_str(), &T, &sr);
+    float * audio = nullptr;
+    if (ms.preload_audio && ms.preload_path == path) {  // decoded outside the lock (macOS)
+        audio = ms.preload_audio; T = ms.preload_T; sr = ms.preload_sr;
+        ms.preload_audio = nullptr; ms.preload_path.clear();
+    } else if (!ms.preloaded_only) {
+        audio = audio_io_read_wav(path.c_str(), &T, &sr);
+    }
+    // macOS: no preload means the decode outside the lock failed. Keep the old
+    // track; the next control write tries the decode again, outside the lock.
     if (!audio || T <= 0) {
         fprintf(stderr, "[monitor] Failed to load: %s\n", path.c_str());
         return false;
@@ -917,39 +1103,54 @@ static bool monitor_load_track(MonitorState & ms, const std::string & path) {
         fprintf(stderr, "[monitor] Track rate changed %d -> %d Hz, plugins re-prepared\n", old_sr, sr);
         fprintf(stderr, "[lifecycle] sample-rate change %d -> %d\n", old_sr, sr);
     }
-    ms.rs.reset();  // buffered frames belong to the old track
     ms.pos = 0;
     ms.current_track = path;
     fprintf(stderr, "[monitor] Loaded: %s (%d frames, %d Hz, %.1fs)\n",
             path.c_str(), T, sr, (float)T / sr);
+    monitor_set_loop(ms, 0, 0);  // a new track starts with the whole track as its range
+    monitor_flush_plugins(ms);   // a jump: drop tails, delay and resampler history
     return true;
 }
 
-static void monitor_check_control(MonitorState & ms) {
-    if (ms.control_file.empty()) return;
-    HANDLE hFile = CreateFileA(ms.control_file.c_str(), GENERIC_READ,
+// Reads the control file if its modification time differs from `last`. Touches
+// no monitor state, so the macOS shell runs it outside the lock.
+static bool monitor_read_control(const std::string & path, int64_t last, int64_t & mtime, std::string & text) {
+    if (path.empty()) return false;
+#ifdef _WIN32
+    HANDLE hFile = CreateFileA(path.c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
+    if (hFile == INVALID_HANDLE_VALUE) return false;
     FILETIME ft;
     GetFileTime(hFile, nullptr, nullptr, &ft);
-    bool changed = (ft.dwHighDateTime != ms.control_mtime.dwHighDateTime ||
-                    ft.dwLowDateTime  != ms.control_mtime.dwLowDateTime);
-    if (!changed) { CloseHandle(hFile); return; }
-
-    DWORD size = GetFileSize(hFile, nullptr);
-    if (size == 0 || size == INVALID_FILE_SIZE) { CloseHandle(hFile); return; }
-    std::vector<char> buf(size + 1, 0);
+    mtime = (int64_t)(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
+    DWORD size = mtime == last ? 0 : GetFileSize(hFile, nullptr);
+    if (size == 0 || size == INVALID_FILE_SIZE) { CloseHandle(hFile); return false; }
+    text.assign(size, '\0');
     DWORD bytesRead = 0;
-    ReadFile(hFile, buf.data(), size, &bytesRead, nullptr);
+    ReadFile(hFile, text.data(), size, &bytesRead, nullptr);
     CloseHandle(hFile);
+    text.resize(bytesRead);
+#else
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) { fclose(f); return false; }
+    mtime = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+    if (mtime == last || st.st_size <= 0) { fclose(f); return false; }
+    text.assign((size_t)st.st_size, '\0');
+    text.resize(fread(text.data(), 1, text.size(), f));
+    fclose(f);
+#endif
+    return !text.empty();
+}
 
-    yyjson_doc * doc = yyjson_read(buf.data(), bytesRead, 0);
+static void monitor_apply_control(MonitorState & ms, const std::string & text, int64_t mtime) {
+    yyjson_doc * doc = yyjson_read(text.data(), text.size(), 0);
     if (!doc) return;  // partial or empty write: mtime not recorded, retry next poll
     yyjson_val * root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return; }
-    ms.control_mtime = ft;  // record only after a successful parse
+    ms.control_mtime = mtime;  // record only after a successful parse
 
     // Act only on a newer seq. Files without seq (older servers) act on mtime.
     yyjson_val * seq_val = yyjson_obj_get(root, "seq");
@@ -993,21 +1194,190 @@ static void monitor_check_control(MonitorState & ms) {
         seek_new = sseq > ms.control_seek_seq;
         if (seek_new) ms.control_seek_seq = sseq;
     }
+    // Audition keys. The file is merged, so each write carries the full state:
+    // a missing key means its default. Loop first, so a seek in the same write
+    // is clamped into the new range.
+    //   loopIn, loopOut  seconds; either null or missing, or equal = whole track
+    //   ab               "raw" or "chain" (default)
+    //   bypass           bools indexed by position in the chain file
+    //   wetGainDb        gain on the chain path, clamped to +-24 dB
+    {
+        yyjson_val * li = yyjson_obj_get(root, "loopIn"), * lo = yyjson_obj_get(root, "loopOut");
+        const bool both = yyjson_is_num(li) && yyjson_is_num(lo);  // one bound alone = whole track
+        double in_s = both ? yyjson_get_num(li) : 0, out_s = both ? yyjson_get_num(lo) : 0;
+        if (in_s != ms.loop_in_s || out_s != ms.loop_out_s) monitor_set_loop(ms, in_s, out_s);
+
+        yyjson_val * ab = yyjson_obj_get(root, "ab");
+        ms.dsp.set_ab(!(yyjson_is_str(ab) && !strcmp(yyjson_get_str(ab), "raw")));
+
+        yyjson_val * bp = yyjson_obj_get(root, "bypass");
+        for (size_t k = 0; k < ms.plugins.size(); k++) {
+            yyjson_val * b = yyjson_is_arr(bp) ? yyjson_arr_get(bp, ms.file_index[k]) : nullptr;
+            ms.dsp.set_bypass(k, b && yyjson_is_true(b));
+        }
+
+        yyjson_val * wg = yyjson_obj_get(root, "wetGainDb");
+        ms.dsp.set_gain_db(yyjson_is_num(wg) ? (float)std::clamp(yyjson_get_num(wg), -24.0, 24.0) : 0.0f);
+    }
+
     if (seek_new && seek_val && yyjson_is_num(seek_val)) {
         double seek_sec = yyjson_get_num(seek_val);  // get_real reads a JSON integer as 0
-        int new_pos = (int)(seek_sec * ms.sr);
-        if (new_pos < 0) new_pos = 0;
-        if (new_pos >= ms.T) new_pos = ms.T - 1;
+        int new_pos = std::clamp((int)(seek_sec * ms.sr), ms.loop_lo, ms.loop_hi - 1);
         fprintf(stderr, "[lifecycle] seek %.3fs (frame %d -> %d)\n", seek_sec, ms.pos, new_pos);
         ms.pos = new_pos;
         monitor_flush_plugins(ms);  // drop tails from the old position
     }
 
+    // Save: { "save": true, "saveSeq": N } writes every state file once per new
+    // saveSeq. Status savedSeq advances only when every write succeeded.
+    yyjson_val * save_seq_val = yyjson_obj_get(root, "saveSeq");
+    if (yyjson_is_true(yyjson_obj_get(root, "save")) && yyjson_is_num(save_seq_val)) {
+        int64_t sseq = (int64_t)yyjson_get_num(save_seq_val);
+        if (sseq > ms.control_save_seq && ms.defer_save) {
+            ms.control_save_seq = sseq;
+            ms.save_request = sseq;  // the macOS shell saves it outside the lock
+        } else if (sseq > ms.control_save_seq) {
+            ms.control_save_seq = sseq;
+            ms.save_error = monitor_save_states(ms, [&](size_t i) { return monitor_flush_params(ms, ms.plugins[i]); });
+            if (ms.save_error.empty()) ms.saved_seq = sseq;
+            fprintf(stderr, "[lifecycle] save seq=%lld %s\n", (long long)sseq, ms.save_error.empty() ? "ok" : "FAILED");
+        }
+    }
+
     yyjson_doc_free(doc);
 }
 
+static void monitor_check_control(MonitorState & ms) {
+    int64_t mtime = 0;
+    std::string text;
+    if (monitor_read_control(ms.control_file, ms.control_mtime, mtime, text))
+        monitor_apply_control(ms, text, mtime);
+}
+
+// The values the render side writes. On macOS the render thread mirrors them
+// into atomics, so the status needs no lock; every other field it reads is
+// written only by the control (main) thread.
+struct MonitorMeters { int pos = 0; bool has_level = false; float raw_db = -120.0f, chain_db = -120.0f; };
+static MonitorMeters monitor_meters(const MonitorState & ms) {
+    return { ms.pos, ms.dsp.has_level, ms.dsp.raw_db, ms.dsp.chain_db };
+}
+
+// Status file body, polled by the server for the UI.
+static std::string monitor_status_json(const MonitorState & ms, const MonitorMeters & m) {
+    const double sr = ms.sr > 0 ? (double)ms.sr : 1.0;
+    yyjson_mut_doc * sd = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val * so = yyjson_mut_obj(sd);
+    yyjson_mut_doc_set_root(sd, so);
+    yyjson_mut_obj_add_real(sd, so, "position", m.pos / sr);
+    yyjson_mut_obj_add_real(sd, so, "duration", ms.T / sr);
+    yyjson_mut_obj_add_bool(sd, so, "loop", true);
+    yyjson_mut_obj_add_bool(sd, so, "paused", ms.paused);
+    yyjson_mut_obj_add_real(sd, so, "loopIn", ms.loop_lo / sr);
+    yyjson_mut_obj_add_real(sd, so, "loopOut", ms.loop_hi / sr);
+    yyjson_mut_obj_add_str(sd, so, "ab", ms.dsp.ab.target == 1.0f ? "chain" : "raw");
+    if (m.has_level) {
+        yyjson_mut_obj_add_real(sd, so, "dryDb", std::round(m.raw_db * 100.0) / 100.0);
+        yyjson_mut_obj_add_real(sd, so, "wetDb", std::round(m.chain_db * 100.0) / 100.0);
+    } else {
+        yyjson_mut_obj_add_null(sd, so, "dryDb");
+        yyjson_mut_obj_add_null(sd, so, "wetDb");
+    }
+    yyjson_mut_obj_add_real(sd, so, "latency", ms.dsp.latency() / sr);
+    yyjson_mut_obj_add_int(sd, so, "savedSeq", ms.saved_seq);
+    if (ms.save_error.empty()) yyjson_mut_obj_add_null(sd, so, "saveError");
+    else yyjson_mut_obj_add_strcpy(sd, so, "saveError", ms.save_error.c_str());
+    char * sj = yyjson_mut_write(sd, 0, nullptr);
+    yyjson_mut_doc_free(sd);
+    std::string out = sj ? sj : "{}";
+    free(sj);
+    return out;
+}
+
+static void monitor_write_status(const std::string & path, const std::string & body) {
+#ifdef _WIN32
+    HANDLE hStatus = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                 CREATE_ALWAYS, 0, nullptr);
+    if (hStatus != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        WriteFile(hStatus, body.data(), (DWORD)body.size(), &written, nullptr);
+        CloseHandle(hStatus);
+    }
+#else
+    // temp then rename, so the server never reads a half-written file
+    const std::string tmp = path + ".tmp";
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = fwrite(body.data(), 1, body.size(), f) == body.size();
+    if (fclose(f) == 0 && ok) std::rename(tmp.c_str(), path.c_str());
+    else std::remove(tmp.c_str());
+#endif
+}
+
+// Parses the chain file, loads the first track and every enabled plugin with
+// its state, prepares them for realtime and reads the chain latency. titles
+// gets each plugin's file name for its editor window.
+static bool monitor_open(MonitorState & ms, const char * chain_json_path, const char * input_path,
+                         std::vector<std::string> & titles) {
+    std::ifstream cf(chain_json_path);
+    if (!cf.is_open()) { fprintf(stderr, "[monitor] Failed to read chain: %s\n", chain_json_path); return false; }
+    std::string json_str((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    cf.close();
+
+    yyjson_doc * doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
+    if (!doc) { fprintf(stderr, "[monitor] Failed to parse chain JSON\n"); return false; }
+    yyjson_val * root = yyjson_doc_get_root(doc);
+    yyjson_val * plugins_arr = yyjson_obj_get(root, "plugins");
+
+    struct ChainDef { std::string path, state; size_t file_index; };
+    std::vector<ChainDef> defs;
+    if (plugins_arr && yyjson_is_arr(plugins_arr)) {
+        size_t idx, max; yyjson_val * val;
+        yyjson_arr_foreach(plugins_arr, idx, max, val) {
+            yyjson_val * ev = yyjson_obj_get(val, "enabled");
+            if (ev && !yyjson_get_bool(ev)) continue;
+            yyjson_val * pv = yyjson_obj_get(val, "path");
+            yyjson_val * sv = yyjson_obj_get(val, "state");
+            if (!yyjson_is_str(pv)) continue;
+            defs.push_back({ yyjson_get_str(pv), yyjson_is_str(sv) ? yyjson_get_str(sv) : "", idx });
+        }
+    }
+    yyjson_doc_free(doc);
+
+    if (defs.empty()) { fprintf(stderr, "[monitor] No enabled plugins\n"); return false; }
+
+    // Load initial track
+    if (!monitor_load_track(ms, input_path)) return false;
+
+    // Load plugins
+    ms.plugins.resize(defs.size());
+    ms.state_paths.resize(defs.size());
+    ms.file_index.resize(defs.size());
+    titles.resize(defs.size());
+    // Must be >= the device buffer size (WASAPI shared mode is typically 1024-2048
+    // at 48kHz). JUCE allocates internal scratch buffers at prepareToPlay for
+    // exactly this size. Passing a larger block crashes with 0xC0000005.
+    const int block_size = 4096;
+
+    for (size_t i = 0; i < defs.size(); i++) {
+        ms.state_paths[i] = defs[i].state;
+        ms.file_index[i]  = defs[i].file_index;
+        titles[i] = defs[i].path.substr(defs[i].path.find_last_of("/\\") + 1);
+        if (!load_plugin(defs[i].path, ms.plugins[i])) {
+            fprintf(stderr, "[monitor] Failed to load plugin %zu: %s\n", i, defs[i].path.c_str());
+            return false;
+        }
+        if (!defs[i].state.empty()) load_state(ms.plugins[i], defs[i].state);
+        if (!setup_processing(ms.plugins[i], ms.sr, block_size, kRealtime)) {
+            fprintf(stderr, "[monitor] Failed to setup plugin %zu\n", i);
+            return false;
+        }
+    }
+    monitor_requery_latency(ms, true);  // after setActive(true): sizes the delays, logs the total
+    return true;
+}
+
 static void monitor_process_block(MonitorState & ms, float * out_L, float * out_R, int n) {
-    if (!ms.audio || ms.T <= 0) {
+    if (!ms.running || !ms.audio || ms.T <= 0) {  // stopping: a plugin may be inactive
         memset(out_L, 0, n * sizeof(float));
         memset(out_R, 0, n * sizeof(float));
         return;
@@ -1020,26 +1390,11 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
         return;
     }
 
-    // Ensure buffers are large enough
-    if ((int)ms.buf_a_L.size() < n) {
-        ms.buf_a_L.resize(n); ms.buf_a_R.resize(n);
-        ms.buf_b_L.resize(n); ms.buf_b_R.resize(n);
-    }
+    if ((int)ms.buf_L.size() < n) { ms.buf_L.resize(n); ms.buf_R.resize(n); }
 
-    // Read from WAV (with loop)
-    float * src_L = ms.buf_a_L.data();
-    float * src_R = ms.buf_a_R.data();
-    for (int i = 0; i < n; i++) {
-        int p = ms.pos + i;
-        if (p >= ms.T) {
-            if (ms.loop) { p = p % ms.T; }
-            else         { src_L[i] = 0; src_R[i] = 0; continue; }
-        }
-        src_L[i] = ms.audio[p];
-        src_R[i] = ms.audio[ms.T + p];
-    }
-    ms.pos += n;
-    if (ms.loop && ms.pos >= ms.T) ms.pos = ms.pos % ms.T;
+    // Read the loop range [lo, hi); the wrap carries plugin tails over, as a DAW does
+    const int start = ms.pos;
+    ms.pos = monitor_read_loop(ms.audio, ms.T, ms.pos, ms.loop_lo, ms.loop_hi, ms.buf_L.data(), ms.buf_R.data(), n);
 
     // Process through each plugin in chunks — JUCE allocates internal buffers
     // at prepareToPlay for maxSamplesPerBlock. Never pass more than that.
@@ -1054,10 +1409,9 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
     mctx.timeSigNumerator   = 4;
     mctx.timeSigDenominator = 4;
 
-    monitor_run_chain(src_L, src_R, ms.buf_b_L.data(), ms.buf_b_R.data(), out_L, out_R,
-                      n, MAX_CHUNK, ms.plugins.size(),
-                      [&](size_t pi, float * in_L, float * in_R, float * o_L, float * o_R,
-                          int chunk, int processed) {
+    ms.dsp.run(ms.buf_L.data(), ms.buf_R.data(), out_L, out_R, n, MAX_CHUNK,
+               [&](size_t pi, float * in_L, float * in_R, float * o_L, float * o_R,
+                   int chunk, int processed) {
         int32 nIn  = ms.plugins[pi].numActiveInputBuses;
         int32 nOut = ms.plugins[pi].numActiveOutputBuses;
 
@@ -1087,12 +1441,14 @@ static void monitor_process_block(MonitorState & ms, float * out_L, float * out_
         pd.outputs = out_buses;
         pd.inputParameterChanges  = &paramChanges;
         pd.outputParameterChanges = nullptr;
-        mctx.projectTimeSamples = ms.pos - n + processed;
+        mctx.projectTimeSamples = start + processed;
         pd.inputEvents = nullptr; pd.outputEvents = nullptr; pd.processContext = &mctx;
 
         ms.plugins[pi].processor->process(pd);
     });
 }
+
+#ifdef _WIN32
 
 // Fallback path when the WASAPI device could not be switched to the track's
 // native sample rate (ms.sr). Pulls processed source frames through
@@ -1147,62 +1503,11 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
                         const char * control_path, const char * status_path) {
     init_host_context();
 
-    // Parse chain JSON
-    std::ifstream cf(chain_json_path);
-    if (!cf.is_open()) { fprintf(stderr, "[monitor] Failed to read chain: %s\n", chain_json_path); return 1; }
-    std::string json_str((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-    cf.close();
-
-    yyjson_doc * doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
-    if (!doc) { fprintf(stderr, "[monitor] Failed to parse chain JSON\n"); return 1; }
-    yyjson_val * root = yyjson_doc_get_root(doc);
-    yyjson_val * plugins_arr = yyjson_obj_get(root, "plugins");
-
-    struct ChainDef { std::string path, state; };
-    std::vector<ChainDef> defs;
-    if (plugins_arr && yyjson_is_arr(plugins_arr)) {
-        size_t idx, max; yyjson_val * val;
-        yyjson_arr_foreach(plugins_arr, idx, max, val) {
-            yyjson_val * ev = yyjson_obj_get(val, "enabled");
-            if (ev && !yyjson_get_bool(ev)) continue;
-            yyjson_val * pv = yyjson_obj_get(val, "path");
-            yyjson_val * sv = yyjson_obj_get(val, "state");
-            if (!yyjson_is_str(pv)) continue;
-            defs.push_back({ yyjson_get_str(pv), yyjson_is_str(sv) ? yyjson_get_str(sv) : "" });
-        }
-    }
-    yyjson_doc_free(doc);
-
-    if (defs.empty()) { fprintf(stderr, "[monitor] No enabled plugins\n"); return 1; }
-
-    // Setup monitor state
     MonitorState ms;
     ms.control_file = control_path ? control_path : "";
     ms.status_file  = status_path  ? status_path  : "";
-
-    // Load initial track
-    if (!monitor_load_track(ms, input_path)) return 1;
-
-    // Load plugins
-    ms.plugins.resize(defs.size());
-    ms.state_paths.resize(defs.size());
-    // Must be >= WASAPI buffer size (typically 1024-2048 at 48kHz shared mode).
-    // JUCE allocates internal scratch buffers at prepareToPlay for exactly this size.
-    // Passing a larger block crashes with 0xC0000005. 4096 covers all WASAPI configs.
-    const int block_size = 4096;
-
-    for (size_t i = 0; i < defs.size(); i++) {
-        ms.state_paths[i] = defs[i].state;
-        if (!load_plugin(defs[i].path, ms.plugins[i])) {
-            fprintf(stderr, "[monitor] Failed to load plugin %zu: %s\n", i, defs[i].path.c_str());
-            return 1;
-        }
-        if (!defs[i].state.empty()) load_state(ms.plugins[i], defs[i].state);
-        if (!setup_processing(ms.plugins[i], ms.sr, block_size, kRealtime)) {
-            fprintf(stderr, "[monitor] Failed to setup plugin %zu\n", i);
-            return 1;
-        }
-    }
+    std::vector<std::string> titles;
+    if (!monitor_open(ms, chain_json_path, input_path, titles)) return 1;
 
     // Register window class for plugin GUIs
     WNDCLASSA wc = {};
@@ -1232,7 +1537,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
         RECT wr = { 0, 0, w, h };
         AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX), FALSE);
 
-        std::string title = "Monitor: " + defs[i].path.substr(defs[i].path.find_last_of("/\\") + 1);
+        std::string title = "Monitor: " + titles[i];
         HWND hwnd = CreateWindowA("VstMonitorWindow", title.c_str(),
                                    WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX),
                                    CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1359,6 +1664,8 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     while (ms.running) {
         DWORD wait = MsgWaitForMultipleObjects(1, &hAudioEvent, FALSE, 100, QS_ALLINPUT);
 
+        monitor_check_latency(ms);  // block boundary: apply any kLatencyChanged
+
         if (wait == WAIT_OBJECT_0) {
             // WASAPI wants data
             UINT32 padding = 0;
@@ -1409,20 +1716,7 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
         static DWORD statusTick = 0;
         if (!ms.status_file.empty() && now - statusTick > 200) {
             statusTick = now;
-            double pos_sec = (ms.sr > 0) ? (double)ms.pos / ms.sr : 0;
-            double dur_sec = (ms.sr > 0) ? (double)ms.T / ms.sr : 0;
-            char sbuf[256];
-            snprintf(sbuf, sizeof(sbuf),
-                     "{\"position\":%.2f,\"duration\":%.2f,\"loop\":%s,\"paused\":%s}",
-                     pos_sec, dur_sec, ms.loop ? "true" : "false", ms.paused ? "true" : "false");
-            HANDLE hStatus = CreateFileA(ms.status_file.c_str(), GENERIC_WRITE,
-                                         FILE_SHARE_READ, nullptr,
-                                         CREATE_ALWAYS, 0, nullptr);
-            if (hStatus != INVALID_HANDLE_VALUE) {
-                DWORD written;
-                WriteFile(hStatus, sbuf, (DWORD)strlen(sbuf), &written, nullptr);
-                CloseHandle(hStatus);
-            }
+            monitor_write_status(ms.status_file, monitor_status_json(ms, monitor_meters(ms)));
         }
     }
 
@@ -1453,19 +1747,306 @@ static int cmd_monitor(const char * chain_json_path, const char * input_path,
     for (auto * f : plugFrames) delete f;
 
     // Save all plugin states
-    for (size_t i = 0; i < ms.plugins.size(); i++) {
-        if (!ms.state_paths[i].empty()) {
-            if (save_state(ms.plugins[i], ms.state_paths[i])) {
-                fprintf(stderr, "[monitor] State saved: %s\n", ms.state_paths[i].c_str());
-            }
-        }
-    }
+    monitor_save_states(ms, [&](size_t i) { return monitor_flush_params(ms, ms.plugins[i]); });
 
     if (ms.audio) free(ms.audio);
     fprintf(stderr, "[monitor] Done.\n");
     return 0;
 }
-#endif // _WIN32
+
+#else  // __APPLE__: CoreAudio output unit, Cocoa editor windows
+
+// vst-host-gui-mac.mm: one window per editor, Cocoa loop on the main thread,
+// tick(ctx) every interval seconds until it returns false or the last window
+// closes. Every editor is detached before it returns.
+void vst_gui_mac_monitor(IPlugView * const * views, const char * const * names, int n,
+                         double interval, bool (*tick)(void *), void * ctx);
+
+// Threads. CoreAudio's render thread is the processing thread: it runs every
+// process() call, the parameter flush before a save included. The main thread
+// runs Cocoa, the editors and a 50 ms timer for control, latency, save and
+// status. They share ms.lock, which the main thread holds only to apply a
+// changed control file or a latency restart, and which the render callback only
+// try-locks: when it is held, that callback outputs silence and is counted, it
+// never waits. No file I/O (control read, track decode, state files, status)
+// happens under the lock.
+struct MacMonitor {
+    MonitorState * ms = nullptr;
+    AudioUnit      unit = nullptr;
+    int            unit_sr = 0;       // rate of the running unit's input; 0 = stopped
+    AudioObjectID  device = kAudioObjectUnknown;
+    std::atomic<int> skips { 0 };     // callbacks that found the lock held and output silence
+    std::atomic<int> overloads { 0 }; // device-reported overloads (late callbacks)
+    int reported_skips = 0, reported_overloads = 0;
+    int ticks = 0;
+    // Render-side status values (MonitorMeters), mirrored after every callback.
+    std::atomic<int>   pos { 0 };
+    std::atomic<bool>  has_level { false };
+    std::atomic<float> raw_db { -120.0f }, chain_db { -120.0f };
+    // Parameter flush handshake: the main thread bumps flush_req; the callback
+    // flushes every plugin, fills flush_ok, then stores flush_ack = flush_req.
+    std::atomic<int>  flush_req { 0 }, flush_ack { 0 };
+    std::vector<char> flush_ok;
+    // Test only: VST_HOST_TEST_EDIT=stage,paramIndex,value,seconds makes one
+    // edit the way an editor does (controller value, then the component
+    // handler), so a save after it can be checked without clicking a window.
+    int test_stage = -1, test_param = 0;
+    double test_value = 0, test_at = 0;
+};
+
+static OSStatus mac_monitor_render(void * ref, AudioUnitRenderActionFlags *, const AudioTimeStamp *,
+                                   UInt32, UInt32 frames, AudioBufferList * io) {
+    auto & mm = *(MacMonitor *)ref;
+    auto & ms = *mm.ms;
+    if (!io || io->mNumberBuffers < 2) return noErr;
+    float * L = (float *)io->mBuffers[0].mData, * R = (float *)io->mBuffers[1].mData;
+    std::unique_lock<std::mutex> g(ms.lock, std::try_to_lock);
+    if (!g.owns_lock()) {
+        memset(L, 0, frames * sizeof(float));
+        memset(R, 0, frames * sizeof(float));
+        mm.skips.fetch_add(1, std::memory_order_relaxed);
+        return noErr;
+    }
+    const int req = mm.flush_req.load(std::memory_order_acquire);
+    if (req != mm.flush_ack.load(std::memory_order_relaxed)) {  // also while paused or stopping
+        for (size_t i = 0; i < ms.plugins.size(); i++) mm.flush_ok[i] = monitor_flush_params(ms, ms.plugins[i]);
+        mm.flush_ack.store(req, std::memory_order_release);
+    }
+    monitor_process_block(ms, L, R, (int)frames);
+    mm.pos.store(ms.pos, std::memory_order_relaxed);
+    mm.has_level.store(ms.dsp.has_level, std::memory_order_relaxed);
+    mm.raw_db.store(ms.dsp.raw_db, std::memory_order_relaxed);
+    mm.chain_db.store(ms.dsp.chain_db, std::memory_order_relaxed);
+    return noErr;
+}
+
+static OSStatus mac_monitor_overload(AudioObjectID, UInt32, const AudioObjectPropertyAddress *, void * ref) {
+    ((MacMonitor *)ref)->overloads++;
+    return noErr;
+}
+
+// After this returns no render callback runs until the unit is started again.
+static void mac_monitor_stop(MacMonitor & mm) {
+    if (!mm.unit_sr) return;
+    AudioOutputUnitStop(mm.unit);
+    AudioUnitUninitialize(mm.unit);
+    mm.unit_sr = 0;
+}
+
+// (Re)starts the unit with its input at the track rate: float32, stereo, non-interleaved.
+static bool mac_monitor_set_rate(MacMonitor & mm, int sr) {
+    mac_monitor_stop(mm);
+    AudioStreamBasicDescription f = {};
+    f.mSampleRate       = sr;
+    f.mFormatID         = kAudioFormatLinearPCM;
+    f.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+    f.mBytesPerPacket   = (UInt32)sizeof(float);
+    f.mFramesPerPacket  = 1;
+    f.mBytesPerFrame    = (UInt32)sizeof(float);
+    f.mChannelsPerFrame = 2;
+    f.mBitsPerChannel   = 32;
+    OSStatus st = AudioUnitSetProperty(mm.unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
+    if (st == noErr) st = AudioUnitInitialize(mm.unit);
+    if (st == noErr) st = AudioOutputUnitStart(mm.unit);
+    if (st != noErr) {
+        fprintf(stderr, "[monitor] CoreAudio: could not start at %d Hz (OSStatus %d)\n", sr, (int)st);
+        AudioUnitUninitialize(mm.unit);
+        return false;
+    }
+    AudioStreamBasicDescription dev = {};
+    UInt32 sz = sizeof dev;
+    AudioUnitGetProperty(mm.unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &dev, &sz);
+    UInt32 max_frames = 0; sz = sizeof max_frames;
+    AudioUnitGetProperty(mm.unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames, &sz);
+    fprintf(stderr, "[monitor] CoreAudio: device %.0f Hz, track %d Hz%s, max %u frames per callback\n",
+            dev.mSampleRate, sr, (int)dev.mSampleRate == sr ? "" : " (converted by the output unit)", (unsigned)max_frames);
+    mm.unit_sr = sr;
+    return true;
+}
+
+// Hands every plugin's queued edits to its processor on the processing thread
+// and waits up to 1 s for it. process() never runs on this thread: with the
+// unit stopped, or no callback in time, the flush fails, and the save keeps
+// the previous presets and reports the failure.
+static bool mac_monitor_flush(MacMonitor & mm) {
+    if (!mm.unit_sr) {
+        fprintf(stderr, "[monitor] Parameter flush: audio output stopped, no processing thread\n");
+        return false;
+    }
+    const int req = mm.flush_req.load(std::memory_order_relaxed) + 1;
+    mm.flush_req.store(req, std::memory_order_release);
+    for (int t = 0; t < 1000 && mm.flush_ack.load(std::memory_order_acquire) != req; t++) usleep(1000);
+    if (mm.flush_ack.load(std::memory_order_acquire) != req) {
+        fprintf(stderr, "[monitor] Parameter flush: no audio callback within 1 s\n");
+        return false;
+    }
+    fprintf(stderr, "[monitor] Parameter flush ran on the audio thread\n");
+    return true;
+}
+
+// Saves every state file outside the lock: flush on the processing thread,
+// then getState (a UI-thread call in VST3) and the file writes here. seq > 0
+// answers a control-file save; 0 is the exit save.
+static void mac_monitor_save(MacMonitor & mm, int64_t seq) {
+    auto & ms = *mm.ms;
+    const bool flushed = mac_monitor_flush(mm);
+    ms.save_error = monitor_save_states(ms, [&](size_t i) { return flushed && mm.flush_ok[i]; });
+    if (seq <= 0) return;
+    if (ms.save_error.empty()) ms.saved_seq = seq;
+    fprintf(stderr, "[lifecycle] save seq=%lld %s\n", (long long)seq, ms.save_error.empty() ? "ok" : "FAILED");
+}
+
+// Decodes a new track named in the control text, before the lock is taken.
+// monitor_load_track picks it up; an unused one is freed after the apply.
+static void mac_monitor_preload(MonitorState & ms, const std::string & text) {
+    yyjson_doc * d = yyjson_read(text.data(), text.size(), 0);
+    const char * t = d ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(d), "track")) : nullptr;
+    if (t && ms.current_track != t) {
+        int T = 0, sr = 0;
+        float * a = audio_io_read_wav(t, &T, &sr);
+        if (a && T > 0) { ms.preload_audio = a; ms.preload_T = T; ms.preload_sr = sr; ms.preload_path = t; }
+        else free(a);
+    }
+    yyjson_doc_free(d);
+}
+
+static void mac_monitor_test_edit(MacMonitor & mm) {
+    auto & p = mm.ms->plugins[(size_t)mm.test_stage];
+    auto ctrl = p.provider->getController();
+    ParameterInfo info = {};
+    if (!ctrl || !p.paramHandler || ctrl->getParameterInfo(mm.test_param, info) != kResultOk) {
+        fprintf(stderr, "[monitor] test edit: no parameter %d on stage %d\n", mm.test_param, mm.test_stage);
+        return;
+    }
+    const double before = ctrl->getParamNormalized(info.id);
+    ctrl->setParamNormalized(info.id, mm.test_value);
+    p.paramHandler->beginEdit(info.id);
+    p.paramHandler->performEdit(info.id, mm.test_value);
+    p.paramHandler->endEdit(info.id);
+    fprintf(stderr, "[monitor] test edit: stage %d param %d (id %u) %.4f -> %.4f\n", mm.test_stage, mm.test_param,
+            (unsigned)info.id, before, ctrl->getParamNormalized(info.id));
+}
+
+// Main thread, every 50 ms.
+static bool mac_monitor_tick(void * ctx) {
+    auto & mm = *(MacMonitor *)ctx;
+    auto & ms = *mm.ms;
+    mm.ticks++;
+
+    if (mm.test_stage >= 0 && mm.ticks * 0.05 >= mm.test_at) { mac_monitor_test_edit(mm); mm.test_stage = -1; }
+
+    bool lat = false;
+    for (auto & p : ms.plugins) lat = lat || (p.paramHandler && p.paramHandler->latency_changed.load());
+    int64_t mtime = 0;
+    std::string text;
+    const bool control = monitor_read_control(ms.control_file, ms.control_mtime, mtime, text);
+    if (control) mac_monitor_preload(ms, text);
+    // A track at another rate: stop the unit before the apply publishes the new
+    // track and plugin rate, so no callback plays it at the old rate.
+    if (ms.preload_audio && ms.preload_sr != mm.unit_sr) mac_monitor_stop(mm);
+    if (lat || control) {
+        std::lock_guard<std::mutex> g(ms.lock);
+        if (lat) monitor_check_latency(ms);
+        if (control) monitor_apply_control(ms, text, mtime);
+    }
+    if (ms.preload_audio) { free(ms.preload_audio); ms.preload_audio = nullptr; ms.preload_path.clear(); }
+
+    // The main thread is the only writer of running, sr and the save fields.
+    bool running = ms.running;
+    if (running && ms.sr != mm.unit_sr && !mac_monitor_set_rate(mm, ms.sr)) {
+        std::lock_guard<std::mutex> g(ms.lock);
+        ms.running = running = false;
+    }
+    if (ms.save_request > 0) {
+        const int64_t seq = ms.save_request;
+        ms.save_request = 0;
+        mac_monitor_save(mm, seq);
+    }
+    if (!ms.status_file.empty() && mm.ticks % 4 == 0) {  // ~200 ms
+        const MonitorMeters m = { mm.pos.load(), mm.has_level.load(), mm.raw_db.load(), mm.chain_db.load() };
+        monitor_write_status(ms.status_file, monitor_status_json(ms, m));
+    }
+
+    const int s = mm.skips.load(), o = mm.overloads.load();
+    if (s != mm.reported_skips || o != mm.reported_overloads) {
+        fprintf(stderr, "[monitor] CoreAudio: %d callback(s) silenced while the control side held the lock, %d device overload(s) so far\n", s, o);
+        mm.reported_skips = s; mm.reported_overloads = o;
+    }
+    return running;
+}
+
+static int cmd_monitor(const char * chain_json_path, const char * input_path,
+                        const char * control_path, const char * status_path) {
+    init_host_context();
+
+    MonitorState ms;
+    ms.control_file = control_path ? control_path : "";
+    ms.status_file  = status_path  ? status_path  : "";
+    ms.defer_save   = true;
+    std::vector<std::string> titles;
+    if (!monitor_open(ms, chain_json_path, input_path, titles)) return 1;
+    ms.preloaded_only = true;  // from here track loads run under the lock: decode before it
+    ms.buf_L.resize(4096); ms.buf_R.resize(4096);  // no allocation on the render thread for usual slices
+
+    MacMonitor mm;
+    mm.ms = &ms;
+    mm.flush_ok.assign(ms.plugins.size(), 0);
+    mm.pos = ms.pos;
+    if (const char * te = getenv("VST_HOST_TEST_EDIT")) {
+        if (sscanf(te, "%d,%d,%lf,%lf", &mm.test_stage, &mm.test_param, &mm.test_value, &mm.test_at) != 4 ||
+            mm.test_stage < 0 || mm.test_stage >= (int)ms.plugins.size())
+            mm.test_stage = -1;
+    }
+    AudioComponentDescription desc = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
+                                       kAudioUnitManufacturer_Apple, 0, 0 };
+    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+    if (!comp || AudioComponentInstanceNew(comp, &mm.unit) != noErr) {
+        fprintf(stderr, "[monitor] CoreAudio: no default output unit\n");
+        return 1;
+    }
+    AURenderCallbackStruct cb = { mac_monitor_render, &mm };
+    AudioUnitSetProperty(mm.unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
+    if (!mac_monitor_set_rate(mm, ms.sr)) { AudioComponentInstanceDispose(mm.unit); return 1; }
+    fprintf(stderr, "[lifecycle] device start\n");
+
+    // Overloads on the output device are the glitch record for this run.
+    const AudioObjectPropertyAddress overload_addr = { kAudioDeviceProcessorOverload,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 sz = sizeof mm.device;
+    if (AudioUnitGetProperty(mm.unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &mm.device, &sz) == noErr)
+        AudioObjectAddPropertyListener(mm.device, &overload_addr, mac_monitor_overload, &mm);
+
+    // Editors: created here, attached to windows by the .mm.
+    std::vector<IPlugView *> views;
+    std::vector<const char *> names;
+    for (size_t i = 0; i < ms.plugins.size(); i++) {
+        auto ctrl = ms.plugins[i].provider->getController();
+        IPlugView * view = ctrl ? ctrl->createView(ViewType::kEditor) : nullptr;
+        if (!view) continue;
+        views.push_back(view);
+        names.push_back(ms.plugins[i].lc_name.c_str());
+    }
+    fprintf(stderr, "[monitor] Playing... Close all plugin windows to stop.\n");
+    vst_gui_mac_monitor(views.data(), names.data(), (int)views.size(), 0.05, mac_monitor_tick, &mm);
+
+    // ── Cleanup ──
+    { std::lock_guard<std::mutex> g(ms.lock); ms.running = false; }  // callbacks output silence from here
+    mac_monitor_save(mm, 0);  // flush on the audio thread while the unit still runs
+    if (mm.device != kAudioObjectUnknown)
+        AudioObjectRemovePropertyListener(mm.device, &overload_addr, mac_monitor_overload, &mm);
+    mac_monitor_stop(mm);
+    AudioComponentInstanceDispose(mm.unit);
+    fprintf(stderr, "[lifecycle] device stop\n");
+    fprintf(stderr, "[monitor] CoreAudio: %d callback(s) silenced while the control side held the lock, %d device overload(s) in total\n",
+            mm.skips.load(), mm.overloads.load());
+    for (auto * v : views) v->release();
+
+    if (ms.audio) free(ms.audio);
+    fprintf(stderr, "[monitor] Done.\n");
+    return 0;
+}
+#endif // _WIN32 / __APPLE__
+#endif // _WIN32 || __APPLE__
 
 // ── Usage + Main ─────────────────────────────────────────────────────────────
 
@@ -1552,14 +2133,14 @@ int main(int argc, char * argv[]) {
         return cmd_process_chain(chain, input, output);
     }
     else if (!strcmp(mode, "monitor")) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
         if (!chain || !input) {
             fprintf(stderr, "Error: --chain, --input required for monitor\n");
             return 1;
         }
         return cmd_monitor(chain, input, control, status);
 #else
-        fprintf(stderr, "Error: Monitor mode only supported on Windows\n");
+        fprintf(stderr, "Error: Monitor mode only supported on Windows and macOS\n");
         return 1;
 #endif
     }

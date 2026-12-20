@@ -111,3 +111,22 @@ test('a retry that never produces a score leaves the preparation as it was', () 
   assert.ok(c.canUndo);
   assert.equal(c.getSnapshot().doc.confirmed.structure !== null, true);
 });
+
+
+test('lyrics file input explains the structure lock and accepts text files', () => {
+  const c = createYue2Prepare({ sourceKey: 'file-test', abc: ABC, lyrics: PASTE });
+  let out = html(c, 'lyrics');
+  assert.match(out, /Confirm the structure first to add lyrics/);
+  assert.match(out, /type="file" accept="\.txt,\.lrc,text\/plain" disabled=""/);
+  assert.ok(c.confirmStructure());
+  out = html(c, 'lyrics');
+  assert.match(out, /type="file" accept="\.txt,\.lrc,text\/plain" class=/);
+});
+
+test('locked structure offers an enabled continue action', () => {
+  const c = createYue2Prepare({ sourceKey: 'continue-test', abc: ABC, lyrics: PASTE });
+  assert.ok(c.confirmStructure());
+  c.showStep('structure');
+  const out = html(c, 'structure');
+  assert.match(out, /<button type="button" class="rounded-lg bg-emerald-600[^>]*>Continue to lyrics<\/button>/);
+});

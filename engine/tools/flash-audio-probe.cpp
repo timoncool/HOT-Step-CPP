@@ -173,7 +173,7 @@ int main(int argc, char ** argv) {
     yyjson_doc_free(doc);
 
     if (stage == "stream") {
-        flash::Dit dit;
+        flash::Dit dit{};
         flash::dit_load(&dit, opt["dit"].c_str());
         flash::AudioDecoder dec = {};
         flash::audio_decoder_load(&dec, opt["decoder"].c_str());
@@ -232,7 +232,7 @@ int main(int argc, char ** argv) {
         flash::audio_decoder_free(&dec);
         flash::dit_free(&dit);
     } else if (stage != "decoder") {
-        flash::Dit dit;
+        flash::Dit dit{};
         flash::dit_load(&dit, opt["dit"].c_str());
         // The text graphs are freed inside the encoder, so their placement is read from the hook.
         dit.on_text_graph = [&](const char * name, ggml_backend_sched_t sched, ggml_cgraph * graph) {

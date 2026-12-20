@@ -1,3 +1,4 @@
+import { leveledConsole } from '../utils/log.js';
 // aceEngineProcess.ts — ace-server child process lifecycle
 //
 // Relocated verbatim from index.ts (spawn args, log fan-out, crash-count
@@ -99,7 +100,7 @@ async function runRestoreHooks(): Promise<void> {
     try {
       await fn();
     } catch (err: any) {
-      console.warn('[Server] engine restore hook failed:', err?.message || err);
+      leveledConsole.warn('[Server] engine restore hook failed:', err?.message || err);
     }
   }
 }
@@ -112,6 +113,7 @@ interface EngineProcess {
   retryIfGaveUp(): void;
   process(): ChildProcess | null;
   suspended(): boolean;
+  pauseReason(): string;
 }
 
 const processes = new Map<EngineWorker, EngineProcess>();
@@ -143,6 +145,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
 
   /** True while a deliberate stop is in effect — the exit handler must not respawn. */
   let suspended = false;
+  let pauseReason = '';
 
   /**
    * Pending crash-respawn timer, and the lifecycle epoch it was scheduled in.
@@ -199,8 +202,8 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     setFailed(false);
     const exe = config.aceServer.exe;
     if (!exe || !fs.existsSync(exe)) {
-      console.log(`${srv} ace-server not found at: ${exe}`);
-      console.log(`${srv} Start ace-server manually, or set ACESTEPCPP_EXE in .env`);
+      leveledConsole.log(`${srv} ace-server not found at: ${exe}`);
+      leveledConsole.log(`${srv} Start ace-server manually, or set ACESTEPCPP_EXE in .env`);
       // A crash respawn lands here when the binary has vanished (an unmounted
       // volume, #179). Nothing else will ever retry, so say so.
       setReady(false, `ace-server not found at ${exe}`);
@@ -230,19 +233,19 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     // Environment → "Keep models in VRAM" (ACESTEPCPP_KEEP_LOADED), restart-required.
     if (config.aceServer.keepLoaded) {
       args.push('--keep-loaded');
-      console.log(`${srv} --keep-loaded: DiT + adapter stay resident across requests`);
+      leveledConsole.log(`${srv} --keep-loaded: DiT + adapter stay resident across requests`);
     }
 
     // Add noise profile if available
     if (config.aceServer.noiseProfile && fs.existsSync(config.aceServer.noiseProfile)) {
       args.push('--noise-profile', config.aceServer.noiseProfile);
-      console.log(`${srv} Noise profile: ${config.aceServer.noiseProfile}`);
+      leveledConsole.log(`${srv} Noise profile: ${config.aceServer.noiseProfile}`);
     }
 
     // Add draft LM for speculative decoding (if available)
     if (config.aceServer.draftLm && fs.existsSync(config.aceServer.draftLm)) {
       args.push('--draft-lm', config.aceServer.draftLm);
-      console.log(`${srv} Draft LM: ${path.basename(config.aceServer.draftLm)}`);
+      leveledConsole.log(`${srv} Draft LM: ${path.basename(config.aceServer.draftLm)}`);
     }
 
     // VAE tiling parameters (resolves Vulkan pinned memory allocation failures)
@@ -254,9 +257,9 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     }
 
 
-    console.log(`${srv} Starting ace-server: ${path.basename(exe)}`);
-    console.log(`${srv} Models: ${config.aceServer.models}`);
-    console.log(`${srv} Port: ${worker.port}`);
+    leveledConsole.log(`${srv} Starting ace-server: ${path.basename(exe)}`);
+    leveledConsole.log(`${srv} Models: ${config.aceServer.models}`);
+    leveledConsole.log(`${srv} Port: ${worker.port}`);
 
     // Inject TensorRT libs into PATH if available.
     // and CUDA_VISIBLE_DEVICES for GPU selection.
@@ -276,7 +279,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     try {
       built = buildGpuEnv(process.env, worker.gpuUuid ?? undefined, testHooks.listGpus());
     } catch (err: any) {
-      console.error(`${srv} ${err?.message || err}`);
+      leveledConsole.error(`${srv} ${err?.message || err}`);
       setReady(false, `GPU ${worker.gpuUuid} not found`);
       setFailed(true);
       aceProcess = null;
@@ -288,7 +291,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       stdio: ['ignore', 'pipe', 'pipe'] as any,
       env,
     };
-    console.log(worker.gpuUuid ? gpu.log.replace('[Training]', srv) : gpu.log);
+    leveledConsole.log(worker.gpuUuid ? gpu.log.replace('[Training]', srv) : gpu.log);
 
     if (config.aceServer.trtLibs && fs.existsSync(config.aceServer.trtLibs)) {
       // Find the actual PATH key (case-insensitive on Windows)
@@ -301,10 +304,10 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       const trtllmLibs = path.join(path.dirname(config.aceServer.exe), '..', '..', 'trtllm-libs');
       if (fs.existsSync(trtllmLibs)) {
         env[pathKey] = trtllmLibs + pathSep + env[pathKey];
-        console.log(`${srv} TRT-LLM libs: ${trtllmLibs}`);
+        leveledConsole.log(`${srv} TRT-LLM libs: ${trtllmLibs}`);
       }
 
-      console.log(`${srv} TensorRT libs: ${config.aceServer.trtLibs}`);
+      leveledConsole.log(`${srv} TensorRT libs: ${config.aceServer.trtLibs}`);
     }
 
     if (worker.primary) resetEngineDevice();   // w0 reads the global
@@ -314,7 +317,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       child = testHooks.spawn(exe, args, spawnOpts);
     } catch (err: any) {
       // Node throws (rather than emitting 'error') for some spawn failures, e.g. a file that is not an executable.
-      console.error(`${tag} Failed to start: ${err?.message || err}`);
+      leveledConsole.error(`${tag} Failed to start: ${err?.message || err}`);
       setReady(false, `ace-server could not start: ${err?.message || err}`);
       setFailed(true);
       aceProcess = null;
@@ -339,7 +342,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       feedOut(data.toString());
       const lines = data.toString().split('\n').filter(Boolean);
       for (const line of lines) {
-        if (!isNoise(line)) console.log(`${tag} ${line}`);
+        if (!isNoise(line)) leveledConsole.log(`${tag} ${line}`);
         logEngine(line, worker.logFile);
         pushLog(line, 'engine', logWorker);
       }
@@ -352,7 +355,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       if (errTail.includes(NO_MODELS_LINE)) sawNoModels = true;
       const lines = data.toString().split('\n').filter(Boolean);
       for (const line of lines) {
-        if (!isNoise(line)) console.log(`${tag} ${line}`);
+        if (!isNoise(line)) leveledConsole.log(`${tag} ${line}`);
         logEngine(line, worker.logFile);
         pushLog(line, 'engine', logWorker);
       }
@@ -383,7 +386,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       if (sawNoModels && code === 1) {
         // Empty models folder: a first run, not a crash. No restart budget spent;
         // retryIfGaveUp() brings the engine up once a download lands.
-        console.log(`${tag} No models installed — waiting for a download in the Model Manager.`);
+        leveledConsole.log(`${tag} No models installed — waiting for a download in the Model Manager.`);
         setNoModels(true);
         setReady(false, 'No models installed — download one in the Model Manager');
         gaveUp = true;
@@ -391,7 +394,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
         return;
       }
       if (signal !== 'SIGTERM' && signal !== 'SIGINT' && code !== 0) {
-        console.error(`${tag} Process exited with code ${code}, signal ${signal}`);
+        leveledConsole.error(`${tag} Process exited with code ${code}, signal ${signal}`);
         worker.crashSeq++;
 
         // Crash-count limiter: reset window if enough time has passed
@@ -403,16 +406,16 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
         crashCount++;
 
         if (crashCount >= MAX_CRASHES) {
-          console.error(`${tag} Crashed ${MAX_CRASHES} times within ${CRASH_WINDOW_MS / 1000}s — giving up.`);
-          console.error(`${tag} Check the error above: usually no models downloaded yet, or a DLL missing from the engine/ directory.`);
-          console.error(`${tag} The engine starts again by itself once a model download finishes.`);
+          leveledConsole.error(`${tag} Crashed ${MAX_CRASHES} times within ${CRASH_WINDOW_MS / 1000}s — giving up.`);
+          leveledConsole.error(`${tag} Check the error above: usually no models downloaded yet, or a DLL missing from the engine/ directory.`);
+          leveledConsole.error(`${tag} The engine starts again by itself once a model download finishes.`);
           setReady(false, `Engine crashed ${MAX_CRASHES} times — download a model in the Model Manager, or check the logs`);
           setFailed(true);
           gaveUp = true;
           return;
         }
 
-        console.log(`${tag} Restarting in 3 seconds... (crash ${crashCount}/${MAX_CRASHES})`);
+        leveledConsole.log(`${tag} Restarting in 3 seconds... (crash ${crashCount}/${MAX_CRASHES})`);
         // Down until the respawn answers /health: nothing may dispatch to a dead engine.
         setReady(false, 'Engine crashed — restarting...');
         if (respawnTimer) clearTimeout(respawnTimer);
@@ -430,7 +433,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     };
 
     child.on('error', (err) => {
-      console.error(`${tag} Failed to start: ${err.message}`);
+      leveledConsole.error(`${tag} Failed to start: ${err.message}`);
       // No pid: the spawn itself failed and no 'exit' will follow. Drop the
       // child so nothing waits on it, and say why it is down.
       if (child.pid === undefined && aceProcess === child) {
@@ -458,7 +461,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     // A shutdown is not a suspension: leaving `suspended` set makes
     // POST /api/generate answer with the training-preprocess message during the
     // Ctrl-C window, which is misleading in the logs.
-    if (opts.suspend !== false) suspended = true;
+    if (opts.suspend !== false) { suspended = true; pauseReason = reason; }
     cancelPendingRespawn();
     setReady(false, reason);
 
@@ -469,7 +472,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       return Promise.resolve(true);
     }
 
-    console.log(`${srv} Stopping ace-server (pid ${child.pid}) — ${reason}`);
+    leveledConsole.log(`${srv} Stopping ace-server (pid ${child.pid}) — ${reason}`);
 
     const kill = (force: boolean) => {
       try {
@@ -506,12 +509,12 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
         if (!escalated && process.platform !== 'win32') {
           // SIGTERM can be ignored by an engine wedged in a CUDA/Vulkan sync.
           escalated = true;
-          console.warn(`${srv} ace-server ignored SIGTERM — escalating to SIGKILL`);
+          leveledConsole.warn(`${srv} ace-server ignored SIGTERM — escalating to SIGKILL`);
           kill(true);
           timer.refresh();
           return;
         }
-        console.warn(`${srv} ace-server did not exit within ${timeoutMs} ms — it may still be running`);
+        leveledConsole.warn(`${srv} ace-server did not exit within ${timeoutMs} ms — it may still be running`);
         finish(false);
       };
       const timer: NodeJS.Timeout = setTimeout(onTimeout, timeoutMs);
@@ -528,7 +531,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
    */
   function retryIfGaveUp(): void {
     if (!gaveUp || suspended) return;
-    console.log(`${srv} Models changed since the engine gave up — starting it again`);
+    leveledConsole.log(`${srv} Models changed since the engine gave up — starting it again`);
     void restart();
   }
 
@@ -541,6 +544,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     // `suspended`, or the orphaned timer spawns a duplicate engine 3 s from now.
     cancelPendingRespawn();
     suspended = false;
+    pauseReason = '';
     gaveUp = false;
     crashCount = 0;
     setNoModels(false);
@@ -550,7 +554,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     if (aceProcess && aceProcess.exitCode === null && aceProcess.signalCode === null) {
       // A stop that timed out left the old engine alive; a second spawn would
       // just fail to bind its port and burn the crash budget.
-      console.warn(`${srv} restartAceServer: an engine child is still live — not spawning a second one`);
+      leveledConsole.warn(`${srv} restartAceServer: an engine child is still live — not spawning a second one`);
       const live = aceProcess;
       if (await isReachable()) return restoreThenReady(live, epoch);
       setReady(false, 'Engine did not come back — restart the app');
@@ -566,13 +570,13 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     const deadline = Date.now() + testHooks.restartHealthTimeoutMs;
     while (Date.now() < deadline) {
       if (await isReachable()) {
-        console.log(`${srv} ace-server is back up`);
+        leveledConsole.log(`${srv} ace-server is back up`);
         return restoreThenReady(child, epoch);
       }
       await new Promise(r => setTimeout(r, 1000));
     }
 
-    console.error(`${srv} ace-server did not answer /health within 90 s after a restart`);
+    leveledConsole.error(`${srv} ace-server did not answer /health within 90 s after a restart`);
     setReady(false, 'Engine did not come back — restart the app');
     // The verdict above is not final while the child lives: a cold first boot on
     // fresh models can out-run 90 s, and engineReady stays false (every backend
@@ -620,7 +624,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
       if (aceProcess !== child || epoch !== lifecycleEpoch || suspended
           || child.exitCode !== null || child.signalCode !== null) return;
       if (up) {
-        console.log(`${srv} ace-server answered /health ${when} — marking ready`);
+        leveledConsole.log(`${srv} ace-server answered /health ${when} — marking ready`);
         if (bootStatus === undefined) await restoreThenReady(child, epoch);
         else setReady(true, bootStatus);
         return;
@@ -632,6 +636,7 @@ function createEngineProcess(worker: EngineWorker): EngineProcess {
     start, boot, stop, restart, retryIfGaveUp,
     process: () => aceProcess,
     suspended: () => suspended,
+    pauseReason: () => pauseReason,
   };
 }
 
@@ -660,6 +665,11 @@ export function getAceProcess(): ChildProcess | null {
 /** True while a deliberate stop of the primary is in effect (something else owns the GPU). */
 export function isEngineSuspended(): boolean {
   return primary().suspended();
+}
+
+export function enginePausedError(): Error & { status: number } {
+  const reason = primary().pauseReason().replace(/^paused for\s+/i, '') || 'a job';
+  return Object.assign(new Error(`Engine paused for ${reason}, retry when it finishes`), { status: 503 });
 }
 
 /** Stop the primary ace-server and wait for it to exit. See stop() above. */

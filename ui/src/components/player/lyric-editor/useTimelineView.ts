@@ -32,6 +32,8 @@ import {
 } from './timingModel';
 import { editorPrefs } from '@/storage/lyricEditorSettings';
 
+const WHEEL_LINE_PX = 16;
+
 export interface TimelineViewOptions {
   scrollerRef: React.RefObject<HTMLDivElement | null>;
   /** The words paging steps through. */
@@ -132,6 +134,25 @@ export function useTimelineView({
     setFollow(false);
     toast.info(t('lyrics.editor.followDisabled', 'Follow has been disabled.'));
   }, [t]);
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const pan = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey
+        || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+
+      const scale = event.deltaMode === 1 ? WHEEL_LINE_PX : event.deltaMode === 2 ? el.clientWidth : 1;
+      const next = clampScrollLeft(el, el.scrollLeft + event.deltaY * scale);
+      if (next === el.scrollLeft) return;
+      event.preventDefault();
+      el.scrollLeft = next;
+      if (follow) releaseFollow();
+    };
+    // React's wheel listener is passive. Cancel native scrolling only when the timeline pans.
+    el.addEventListener('wheel', pan, { passive: false });
+    return () => el.removeEventListener('wheel', pan);
+  }, [scrollerRef, follow, releaseFollow]);
 
   /**
    * Page by words, not by pixels: back puts the last visible word at the left

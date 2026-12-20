@@ -44,7 +44,7 @@ the server, and is hidden when there is only one.
   on it are hidden.
 - The sidebar lists only the studios the active backend can use. Cover Studio is listed
   under ACE-Step, YuE2, Stable Audio 3 and HeartMuLa; Repaint, Stem Builder and Song Builder under ACE-Step
-  only; STORM under ACE-Step and YuE2. The rest, Training included, are always listed.
+  only; STORM under ACE-Step, YuE2 and Stable Audio 3. The rest, Training included, are always listed.
   If the open studio is not listed for the backend you switch to, the app moves to
   Custom-Gen.
 - If the active backend's model files are not installed, the bar says so and shows a
@@ -302,7 +302,8 @@ What sets it apart:
   Choose the base model or an explicit AR/NAR adapter pair for that job.
 - Instrumental follows the upstream YuE2 instrumental workflow. Whenever the app holds
   the score before rendering (a cover, a previewed or pasted lead sheet, or the plan
-  picked by re-planning), it moves the Vocal melody onto the Ins voice. Where both
+  picked by re-planning), it moves the Vocal melody onto the Ins voice. The lead sheet
+  preview shows the score with the melody already moved, as it will render. Where both
   voices sound at once, the melody wins and Ins keeps the rest of its notes; chord
   symbols stay on Vocal. On the base model the style also gains "Instrumental" and
   "no vocals, no singing, no choir, no spoken words"; an adapter's style is left as
@@ -501,9 +502,8 @@ stream at every re-noise step. StableStep refinement does not use seed breeding.
 This differs from ACE-Step, where a shared
 seed B with no blend sends no blend at all.
 
-STORM has Stable Audio 3 slot and Directed Drift code, but the Stable Audio 3 backend
-reports no streaming support, so with it active the sidebar hides STORM and opening
-`/storm` moves the app to Custom-Gen. See [STORM](studios/storm.md).
+STORM runs on Stable Audio 3: each slot is one complete synchronous render, and slots
+crossfade as on the other backends. There is no per-render preview. See [STORM](studios/storm.md).
 
 Models: the StableStep files in the Model Manager, which are a generation DiT
 (`sa3-dit-*.gguf`), the T5Gemma text encoder, the SAME encoder and decoder, and the
@@ -537,7 +537,7 @@ controls the UI shows for it. "?" means not yet confirmed.
 | Extend | Yes, in Song Builder | No | No | No |
 | Adapters at generation | DiT LoRA and LoKr, planner LM LoRA and LoKr | Planner LM LoRA and LoKr, runtime or merge, applied per render | AR and NAR LoRA and LoKr, merged at load; ComfyUI joint files via import | DoRA-rows in Cover Studio, plus Training Studio auditions |
 | Training in Training Studio | Yes | Yes | Yes | Yes |
-| Streaming playback | Continuous streaming in STORM; no per-render preview | Play While Rendering | Continuous streaming in STORM | STORM slots, with no sidebar entry |
+| Streaming playback | Continuous streaming in STORM; no per-render preview | Play While Rendering | Continuous streaming in STORM | Continuous streaming in STORM, one whole render per slot; no per-render preview |
 | STORM Directed Drift | Caption, seed, guidance, LSS, steps, BPM and duration | No | Caption, seed, CFG scale, ODE steps and NAR cache ratio | Caption, seed, guidance, steps and duration |
 | Lua plugins (solvers, schedulers, guidance) | Yes, plus postprocess plugins | Yes, opt-in and experimental; no postprocess plugins | No shared pickers; its own NAR solver and scheduler choices | Yes, opt-in; MD Pingpong Blend runs by default |
 | Lyric timestamps (LRC) | Yes, from the DiT | Yes, from the planner | Yes, forced alignment after the render | No |
@@ -647,10 +647,14 @@ The **Generation** dropdown:
   is Flash's own DiT and decoder. **YuE2** keeps everything Flash writes (plan,
   score, music tokens) and renders the tokens with YuE2, so you get the same song
   with YuE2's sound. With YuE2, the Flash DiT controls below are hidden and a
-  **YuE2 renderer** block shows YuE2's LM pack and decoder pickers. These are
+  **YuE2 renderer** block shows a **YuE2 renderer model** picker (YuE2's model pack, whose
+  NAR half does the rendering) and a decoder picker. These are
   YuE2 mode's own picks, so choose a fine-tune such as RS-FTW here or in YuE2 mode
   and both change. ODE steps, NAR solver and scheduler come from YuE2 mode's
-  Generation dropdown. YuE2 adapters are not used. YuE2 starts after the music is
+  Generation dropdown. YuE2 adapters are not used. The Flash LM adapter still
+  shapes the music Flash writes; the Flash DiT adapter picker is hidden, because
+  the Flash DiT never runs, and its trigger word is left out of the caption.
+  YuE2 starts after the music is
   written, so Play While Rendering is off. The song is saved as a Flash song with
   its score and music tokens, so **Render with YuE2: same music** can render it
   again with other YuE2 settings.

@@ -155,6 +155,7 @@ export interface WrittenSongData {
   preset: {
     adapter_path?: string | null; lm_adapter_path?: string | null; mm3_adapter_path?: string | null;
     reference_track_path?: string | null; yue2_ar_adapter_path?: string | null; yue2_nar_adapter_path?: string | null;
+    flash_lm_adapter_path?: string | null;
   } | null;
   /** The target album's MM3-captioned source tracks. */
   mm3Tracks?: Mm3SourceTrack[];
@@ -260,6 +261,13 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
     uiEffects.push({ key: 'backendParams.mm3LmAdapter', value: ref });
   }
 
+  if (engine === 'flash') {
+    // As MM3: set from the preset, or cleared, so a previous album's adapter never rides along.
+    const ref = settings.useLmAdapter === true ? preset?.flash_lm_adapter_path || '' : '';
+    params.flashLmAdapter = ref;
+    uiEffects.push({ key: 'backendParams.flashLmAdapter', value: ref });
+  }
+
   if (preset?.reference_track_path) {
     uiEffects.push({ key: 'hs-masteringReference', value: preset.reference_track_path }, { key: 'hs-timbreReference', value: true });
     params.masteringReference = preset.reference_track_path;
@@ -293,6 +301,7 @@ export function resolveWrittenSongIntent(intent: WrittenSongIntent, engine: stri
         ...(preset?.adapter_path ? { adapterPath: preset.adapter_path } : {}),
         ...(preset?.lm_adapter_path ? { lmAdapterPath: preset.lm_adapter_path } : {}),
         ...(preset?.mm3_adapter_path ? { mm3AdapterPath: preset.mm3_adapter_path } : {}),
+        ...(preset?.flash_lm_adapter_path ? { flashLmAdapterPath: preset.flash_lm_adapter_path } : {}),
         ...(preset?.reference_track_path ? { referenceTrack: preset.reference_track_path } : {}),
       },
     },

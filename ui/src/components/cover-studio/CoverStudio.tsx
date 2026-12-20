@@ -1442,9 +1442,16 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
   };
 
   /** The studio's choices for a render or a Build; the draft reference is added by the caller. */
-  const coverRenderInput = () => {
+  const coverRenderInput = (batchPreset?: AlbumPreset) => {
     // The workflow's yue2* engine params reach the render; the instrumental melody mode rides with them.
-    const engineParams = { ...gp.getGlobalParams() as Record<string, unknown>,
+    const preset = batchPreset ?? selectedPreset;
+    // The server prefers loraStack over loraPath, so capture both from the same preset.
+    const overrides = batchPreset ? {
+      adapter: batchPreset.adapter_path,
+      advancedAdapters: false,
+      masteringReference: batchPreset.reference_track_path || '',
+    } : undefined;
+    const engineParams = { ...gp.getGlobalParams(overrides) as Record<string, unknown>,
       ...(renderInstrumental ? { yue2InstrumentalMode: instrumentalMode } : {}) };
     const aceMode = !leadSheetMode && !mm3Mode && !audioTransformMode;
     return {
@@ -1468,8 +1475,8 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
         bpmOverride, bpmCorrection, keyOverride, tempoScale, pitchShift, noFsq,
         audioCoverStrength, coverNoiseStrength, coverNoiseMethod, vocalLanguage,
         sourceLatentUrl, timbreOverridePath,
-        presetAdapterPath: selectedPreset?.adapter_path || '',
-        presetReferencePath: selectedPreset?.reference_track_path || '',
+        presetAdapterPath: preset?.adapter_path || '',
+        presetReferencePath: preset?.reference_track_path || '',
         triggerUseFilename: settings.triggerUseFilename,
         triggerPlacement: settings.triggerPlacement || 'prepend',
         voices: coverVoices, keepChords, tempoMode: coverTempoMode, coverBpm,
@@ -1493,6 +1500,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
       const { job } = await start();
       workflowId = job.id;
       coverRenderJobRef.current = job.id;
+      setIsGenerating(true);
       setActiveJobId(job.id); setQueueItemId(qId);
       updateManualQueueItem(qId, { workflowJob: { id: job.id, token }, stage: 'Queued…', status: 'pending' });
       // Name the workflow's state only when it changes: the queue store follows
@@ -1523,20 +1531,34 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
     }
   };
 
-  const submitCoverWorkflow = () => {
+  const submitCoverWorkflow = (batchPresets?: readonly AlbumPreset[]) => {
     if (!token) return;
     const backend = useBackendStore.getState().activeBackendId;
     const renderSourceKey = sourceKey;
     setHeartmulaError('');
-    const input = coverRenderInput();
-    const qId = addManualQueueItem({ title: songArtist
-      ? `${songTitle || 'Cover'} (${songArtist} Cover)` : (songTitle || 'Cover'),
-      artistName: audioTransformMode || useOriginalRecording ? '' : yue2Mode ? targetYue2Artist : artists.find(a => a.id === selectedArtistId)?.name || '', caption: artistCaption });
-    updateManualQueueItem(qId, { stage: 'Preparing…' });
+    const queueTitle = songArtist ? `${songTitle || 'Cover'} (${songArtist} Cover)` : (songTitle || 'Cover');
+    const queueArtist = audioTransformMode || useOriginalRecording ? ''
+      : yue2Mode ? targetYue2Artist : artists.find(a => a.id === selectedArtistId)?.name || '';
+    const inputs = batchPresets
+      ? batchPresets.map(preset => structuredClone(coverRenderInput(preset)))
+      : [coverRenderInput()];
+    if (!inputs.length) return;
+    const submissions = inputs.map(input => {
+      const qId = addManualQueueItem({ title: queueTitle, artistName: queueArtist, caption: input.caption });
+      updateManualQueueItem(qId, { stage: 'Preparing…' });
+      return { qId, input };
+    });
     setIsGenerating(true);
     void (async () => {
-      const failure = await trackCoverRender(qId, async () => coverWorkflowApi.render({ ...input, ...await coverDraftFor() }));
-      if (failure && backend === 'heartmula' && useBackendStore.getState().activeBackendId === backend && sourceKeyRef.current === renderSourceKey) setHeartmulaError(failure);
+      const draft = coverDraftFor();
+      for (const { qId, input } of submissions) {
+        const submitted = draft.then(ref => coverWorkflowApi.render({ ...input, ...ref }));
+        void trackCoverRender(qId, () => submitted).then(failure => {
+          if (failure && backend === 'heartmula' && useBackendStore.getState().activeBackendId === backend && sourceKeyRef.current === renderSourceKey) setHeartmulaError(failure);
+        });
+        // Wait for the queue acknowledgement before submitting the next preset.
+        await submitted.catch(() => {});
+      }
     })();
   };
 
@@ -2173,6 +2195,7 @@ export const CoverStudio: React.FC<CoverStudioProps> = ({ coverSource }) => {
           canGenerate={canGenerate}
           isGenerating={isGenerating} genProgress={genProgress} genStage={genStage}
           onGenerate={handleGenerate} onCancel={handleCancel} footer={draftsFold}
+          onQueuePresets={submitCoverWorkflow}
           isGeneratingCaption={isGeneratingCaption}
           onRegenerateCaption={handleRegenerateCaption}
         />}

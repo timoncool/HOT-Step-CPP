@@ -4,7 +4,7 @@
 // have been moved to the GlobalParamBar. This panel now only handles
 // per-song content and metadata.
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'react-toastify';
 import { Zap, ListPlus, Sparkles, Music2, Loader2 } from 'lucide-react';
@@ -29,7 +29,7 @@ import { applyCreateDraft, createContentParams, createYue2AdapterSelection, crea
 import { useStudioDraftMirror } from '@/services/studioDraftMirror';
 import { StudioDraftPicker } from '@/components/shared/overlays/StudioDraftPicker';
 import { useBackendStore } from '@/stores/backendStore';
-import { setBackendParamFor } from '@/stores/globalParamsStore';
+import { setBackendParamFor, setYue2ScoreInputs } from '@/stores/globalParamsStore';
 import { expandWildcards, hasWildcards, randomWildcardSeed } from '@/utils/wildcardUtils';
 import {
   MM3_CAPTION_SOURCES_KEY, clearMm3CaptionSources, pickNearestBpmTrack,
@@ -57,9 +57,12 @@ import { writePersistedState } from '@/hooks/usePersistedState';
 import type { GenerationParams, Song } from '@/types';
 import type { CreateIntent } from '../../../../server/src/contracts/resolution';
 import { errorMessage } from '@/utils/format/errorMessage';
-import { writeJson } from '@/utils/storage/storageJson';
+import { readJson, writeJson } from '@/utils/storage/storageJson';
 
 const NO_DATASETS: TrainingDatasetSummary[] = [];
+// Keep the last draft when Create unmounts. Other studios can write these
+// fields before navigating back to Create.
+let scoreDraft = { caption: readJson('hs-caption', ''), lyrics: readJson('hs-lyrics', '') };
 
 interface CreatePanelProps {
   onGenerate: (params: Partial<GenerationParams>, intent?: CreateIntent) => void;
@@ -68,6 +71,10 @@ interface CreatePanelProps {
   /** Filled with a function returning the content params Generate would send, for the Build by section tab. */
   paramsRef?: React.MutableRefObject<(() => Partial<GenerationParams>) | null>;
 }
+
+// The parent can retain the handoff after navigating away. Apply it once so a
+// later visit cannot restore a score the user already cleared.
+const appliedHandoffs = new WeakSet<NonNullable<CreatePanelProps['reuseData']>>();
 
 export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobCount, reuseData, paramsRef }) => {
   const { t } = useTranslation();
@@ -81,6 +88,11 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   const [caption, setCaption] = usePersistedState('hs-caption', '');
   const [mm3Composition, setMm3Composition] = usePersistedState<{ brief: string; caption: string } | null>('hs-mm3Composition', null);
   const [lyrics, setLyrics] = usePersistedState('hs-lyrics', '');
+  useLayoutEffect(() => {
+    if (scoreDraft.caption === caption && scoreDraft.lyrics === lyrics) return;
+    scoreDraft = { caption, lyrics };
+    setYue2ScoreInputs();
+  }, [caption, lyrics]);
   const [negativePrompt, setNegativePrompt] = usePersistedState('hs-negative-prompt', '');
   const [instrumental, setInstrumental] = usePersistedState('hs-instrumental', false);
   const [continuation, setContinuation] = useState<ContinuationSection>();
@@ -180,7 +192,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   const yue2DatasetsQuery = useQuery({ ...trainingQueries.datasets(trainingWorker), enabled: yue2Mode });
   const yue2DatasetOptions: TrainingDatasetSummary[] = yue2DatasetsQuery.data ?? NO_DATASETS;
   const [yue2Selection, setYue2Selection] = useState<Yue2CaptionSelection>({ mode: 'custom' });
-  const pendingFlashCaption = useRef<string | null>(null);
+  const pendingReplayCaption = useRef<string | null>(null);
   const yue2ResolveSeq = useRef(0);
   // The caption as it stands right now, for the effect below — which must not
   // re-run on every keystroke, and so cannot have it as a dependency. Synced in
@@ -252,9 +264,9 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       setYue2Selection({ mode: 'custom' });
       return;
     }
-    if (pendingFlashCaption.current !== null) {
-      const selection = { mode: 'custom' as const, customCaption: pendingFlashCaption.current };
-      pendingFlashCaption.current = null;
+    if (pendingReplayCaption.current !== null) {
+      const selection = { mode: 'custom' as const, customCaption: pendingReplayCaption.current };
+      pendingReplayCaption.current = null;
       writeYue2CaptionSelection(datasetId, selection);
       setYue2Selection(selection);
       return;
@@ -387,6 +399,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
   }, [yue2Ds.datasetId, setMm3Composition]);
   const yue2PreviewScore = useGlobalParamsStore((s: any) => !!s.backendParams?.yue2PreviewScore);
   const yue2AbcSupplied = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2Abc === 'string' && !!s.backendParams.yue2Abc.trim());
+  const yue2CotOff = useGlobalParamsStore((s: any) => s.backendParams?.yue2Cot === 'off');
   const yue2FlashCodes = useGlobalParamsStore((s: any) => typeof s.backendParams?.yue2FlashCodes === 'string' ? s.backendParams.yue2FlashCodes as string : '');
   const [scorePreview, setScorePreview] = useState<{ open: boolean; params: Partial<GenerationParams> | null; data: Yue2ScorePreviewData | null; error: string | null }>(
     { open: false, params: null, data: null, error: null });
@@ -414,17 +427,23 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
 
   // ── Reuse data (Edit) — restores ALL generation params for full reproducibility ──
   useEffect(() => {
-    if (!reuseData) return;
-    pendingFlashCaption.current = null;
+    if (!reuseData || appliedHandoffs.has(reuseData)) return;
+    appliedHandoffs.add(reuseData);
+    pendingReplayCaption.current = null;
+    const loadYue2Draft = (style: string, words: string) => {
+      // The sheet or seed set below belongs to the incoming text.
+      scoreDraft = { caption: style, lyrics: words };
+      const selection = { mode: 'custom' as const, customCaption: style };
+      if (yue2Ds.datasetId) writeYue2CaptionSelection(yue2Ds.datasetId, selection);
+      else pendingReplayCaption.current = style;
+      setYue2Selection(selection);
+    };
     if (reuseData.flashAbc || reuseData.flashCodes) {
       const { song, flashAbc } = reuseData;
       const saved = song.generationParams ?? song.generation_params;
       const style = song.style || song.caption || (typeof saved?.caption === 'string' ? saved.caption : '');
       const words = song.lyrics ?? (typeof saved?.lyrics === 'string' ? saved.lyrics : '');
-      const selection = { mode: 'custom' as const, customCaption: style };
-      if (yue2Ds.datasetId) writeYue2CaptionSelection(yue2Ds.datasetId, selection);
-      else pendingFlashCaption.current = style;
-      setYue2Selection(selection);
+      loadYue2Draft(style, words);
       setCaption(style);
       setLyrics(words);
       setInstrumental(!words.trim());
@@ -432,12 +451,12 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       setContinuation(undefined);
       // Same music: the Flash song's own tokens, rendered by YuE2 as they are.
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2FlashCodes', reuseData.flashCodes ? song.id : '');
+      setYue2ScoreInputs(flashAbc);
       if (!flashAbc) return;
       if (useGlobalParamsStore.getState().backendParams.yue2Cot === 'off') {
         setBackendParamFor(YUE2_BACKEND_ID, 'yue2Cot', 'full');
       }
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2ScoreOrigin', 'supplied');
-      setBackendParamFor(YUE2_BACKEND_ID, 'yue2Abc', flashAbc);
       return;
     }
     const gpData = reuseData.song.generationParams;
@@ -453,9 +472,12 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
 
     // Style Description field ← user's original style input from generation_params
     // Priority: gpData.caption (original user input) → song.style (DB column)
-    setCaption(gpData.caption || reuseData.song.style || '');
+    const style = gpData.caption || reuseData.song.style || '';
+    const words = gpData.lyrics || reuseData.song.lyrics || '';
+    if (yue2Reuse) loadYue2Draft(style, words);
+    setCaption(style);
     // Lyrics
-    setLyrics(gpData.lyrics || reuseData.song.lyrics || '');
+    setLyrics(words);
     if (yue2Reuse && gpData.instrumental !== undefined) setInstrumental(gpData.instrumental);
     // Song info metadata
     if (gpData.title || reuseData.song.title) setTitle(gpData.title || reuseData.song.title || '');
@@ -497,6 +519,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       // an engine-planned track must plan again before composing.
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2FlashCodes', '');
       for (const [key, value] of Object.entries(replay.shared)) {
+        if (key === 'yue2Abc' || key === 'yue2NoiseSeed') continue;
         setBackendParamFor(YUE2_BACKEND_ID, key, value);
       }
       // Older rows have these provenance flags but no explicit origin.
@@ -510,9 +533,8 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
       // toggle planned freely.
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2FollowLyricTags',
         gpData.yue2FollowLyricTags ?? gpData.yue2Request?.plan_follow_tags === true);
-      setBackendParamFor(YUE2_BACKEND_ID, 'yue2Abc', scoreOrigin === 'supplied'
-        ? gpData.yue2Abc ?? gpData.yue2Request?.abc ?? '' : '');
-      setBackendParamFor(YUE2_BACKEND_ID, 'yue2NoiseSeed', gpData.yue2NoiseSeed ?? gpData.yue2Request?.noise_seed ?? gpData.seed);
+      setYue2ScoreInputs(scoreOrigin === 'supplied' ? gpData.yue2Abc ?? gpData.yue2Request?.abc : undefined,
+        gpData.yue2NoiseSeed ?? gpData.yue2Request?.noise_seed ?? gpData.seed);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2BatchSize', 1);
       setBackendParamFor(YUE2_BACKEND_ID, 'yue2Variations', 1);
       // The adapter picks and Planner/Composer/NAR strengths live in the global
@@ -868,6 +890,7 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
           duration={duration} onDurationChange={setDuration}
           vocalLanguage={vocalLanguage} onVocalLanguageChange={setVocalLanguage}
           vocalGender={vocalGender} onVocalGenderChange={setVocalGender}
+          vocalGenderAvailable={mm3Mode && !mm3CaptionLocked}
         />
 
         {/* Latent import — only ACE-Step reads a source latent */}
@@ -892,6 +915,17 @@ export const CreatePanel: React.FC<CreatePanelProps> = ({ onGenerate, activeJobC
         onClear={() => setBackendParamFor(YUE2_BACKEND_ID, 'yue2FlashCodes', '')} /></div>}
       {yue2Ui && !yue2FlashCodes && <div className="px-4 pb-3"><Yue2Continuation value={continuation} onChange={setContinuation} /></div>}
       <div className="px-4 py-3 border-t border-zinc-200 dark:border-white/5 space-y-2">
+        {yue2Ui && yue2AbcSupplied && !yue2CotOff && !yue2FlashCodes && (
+          <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <Music2 size={14} className="shrink-0" aria-hidden="true" />
+            <span role="status">{t('createPanel.yue2SuppliedScore', 'Using a supplied lead sheet. Planner skipped.')}</span>
+            <button type="button" className="ml-auto shrink-0 rounded px-2 py-1 font-semibold hover:bg-amber-500/20"
+              aria-label={t('createPanel.yue2ClearSuppliedScoreLabel', 'Clear supplied lead sheet and noise seed')}
+              onClick={() => setYue2ScoreInputs()}>
+              {t('createPanel.yue2ClearSuppliedScore', 'Clear')}
+            </button>
+          </div>
+        )}
         {scorePreview.open && scoreMin && (
           <button onClick={() => setScoreMin(false)}
             className="w-full flex items-center justify-center gap-2 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10">

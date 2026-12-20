@@ -3,9 +3,8 @@
 // a row by a click, a drag or the Assign menu; a row that already has words
 // asks whether to append or swap. The score is locked here: nothing in this
 // view can change a section, a boundary or a label (the hook refuses it too).
-// Suggestions from tags and order are asked for on arrival, once per score;
-// the recording is used only when asked. They are proposals the user accepts
-// row by row.
+// Suggestions are requested on arrival, once per score, using the recording
+// when available. They are proposals the user accepts row by row.
 //
 // Ready (the last step) shows the ordered pair that Generate and Build send.
 
@@ -124,8 +123,8 @@ export const PrepareLyrics: React.FC<Props> = ({ prep, lyrics, onLyricsText, sug
   useEffect(() => {
     if (locked || ready || asking || proposal || !doc.blocks.length || !anyEmpty || suggestedOnArrival.has(arrivalKey)) return;
     suggestedOnArrival.add(arrivalKey);
-    void ask(false);
-  }, [locked, ready, doc.blocks.length, anyEmpty, arrivalKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    void ask(prep.recordingAlignmentAvailable);
+  }, [locked, ready, doc.blocks.length, anyEmpty, arrivalKey, prep.recordingAlignmentAvailable]); // eslint-disable-line react-hooks/exhaustive-deps
   const reuseGroups = useMemo(() => {
     const groups = new Map<string, string[]>();
     for (const r of proposal?.reply.reuse ?? []) groups.set(r.blockId, [...(groups.get(r.blockId) ?? []), r.sectionId]);
@@ -191,6 +190,15 @@ export const PrepareLyrics: React.FC<Props> = ({ prep, lyrics, onLyricsText, sug
         {/* Left: the words */}
         <div className="min-w-0 space-y-2">
           <div className="space-y-1">
+            {locked && <p className="text-amber-600 dark:text-amber-400">{t('cover.prepare.lyrics.confirmFirst', 'Confirm the structure first to add lyrics.')}</p>}
+            <label className={`${btn} inline-block cursor-pointer ${locked ? 'opacity-40 cursor-not-allowed' : ''}`}>
+              {t('cover.prepare.lyrics.loadFile', 'Load lyrics file (.txt or .lrc)')}
+              <input type="file" accept=".txt,.lrc,text/plain" disabled={locked} className="sr-only" onChange={e => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) void file.text().then(onLyricsText).catch(() => setMessage(t('cover.prepare.lyrics.fileError', 'Could not read the lyrics file.')));
+              }} />
+            </label>
             <textarea aria-label={t('cover.prepare.lyrics.pasteLabel')} value={lyrics} onChange={e => onLyricsText(e.target.value)}
               placeholder={t('cover.lyricsPlaceholder')} rows={12} disabled={locked}
               className="w-full rounded-lg border border-zinc-300 dark:border-white/10 bg-white dark:bg-black/20 p-2 font-mono text-xs text-zinc-900 dark:text-white" />

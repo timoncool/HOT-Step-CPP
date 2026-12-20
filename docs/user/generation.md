@@ -123,6 +123,12 @@ engine falls back to BF16 and the generation log records the filename it loaded.
 | Text Encoder | Only shown when more than one text encoder is installed. |
 | Get More Models | Opens the Model Manager. |
 
+In ACE Music Flash, the Language Model, Flow DiT and Audio Decoder pickers show
+catalogue names such as King Balance and King Diverse. Each Quantization list
+shows the installed weights for that model. Files outside the catalogue appear
+with their filename and a custom label. Install more quants in Model Manager,
+then restart HOT-Step to refresh the Flash model list.
+
 YuE2 keeps its standard, legacy and four rs-x3 VAE choices visible. The rs-x3 decoders
 are Ruach Studio's YuE2-VAE-RS x3 releases (v1, v2, v3.1, v3.2; CC BY-NC 4.0, credit Ruach
 Studio). They remove Standard's 100 Hz ripple and the whistle at 6 and 12 kHz, decode the
@@ -484,14 +490,23 @@ render.
 4. The power icon bypasses a plugin without removing it; the bin removes it.
 
 With at least one plugin enabled, "Monitor with VST Chain" plays the track currently loaded
-in the player through the chain, pausing the normal player so you do not hear both (Windows
-only for now). While the monitor runs, a strip replaces the Profiles and VRAM controls
-at the right of the bar,
-with the track name, a seek bar, the time, pause and stop. Changes made in a plugin window
-while monitoring are only heard after you restart the monitor; a banner offers the restart.
+in the player through the chain, pausing the normal player so you do not hear both. It runs
+on Windows and macOS and plays on your default output device. While the monitor runs, the
+right end of the bar shows its transport.
+Click **VST audition** on that strip and drag on the waveform to loop a section. Click
+**Whole track** to clear the range. **A · Raw** and **B · Chain** switch what you hear at the
+same position. Each plugin switch changes the live audition for this session.
+
+After playback measures the loop, click **Match** to apply the displayed fixed gain
+to the chain. Click it again after changing the plugin mix if you want to match the new
+level. **Save** writes plugin states while the monitor keeps running. **Stop** also
+saves them. The plugin editors opened by the monitor apply edits live. If you use a
+separate editor from the VST Chain panel, close it to save and restart the monitor
+to load those settings.
 The monitor plays at the track's own rate (44.1 kHz for some backends, 48 kHz for
 ACE-Step). If your sound device cannot switch to that rate, the monitor converts to the
-device's rate itself, at the same pitch and speed. When the next track has a different rate,
+device's rate itself, at the same pitch and speed. On macOS the system's audio output
+handles any conversion. When the next track has a different rate,
 the plugins are set up again for it. Chains of any length run their plugins in the order
 shown, including three or more. If the monitor misbehaves, `vst_host.log` in the newest
 `logs/<session>` folder records each start, stop, seek and rate change.
@@ -501,7 +516,7 @@ and its presets are both stored by the server, so they are the same in every bro
 Presets an older version saved in this browser move to the server the first time the
 panel loads them; one whose name matches a preset already on the server waits for you to
 pick Keep both or Replace saved.
-<!-- TODO(verify): VST3 scanning and the monitor on Linux and macOS builds. The route and host binary exist, but only the Windows path has been confirmed here. -->
+<!-- TODO(verify): VST3 scanning on Linux and macOS builds. -->
 
 ### Cover art
 

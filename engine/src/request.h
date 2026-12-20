@@ -162,6 +162,12 @@ struct AceRequest {
     float repainting_start;  // 0
     float repainting_end;    // -1
 
+    // Repaint seam controls (unset = no per-step injection, hard splice at the region edge).
+    // injection_ratio: fraction of DiT steps that re-inject the noised source outside the region.
+    // crossfade_frames: latent frames each side of the region blended from output to source.
+    float repaint_injection_ratio;   // -1 = unset (0-1)
+    int   repaint_crossfade_frames;  // -1 = unset
+
     // Latent post-processing applied after DiT sampling, before VAE decode:
     //   pred = pred * latent_rescale + latent_shift
     // Defaults are no-op.
